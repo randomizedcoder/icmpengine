@@ -40,9 +40,13 @@
   };
 
   # golangci-lint tiers, by check name; the configs sit at the repository
-  # root. The first two gate, the third is a report
+  # root. quick, standard and perf gate; comprehensive is a report
   # (nix build .#golangci-lint-comprehensive).
   lintTiers = {
+    golangci-lint-perf = {
+      config = ".golangci-perf.yml";
+      timeout = "10m";
+    };
     golangci-lint-quick = {
       config = ".golangci-quick.yml";
       timeout = "5m";
@@ -67,6 +71,34 @@
     "G404"
     "G115"
   ];
+
+  # checks.perf-guards, on the library's per-packet code.
+  #   bceFiles  files the compiler must leave no bounds check in, other than
+  #             on lines marked `// bce:ok <reason>`
+  #   inline    functions the compiler must be able to inline
+  perfGuards = {
+    bceFiles = [
+      "ParseICMPEchoReply.go"
+      "echopacket.go"
+      "errqueue_linux.go"
+      "icmperror.go"
+      "receiver.go"
+    ];
+    inline = [
+      "parseEchoReply"
+      "ParseICMPEchoReply"
+      "timeoutsInARowCalculator"
+      "readErrBackoff"
+      "seqIndex"
+      "sockaddrAddr"
+      "(*echoPacket).withSeq"
+      "foldSum"
+      "(*Engine).debugOn"
+      "(*daryExpiry).less"
+      "(*daryExpiry).swap"
+      "(*daryExpiry).peek"
+    ];
+  };
 
   # GOOS/GOARCH pairs checks.cross-build compiles both modules for.
   crossTargets = [

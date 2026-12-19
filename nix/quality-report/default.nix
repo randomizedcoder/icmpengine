@@ -80,8 +80,8 @@ in
         if [ "$(getrc "$t")" = 0 ]; then echo "| $t | ✅ pass |"; else echo "| $t | ⚠️ findings |"; fi
       done
       echo
-      echo "> The three golangci-lint tiers are quick (Tier 0), standard (Tier 1, gating)"
-      echo "> and comprehensive (Tier 2, non-gating). Full per-tool output is under \`raw/\`."
+      echo "> The golangci-lint tiers are quick (Tier 0), standard (Tier 1) and perf, all"
+      echo "> gating, and comprehensive (Tier 2, non-gating). Full per-tool output is under \`raw/\`."
       echo
       for t in ${toString (lib.attrNames tools)}; do
         if [ "$(getrc "$t")" != 0 ]; then

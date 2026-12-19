@@ -4,3 +4,6 @@
 
 # Go build output
 /cmd/icmpengine/icmpengine
+
+# PGO profile, written by `nix run .#pgo-profile`; not tracked
+/cmd/icmpengine/default.pgo
