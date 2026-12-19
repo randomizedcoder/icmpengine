@@ -86,7 +86,7 @@ func (l *wheelLevel) unlink(idx int, node *wnode) {
 }
 
 func (l *wheelLevel) earliest() (*wnode, bool) {
-	for w := 0; w < wheelWords; w++ {
+	for w := range wheelWords {
 		if l.occ[w] != 0 {
 			return l.slot[w*64+bits.TrailingZeros64(l.occ[w])], true
 		}
@@ -109,7 +109,7 @@ func newWheelExpiry() *wheelExpiry {
 		overflow: btree.NewG[*pending](btreeDegree, lessPending),
 		index:    make(map[netip.Addr]map[sequence]*wnode),
 	}
-	for i := 0; i < wheelLevels; i++ {
+	for i := range wheelLevels {
 		q.span[i] = wheelSlots * wheelGran[i]
 	}
 	return q
@@ -121,7 +121,7 @@ func (q *wheelExpiry) locate(k int64) (lvl, slot int, over bool) {
 		return 0, 0, true
 	}
 	off := k - q.base
-	for i := 0; i < wheelLevels; i++ {
+	for i := range wheelLevels {
 		if off < q.span[i] {
 			return i, int(off / wheelGran[i]), false
 		}
@@ -166,7 +166,7 @@ func (q *wheelExpiry) push(p *pending) {
 
 func (q *wheelExpiry) peek() (*pending, bool) {
 	var wheelMin *pending
-	for i := 0; i < wheelLevels; i++ {
+	for i := range wheelLevels {
 		if node, ok := q.lvls[i].earliest(); ok {
 			wheelMin = node.p
 			break

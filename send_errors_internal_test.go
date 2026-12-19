@@ -26,11 +26,13 @@ func TestSendErrors(t *testing.T) {
 		failures int
 		maxWait  time.Duration // upper bound on fake time Ping took
 		minWait  time.Duration
+		writes   int // total writePacket calls; 0 = unchecked
 	}
 	tests := []struct {
 		description string
 		count       int
 		writeErr    error
+		staleWrites int // writeErr only on the first staleWrites calls (0 = every call)
 		expected    want
 	}{
 		{
@@ -75,6 +77,39 @@ func TestSendErrors(t *testing.T) {
 			expected:    want{anyErr: true},
 		},
 		{
+			description: "corner: a stale ICMP error on one send is retried and the packet goes out",
+			count:       1,
+			writeErr:    syscall.EHOSTUNREACH,
+			staleWrites: 1,
+			expected:    want{failures: 1, minWait: timeout, maxWait: timeout, writes: 2},
+		},
+		{
+			description: "boundary: stale errors on exactly staleSendRetries retries, then sent",
+			count:       1,
+			writeErr:    syscall.ECONNREFUSED,
+			staleWrites: staleSendRetries,
+			expected:    want{failures: 1, minWait: timeout, maxWait: timeout, writes: staleSendRetries + 1},
+		},
+		{
+			description: "boundary: an error on every attempt (1 + staleSendRetries) fails the packet",
+			count:       1,
+			writeErr:    syscall.EHOSTUNREACH,
+			staleWrites: staleSendRetries + 1,
+			expected:    want{failures: 1, writes: staleSendRetries + 1},
+		},
+		{
+			description: "negative: a persistent EMSGSIZE is retried, then fails without waiting",
+			count:       1,
+			writeErr:    syscall.EMSGSIZE,
+			expected:    want{failures: 1, writes: staleSendRetries + 1},
+		},
+		{
+			description: "negative: an unexpected errno is not retried",
+			count:       1,
+			writeErr:    syscall.EBADF,
+			expected:    want{errIs: syscall.EBADF, writes: 1},
+		},
+		{
 			description: "boundary: every packet rejected finishes without timeouts",
 			count:       5,
 			writeErr:    syscall.EMSGSIZE,
@@ -94,7 +129,12 @@ func TestSendErrors(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.description, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
+				writes := 0
 				writePacket = func(_ *icmp.PacketConn, wb []byte, _ *net.UDPAddr) error {
+					writes++
+					if tc.staleWrites > 0 && writes > tc.staleWrites {
+						return nil
+					}
 					return tc.writeErr
 				}
 				e, err := New(WithTimeout(timeout))
@@ -124,6 +164,9 @@ func TestSendErrors(t *testing.T) {
 					}
 				case perr != nil:
 					t.Errorf("Ping err = %v, want nil", perr)
+				}
+				if ex.writes > 0 && writes != ex.writes {
+					t.Errorf("writePacket calls = %d, want %d", writes, ex.writes)
 				}
 				if r.Failures != ex.failures {
 					t.Errorf("Failures = %d, want %d", r.Failures, ex.failures)

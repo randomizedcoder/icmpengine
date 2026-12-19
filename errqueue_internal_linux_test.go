@@ -246,6 +246,17 @@ func TestParseErrQueueMsg(t *testing.T) {
 			expected:    want{kind: TimeExceeded, typ: 11, from: rtr4, errno: syscall.EHOSTUNREACH, seq: 11, hasSeq: true},
 		},
 		{
+			description: "corner: IPv6 RECVERR after the hop-limit and pktinfo messages (as the kernel sends it)",
+			payload:     echoReq(true, 12),
+			oob: concat(
+				cmsgBytes(unix.SOL_IPV6, unix.IPV6_PKTINFO, make([]byte, unix.SizeofInet6Pktinfo)),
+				cmsgBytes(unix.SOL_IPV6, unix.IPV6_HOPLIMIT, []byte{63, 0, 0, 0}),
+				v6err(extErr(syscall.EHOSTUNREACH, eeOriginICMP6, 3, 0, 0, sin6(rtr6))),
+			),
+			dst:      dst6,
+			expected: want{kind: TimeExceeded, typ: 3, from: rtr6, errno: syscall.EHOSTUNREACH, seq: 12, hasSeq: true},
+		},
+		{
 			description: "corner: original packet is not an echo request",
 			payload:     append([]byte{0}, echoReq(false, 1)[1:]...), // type 0 = echo reply
 			oob:         v4err(extErr(syscall.EHOSTUNREACH, eeOriginICMP, 3, 1, 0, sin(rtr4))),
@@ -291,4 +302,97 @@ func TestParseErrQueueMsg(t *testing.T) {
 			}
 		})
 	}
+}
+
+// concat joins control messages into one oob buffer.
+func concat(parts ...[]byte) []byte {
+	var b []byte
+	for _, p := range parts {
+		b = append(b, p...)
+	}
+	return b
+}
+
+// TestErrQueueOOBSize checks that the error-queue read's control buffer holds
+// every control-message set the kernel attaches, so IP(V6)_RECVERR (always
+// last) is never truncated away. The old size held only RECVERR, which lost
+// every ICMPv6 error (found by checks.vm-topology).
+func TestErrQueueOOBSize(t *testing.T) {
+	recverr6 := unix.CmsgSpace(sizeofSockExtendedErr + unix.SizeofSockaddrInet6)
+	recverr4 := unix.CmsgSpace(sizeofSockExtendedErr + unix.SizeofSockaddrInet4)
+	hop := unix.CmsgSpace(4)
+	pktinfo6 := unix.CmsgSpace(unix.SizeofInet6Pktinfo)
+	oldSize := recverr6
+
+	tests := []struct {
+		description string
+		bufSize     int
+		need        int
+		expected    bool // fits
+	}{
+		{"positive: IPv4 ICMP error: IP_TTL then IP_RECVERR", errQueueOOBSize, hop + recverr4, true},
+		{"positive: IPv6 ICMP error: IPV6_HOPLIMIT then IPV6_RECVERR", errQueueOOBSize, hop + recverr6, true},
+		{"boundary: IPv6 ICMP error with pktinfo too: the largest set", errQueueOOBSize, pktinfo6 + hop + recverr6, true},
+		{"corner: local error: IPV6_RECVERR alone", errQueueOOBSize, recverr6, true},
+		{"negative: the old RECVERR-only size truncates an IPv6 ICMP error", oldSize, hop + recverr6, false},
+		// The kernel cut IPv4's RECVERR just after the offender address in
+		// sockaddr_in, so it still parsed; sockaddr_in6's address is past the
+		// cut. That is why only IPv6 lost its errors.
+		{"negative: the old size truncated IPv4 TTL + RECVERR too", oldSize, hop + recverr4, false},
+	}
+	for _, tc := range tests {
+		t.Run(tc.description, func(t *testing.T) {
+			if got := tc.need <= tc.bufSize; got != tc.expected {
+				t.Errorf("%d bytes needed in a %d-byte buffer: fits = %v, want %v", tc.need, tc.bufSize, got, tc.expected)
+			}
+		})
+	}
+}
+
+// FuzzParseErrQueueMsg checks the error-queue parser never panics on arbitrary
+// kernel input, and that a parsed event is self-consistent: a nil error means
+// a known Kind, an MTU only on PacketTooBig/LocalError, an IPv4 offender
+// for ICMPv4 errors, and a sequence only when the payload holds one.
+func FuzzParseErrQueueMsg(f *testing.F) {
+	dst4 := netip.MustParseAddr("192.0.2.1")
+	dst6 := netip.MustParseAddr("2001:db8::1")
+	add := func(payload, oob []byte, v6 bool) { f.Add(payload, oob, v6) }
+	add(echoReq(false, 7), cmsgBytes(unix.SOL_IP, unix.IP_RECVERR,
+		extErr(syscall.EMSGSIZE, eeOriginICMP, 3, 4, 1400, sin("192.0.2.254"))), false)
+	add(echoReq(false, 0), cmsgBytes(unix.SOL_IP, unix.IP_RECVERR,
+		extErr(syscall.EHOSTUNREACH, eeOriginICMP, 11, 0, 0, sin("192.0.2.254"))), false)
+	add(nil, cmsgBytes(unix.SOL_IP, unix.IP_RECVERR,
+		extErr(syscall.EMSGSIZE, eeOriginLocal, 0, 0, 1500, unspec())), false)
+	add(echoReq(true, 65535), cmsgBytes(unix.SOL_IPV6, unix.IPV6_RECVERR,
+		extErr(syscall.EMSGSIZE, eeOriginICMP6, 2, 0, 1280, sin6("2001:db8::fe"))), true)
+	add([]byte{}, []byte{}, false)
+	add([]byte{8}, []byte{1, 2, 3}, true)
+
+	f.Fuzz(func(t *testing.T, payload, oob []byte, v6 bool) {
+		dst := dst4
+		if v6 {
+			dst = dst6
+		}
+		ev, err := parseErrQueueMsg(payload, oob, dst)
+		if err != nil {
+			return
+		}
+		switch ev.err.Kind {
+		case Unreachable, TimeExceeded, ParameterProblem:
+			if ev.err.MTU != 0 {
+				t.Fatalf("kind %v with MTU %d, want 0", ev.err.Kind, ev.err.MTU)
+			}
+		case PacketTooBig, LocalError:
+		default:
+			t.Fatalf("parsed event has unknown kind %v", ev.err.Kind)
+		}
+		// ICMPv4 frag-needed (type 3) only arrives on an IPv4 socket, whose
+		// offender must be IPv4 (ICMPv6 Packet Too Big is type 2).
+		if ev.err.Kind == PacketTooBig && ev.err.Type == 3 && ev.err.From.Is6() {
+			t.Fatalf("ICMPv4 frag-needed with IPv6 offender %v", ev.err.From)
+		}
+		if ev.hasSeq && len(payload) < 8 {
+			t.Fatalf("hasSeq with a %d-byte payload", len(payload))
+		}
+	})
 }

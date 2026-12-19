@@ -214,7 +214,7 @@ func TestManyTargetsWithLoss(t *testing.T) {
 		for i, g := range tgts {
 			r := results[i]
 			wantFail := 0
-			for s := 0; s < count; s++ {
+			for s := range count {
 				if lost(i, s) {
 					wantFail++
 				}
