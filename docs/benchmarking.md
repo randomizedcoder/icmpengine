@@ -159,7 +159,7 @@ go test -run '^$' -bench=BenchmarkDaryFanout -benchmem ./...
 go test -run '^$' -bench=BenchmarkEngineFleet -benchmem ./...
 
 # switch the running engine's backend
-go run ./cmd/icmpengine -dest 127.0.0.1,::1 -count 10 -backend dary
+(cd cmd/icmpengine && go run . -dest 127.0.0.1,::1 -count 10 -backend dary)
 ```
 
 Correctness across the whole latency range (LAN microseconds → Mars-rover hours)

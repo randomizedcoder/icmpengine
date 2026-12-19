@@ -90,10 +90,9 @@ const defaultTTL = 64
 
 // Internal defaults, previously exported *Cst constants.
 const (
-	defaultReceivers4  = 2
-	defaultReceivers6  = 2
-	openSocketsRetries = 2
-	receiveBufferMax   = 200
+	defaultReceivers4 = 2
+	defaultReceivers6 = 2
+	receiveBufferMax  = 200
 )
 
 type sequence uint16
@@ -115,7 +114,6 @@ type config struct {
 	receivers6   int
 	splay        bool
 	fakeSuccess  bool
-	hackSysctl   bool
 	backend      Backend
 	dscp         int
 	ttl          int
@@ -152,11 +150,6 @@ func WithSplayReceivers(b bool) Option { return func(c *config) { c.splay = b } 
 // WithFakeSuccess makes the engine synthesize successful replies without opening
 // sockets or sending packets. Intended for testing only.
 func WithFakeSuccess(b bool) Option { return func(c *config) { c.fakeSuccess = b } }
-
-// WithHackSysctl allows the engine, when running as root, to run
-// "sysctl -w net.ipv4.ping_group_range=0 2147483647" if opening sockets fails.
-// Off by default; opt in only if you understand the implication.
-func WithHackSysctl(b bool) Option { return func(c *config) { c.hackSysctl = b } }
 
 // WithExpiryBackend selects the data structure used to track outstanding pings.
 // Defaults to BackendDaryHeap (the fastest in benchmarks); see docs/backends.md.
@@ -216,13 +209,11 @@ type Engine struct {
 	receivers    map[protocol]int
 	splay        bool
 	fakeSuccess  bool
-	hackSysctl   bool
 	dscp         int
 	ttl          int
 	source       netip.Addr
 	dontFragment bool
 	pid          int
-	eid          int
 
 	// responder, when non-nil, makes the fake-success path deliver a simulated
 	// RTT (or a drop/timeout) instead of an instant success. It is a test-only
@@ -321,13 +312,11 @@ func New(opts ...Option) (*Engine, error) {
 		receivers:    map[protocol]int{proto4: c.receivers4, proto6: c.receivers6},
 		splay:        c.splay,
 		fakeSuccess:  c.fakeSuccess,
-		hackSysctl:   c.hackSysctl,
 		dscp:         c.dscp,
 		ttl:          c.ttl,
 		source:       c.source.Unmap(),
 		dontFragment: c.dontFragment,
 		pid:          os.Getpid() & 0xffff,
-		eid:          os.Geteuid(),
 		sockets:      make(map[protocol]*icmp.PacketConn),
 		queue:        newExpiryTracker(c.backend),
 		successChs:   make(map[netip.Addr]chan pingSuccess),

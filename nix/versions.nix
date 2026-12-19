@@ -8,10 +8,10 @@
 { pkgs }:
 
 {
-  # Go toolchain. Must satisfy go.mod's `go 1.26.4` directive.
+  # Go toolchain used to build and check. go.mod's floor is `go 1.25.0` (the
+  # oldest Go with testing/synctest and the floor of golang.org/x/net), so any
+  # supported toolchain satisfies it.
   # nixpkgs unstable ships go_1_26; fall back to `go` (latest) if not.
-  # NOTE: nixos-unstable currently packages Go 1.26.4. go.mod's floor is
-  # 1.26.4 to match; bump both together once unstable moves to 1.26.5+.
   go = pkgs.go_1_26 or pkgs.go;
 
   # Static analysis
@@ -59,8 +59,12 @@
   ];
   cgoEnabled = false;
 
-  # Go vendor hash. Update by running `nix build .#icmpengine` and pasting the
-  # `got:` value from the hash mismatch error. Used by every Nix check that
-  # needs deps in the sandbox (see nix/lib/goModules.nix).
-  goVendorHash = "sha256-eWNhhO4tUD0KP0nILZ2MQmuq61WZUAt55awrpM8rPoY=";
+  # Go vendor hash of the root (library) module. Used by every Nix check that
+  # needs deps in the sandbox (see nix/lib/goModules.nix). Update by running
+  # `nix flake check` and pasting the `got:` value from the mismatch error.
+  goVendorHash = "sha256-Lb0vnwYSMXy3OhRydXI3xfi14n7cgs9q+/bZ2gXqYA0=";
+
+  # Go vendor hash of the cmd/icmpengine module (CLI-only deps: Prometheus
+  # client, pkg/profile). Update via `nix build .#icmpengine`.
+  cmdVendorHash = "sha256-oA5MskhuCBc1uiSQAhn2DP1xW6u/XqxgWc5e8uafm7I=";
 }
