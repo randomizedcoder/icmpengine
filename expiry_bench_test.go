@@ -139,7 +139,7 @@ func benchUniform(b *testing.B) {
 				q := bk.make()
 
 				var tick int64
-				for i := 0; i < n; i++ {
+				for i := range n {
 					q.push(&pending{addr: addrs[i], send: base, expiry: base.Add(time.Duration(tick) * time.Millisecond)})
 					tick++
 				}
@@ -183,7 +183,7 @@ func runMixed(b *testing.B, newTracker func() expiryTracker, n int) {
 	// Half of each set is a long-resident "interplanetary" tail that never
 	// churns; the rest are near-term and constantly replaced.
 	resident := n / 2
-	for i := 0; i < n; i++ {
+	for i := range n {
 		q.push(&pending{addr: addrs[i], send: base, expiry: base.Add(mixedExpiry(rng, i < resident))})
 	}
 

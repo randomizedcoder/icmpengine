@@ -1,91 +1,130 @@
 # nix/default.nix
 #
-# Aggregator. Returns the per-system attribute set consumed by flake.nix.
+# Everything the flake exports for one package set. The pieces live in a
+# single scope: each file under ./nix is a function of the things it needs,
+# by name, and callPackage supplies them from this scope or from nixpkgs.
+#
+#   src       the repository
+#   microvm   the microvm.nix flake   (VM guests)
+#   nixpkgs   the nixpkgs flake       (nixosSystem, for the guests)
+#   vulndb    golang/vulndb's source  (offline govulncheck)
+#
+# This is the only file that handles `pkgs` as a whole; lib/go.nix and
+# microvms/mkVm.nix also take it, to pick a Go by computed name and to hand
+# it to NixOS.
 #
 {
   pkgs,
-  lib,
   src,
+  microvm,
+  nixpkgs,
+  vulndb,
 }:
-
 let
-  versions = import ./versions.nix { inherit pkgs; };
+  inherit (pkgs) lib;
 
-  # Per-binary derivations (icmpengine × {debug,default,stripped}).
-  binaries = import ./binaries.nix { inherit pkgs lib src; };
+  scope = lib.makeScope pkgs.newScope (
+    self:
+    let
+      inherit (self) callPackage;
+    in
+    {
+      inherit
+        src
+        microvm
+        nixpkgs
+        vulndb
+        ;
+      settings = import ./settings.nix;
 
-  # Vendored source (used by every check/test that needs Go deps in the sandbox).
-  goMods = import ./lib/goModules.nix {
-    inherit pkgs lib src;
-    vendorHash = versions.goVendorHash;
+      # Toolchain and sources.
+      inherit (callPackage ./lib/go.nix { }) go goFloor;
+      buildGoModule = pkgs.buildGoModule.override { inherit (self) go; };
+      goSrc = callPackage ./lib/goSource.nix { };
+      inherit (callPackage ./lib/goModules.nix { }) vendoredSource cmdVendoredSource goModules;
+      vulndbIndex = callPackage ./lib/vulndb.nix { };
+
+      # Builders.
+      mkGoCheck = callPackage ./lib/mkGoCheck.nix { };
+      stripEscapes = callPackage ./microvms/stripEscapes.nix { };
+      mkVm = callPackage ./microvms/mkVm.nix { };
+      mkVmCheck = callPackage ./microvms/mkVmCheck.nix { };
+
+      # What gets built.
+      icmpengine = callPackage ./package.nix { };
+      formatter = callPackage ./formatter.nix { };
+      checkTools = callPackage ./checks/tools.nix { };
+      tests = callPackage ./tests { };
+      inherit (self.tests) fuzz-all testBinaries;
+      quality-report = callPackage ./quality-report { };
+      govulncheck-fresh = callPackage ./govulncheck-fresh.nix { };
+    }
+  );
+  inherit (scope) callPackage settings tests;
+
+  # The binary and its OCI image, once per build variant: icmpengine,
+  # icmpengine-debug, oci-icmpengine, ...
+  variants = lib.concatMapAttrs (
+    variant: _:
+    let
+      icmpengine = scope.icmpengine.override { inherit variant; };
+    in
+    {
+      ${icmpengine.pname} = icmpengine;
+      "oci-${icmpengine.pname}" = callPackage ./oci.nix { inherit icmpengine; };
+    }
+  ) settings.variants;
+
+  # microVM tests: KVM guests, x86_64 only.
+  vms = lib.optionalAttrs pkgs.stdenv.hostPlatform.isx86_64 (callPackage ./microvms { });
+
+  app = drv: {
+    type = "app";
+    program = lib.getExe drv;
+    meta = { inherit (drv.meta) description; };
   };
-  vendoredSource = goMods.vendoredSource;
-
-  # OCI image(s) — one per build variant.
-  containers = import ./containers { inherit pkgs lib binaries; };
-
-  # Static analysis checks.
-  checks = import ./checks {
-    inherit
-      pkgs
-      lib
-      src
-      vendoredSource
-      binaries
-      ;
-  };
-
-  # Behavioural test runners.
-  tests = import ./tests { inherit pkgs lib vendoredSource; };
-
-  # Tier 2 lint — exposed as a package (non-gating), not a check.
-  golangci-lint-comprehensive = import ./checks/golangci-lint-comprehensive.nix {
-    inherit pkgs lib vendoredSource;
-  };
-
-  # Pedantic code-quality aggregator (every tool, never fails, one markdown report).
-  qualityReport = import ./quality-report { inherit pkgs lib vendoredSource; };
-
-  # Dev shell.
-  devshell = import ./devshell.nix { inherit pkgs lib; };
 in
 {
-  packages =
-    # Per-binary attrs (icmpengine, icmpengine-debug, icmpengine-stripped, default).
-    (removeAttrs binaries [ "byVariant" ]) // {
-      # OCI images.
-      inherit (containers)
-        oci-icmpengine
-        oci-icmpengine-debug
-        oci-icmpengine-stripped
-        ;
+  inherit (scope) formatter;
 
-      # Test runners exposed as buildable packages.
+  packages =
+    variants
+    # Tier 2 lint: complexity, duplication, naming. Reports, not gates:
+    # golangci-lint-comprehensive, golangci-lint-comprehensive-cmd.
+    // lib.mapAttrs' (
+      suffix: module:
+      let
+        name = "golangci-lint-comprehensive${suffix}";
+      in
+      lib.nameValuePair name (
+        scope.mkGoCheck (module // scope.checkTools.go.golangci-lint-comprehensive // { inherit name; })
+      )
+    ) scope.goModules
+    // {
+      default = scope.icmpengine;
+      inherit (tests) coverage fuzz-all;
+      inherit (scope) quality-report;
+      test-binaries = tests.testBinaries;
+    };
+
+  # callPackage adds `override` to the set it returns; keep the derivations.
+  checks =
+    lib.filterAttrs (_: lib.isDerivation) (callPackage ./checks { })
+    // {
       test-go-unit = tests.go-unit;
       test-go-race = tests.go-race;
+      test-fuzz = tests.fuzz;
+    }
+    // vms.checks or { };
 
-      # Tier 2 lint + aggregated quality report (buildable, non-gating).
-      inherit golangci-lint-comprehensive;
-      quality-report = qualityReport;
-    };
+  apps = lib.mapAttrs (_: app) (
+    {
+      default = scope.icmpengine;
+      inherit (scope) quality-report govulncheck-fresh;
+      inherit (tests) fuzz-all bench;
+    }
+    // vms.apps or { }
+  );
 
-  devShells.default = devshell;
-
-  checks = checks // {
-    # Race-detector run participates in `nix flake check`.
-    test-go-race = tests.go-race;
-  };
-
-  apps = {
-    default = {
-      type = "app";
-      program = "${binaries.icmpengine}/bin/icmpengine";
-      meta.description = "Run the icmpengine CLI (non-privileged ICMP ping engine)";
-    };
-    quality-report = {
-      type = "app";
-      program = "${qualityReport}/bin/quality-report";
-      meta.description = "Print the aggregated static-analysis quality report";
-    };
-  };
+  devShells.default = callPackage ./devshell.nix { };
 }

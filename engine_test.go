@@ -149,7 +149,7 @@ func TestPingAll(t *testing.T) {
 
 // TestStartCloseLoop starts and closes fresh engines repeatedly.
 func TestStartCloseLoop(t *testing.T) {
-	for i := 0; i < 10; i++ {
+	for range 10 {
 		eng, err := icmpengine.New(
 			icmpengine.WithLogger(testLogger()),
 			icmpengine.WithTimeout(timeoutT),

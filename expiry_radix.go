@@ -64,7 +64,7 @@ func setOcc(occ *[radixWords]uint64, d uint8)   { occ[d>>6] |= 1 << (d & 63) }
 func clearOcc(occ *[radixWords]uint64, d uint8) { occ[d>>6] &^= 1 << (d & 63) }
 
 func lowestOcc(occ *[radixWords]uint64) uint8 {
-	for w := 0; w < radixWords; w++ {
+	for w := range radixWords {
 		if occ[w] != 0 {
 			return uint8(w*64 + bits.TrailingZeros64(occ[w]))
 		}
@@ -76,7 +76,7 @@ func (q *radixExpiry) insert(p *pending) *rentry {
 	k := radixKey(p)
 	node := q.root
 	node.count++
-	for lvl := 0; lvl < radixDigits; lvl++ {
+	for lvl := range radixDigits {
 		d := radixDigit(k, lvl)
 		setOcc(&node.occ, d)
 		child := node.child[d]

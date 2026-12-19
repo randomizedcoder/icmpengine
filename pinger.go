@@ -163,7 +163,7 @@ func (e *Engine) Ping(ctx context.Context, addr netip.Addr, count int, interval 
 	startTime := time.Now()
 	canceled := false
 
-	for i := 0; i < count; i++ {
+	for i := range count {
 		loopStart := time.Now()
 		drop := pc.dropProb > 0 && fakeDrop(pc.dropProb)
 
@@ -271,6 +271,31 @@ const (
 // writePacket is an indirection over writeTo so tests can inject send errors.
 var writePacket = writeTo
 
+// staleSendRetries is how many times a rejected echo request is written again
+// before it counts as rejected. When an ICMP error arrives, the kernel also
+// parks its errno in the socket (sk_err), and the next sendto on that socket
+// fails with it, and clears it, without transmitting. The socket is shared by
+// every concurrent Ping, so that send is usually for another address: the
+// error belongs to an earlier probe, which still gets it from the error queue.
+// A stale error does not repeat, so the retry goes out; a genuine rejection
+// (EMSGSIZE above the path MTU, no local route) fails every attempt. More than
+// one retry because draining one queued error re-arms sk_err with the next.
+const staleSendRetries = 2
+
+// writeWithRetry writes wb, retrying per-packet errors staleSendRetries times
+// (see staleSendRetries). It returns the last error, and whether any attempt
+// failed with a per-packet error: the caller must then drain the error queue,
+// since the receiver only drains it when a read reports sk_err, and this send
+// consumed that.
+func writeWithRetry(socket *icmp.PacketConn, wb []byte, dst *net.UDPAddr) (sawPacketErr bool, err error) {
+	err = writePacket(socket, wb, dst)
+	for r := 0; r < staleSendRetries && err != nil && isPacketSendErr(err); r++ {
+		sawPacketErr = true
+		err = writePacket(socket, wb, dst)
+	}
+	return sawPacketErr || (err != nil && isPacketSendErr(err)), err
+}
+
 // isPacketSendErr reports whether a write error affects only this packet (the
 // destination or path is the problem), as opposed to the socket itself.
 func isPacketSendErr(err error) bool {
@@ -339,7 +364,12 @@ func (e *Engine) sendPacket(addr netip.Addr, proto protocol, socket *icmp.Packet
 	}
 
 	if !e.fakeSuccess && !drop {
-		if werr := writePacket(socket, wb, dst); werr != nil {
+		sawPacketErr, werr := writeWithRetry(socket, wb, dst)
+		if werr == nil && sawPacketErr && socket != nil {
+			// The error was another probe's: deliver what it left queued.
+			e.drainErrQueue(icmpSocket{p: proto, c: socket})
+		}
+		if werr != nil {
 			e.mu.Lock()
 			e.queue.remove(addr, seq)
 			e.mu.Unlock()
@@ -353,21 +383,21 @@ func (e *Engine) sendPacket(addr netip.Addr, proto protocol, socket *icmp.Packet
 	return sendOK, nil, nil
 }
 
-// localSendError describes a packet the kernel refused to send. For EMSGSIZE
-// it drains the error queue, where the kernel left the cached path MTU (any
-// ICMP errors found on the way are dispatched as usual).
+// localSendError describes a packet the kernel refused to send. It drains the
+// error queue: for EMSGSIZE the kernel left the cached path MTU there, and any
+// ICMP errors for other probes are dispatched as usual (the failed send
+// consumed the sk_err that would have made the receiver drain them).
 func (e *Engine) localSendError(proto protocol, socket *icmp.PacketConn, addr netip.Addr, werr error) *ICMPError {
 	ie := &ICMPError{Kind: LocalError}
-	var errno syscall.Errno
-	if errors.As(werr, &errno) {
+	if errno, ok := errors.AsType[syscall.Errno](werr); ok {
 		ie.Errno = errno
 	}
-	if errno != syscall.EMSGSIZE || socket == nil {
+	if socket == nil {
 		return ie
 	}
 	events, err := icmpSocket{p: proto, c: socket}.readErrQueue()
 	if err != nil {
-		e.logger.Debug("reading icmp error queue after EMSGSIZE", "err", err)
+		e.logger.Debug("reading icmp error queue after a rejected send", "err", err)
 	}
 	for _, ev := range events {
 		if !ev.hasSeq && ev.err.Kind == LocalError && ev.dst == addr && ev.err.MTU > 0 {

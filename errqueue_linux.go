@@ -42,6 +42,16 @@ const sizeofSockExtendedErr = 16
 // but the kernel returns as much of the original packet as fits.
 const errQueueBufSize = 128
 
+// errQueueOOBSize bounds the control messages of one error-queue read. The
+// kernel attaches IP(V6)_RECVERR last: for an ICMP-origin entry it first puts
+// the socket's enabled receive options (IP_TTL / IPV6_HOPLIMIT, which
+// enableErrQueue turns on, and possibly IPV6_PKTINFO). A buffer sized for
+// RECVERR alone is truncated (MSG_CTRUNC). For IPv4 the cut fell just after
+// the offender address, so entries still parsed; for IPv6 it removed the
+// address, so every ICMPv6 error was dropped as unparseable.
+var errQueueOOBSize = unix.CmsgSpace(4) + unix.CmsgSpace(unix.SizeofInet6Pktinfo) +
+	unix.CmsgSpace(sizeofSockExtendedErr+unix.SizeofSockaddrInet6)
+
 // enableErrQueue turns on error-queue reporting (IP_RECVERR / IPV6_RECVERR)
 // and reply TTL / hop-limit control messages on the socket.
 func enableErrQueue(sock *icmp.PacketConn, p protocol) error {
@@ -85,7 +95,7 @@ func (s icmpSocket) readErrQueue() ([]icmpErrorEvent, error) {
 		readErr error
 	)
 	buf := make([]byte, errQueueBufSize)
-	oob := make([]byte, unix.CmsgSpace(sizeofSockExtendedErr+unix.SizeofSockaddrInet6))
+	oob := make([]byte, errQueueOOBSize)
 	cerr := rc.Control(func(fd uintptr) {
 		for {
 			n, oobn, _, from, err := unix.Recvmsg(int(fd), buf, oob, unix.MSG_ERRQUEUE|unix.MSG_DONTWAIT)

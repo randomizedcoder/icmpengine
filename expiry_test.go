@@ -61,7 +61,7 @@ func TestTrackerPeekOrder(t *testing.T) {
 		}
 
 		// Peek/remove should yield ascending expiry: seq 0,1,2.
-		for want := sequence(0); want < 3; want++ {
+		for want := range sequence(3) {
 			p, ok := q.peek()
 			if !ok {
 				t.Fatalf("peek returned !ok at want=%d", want)
@@ -89,7 +89,7 @@ func TestTrackerRemoveMiddle(t *testing.T) {
 		base := time.Unix(1_700_000_000, 0)
 		ip := mustAddr("::1")
 
-		for i := sequence(0); i < 5; i++ {
+		for i := range sequence(5) {
 			q.push(newPending(ip, i, base.Add(time.Duration(i)*time.Millisecond)))
 		}
 
@@ -128,7 +128,7 @@ func TestTrackerDeleteAddr(t *testing.T) {
 		v4 := mustAddr("127.0.0.1")
 		v6 := mustAddr("::1")
 
-		for i := sequence(0); i < 3; i++ {
+		for i := range sequence(3) {
 			q.push(newPending(v4, i, base.Add(time.Duration(i)*time.Millisecond)))
 			q.push(newPending(v6, i, base.Add(time.Duration(i)*time.Millisecond)))
 		}
@@ -184,7 +184,7 @@ func TestTrackerDifferential(t *testing.T) {
 				liveList = out
 			}
 
-			for i := 0; i < 8000; i++ {
+			for i := range 8000 {
 				op := rng.IntN(4)
 				if len(liveList) == 0 {
 					op = 0 // must push when empty

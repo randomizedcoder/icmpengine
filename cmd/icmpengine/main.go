@@ -100,13 +100,9 @@ func main() {
 		opts = append(opts, icmpengine.WithSource(srcAddr))
 	}
 
-	eng, err := icmpengine.New(opts...)
+	eng, err := startEngine(ctx, opts)
 	if err != nil {
-		logger.Error("creating engine", "err", err)
-		os.Exit(1)
-	}
-	if err := eng.Start(ctx); err != nil {
-		logger.Error("starting engine", "err", err)
+		logger.Error("engine", "err", err)
 		os.Exit(1)
 	}
 	defer func() {
@@ -126,22 +122,39 @@ func main() {
 		logger.Error("ping", "err", err)
 	}
 	for i := range results {
-		r := &results[i]
-		loss := 0.0
-		if r.Count > 0 {
-			loss = 100 * float64(r.Failures) / float64(r.Count)
-		}
-		fmt.Printf("%-39s sent=%d success=%d loss=%.1f%% min=%s mean=%s max=%s stddev=%s\n",
-			r.IP, r.Count, r.Successes, loss, r.Min, r.Mean, r.Max, r.StdDev)
-		if len(r.HopLimits) > 0 && r.HopLimits[0] >= 0 {
-			fmt.Printf("%-39s reply-ttl=%d\n", "", r.HopLimits[0])
-		}
-		if r.PathMTU > 0 {
-			fmt.Printf("%-39s path-mtu=%d\n", "", r.PathMTU)
-		}
-		for _, ie := range r.ICMPErrors {
-			fmt.Printf("%-39s %s\n", "", ie.Error())
-		}
+		printResult(&results[i])
+	}
+}
+
+// startEngine creates an engine and starts it.
+func startEngine(ctx context.Context, opts []icmpengine.Option) (*icmpengine.Engine, error) {
+	eng, err := icmpengine.New(opts...)
+	if err != nil {
+		return nil, fmt.Errorf("creating engine: %w", err)
+	}
+	if err := eng.Start(ctx); err != nil {
+		return nil, fmt.Errorf("starting engine: %w", err)
+	}
+	return eng, nil
+}
+
+// printResult writes one destination's summary line, then its reply TTL,
+// path MTU and ICMP errors when there are any.
+func printResult(r *icmpengine.Result) {
+	loss := 0.0
+	if r.Count > 0 {
+		loss = 100 * float64(r.Failures) / float64(r.Count)
+	}
+	fmt.Printf("%-39s sent=%d success=%d loss=%.1f%% min=%s mean=%s max=%s stddev=%s\n",
+		r.IP, r.Count, r.Successes, loss, r.Min, r.Mean, r.Max, r.StdDev)
+	if len(r.HopLimits) > 0 && r.HopLimits[0] >= 0 {
+		fmt.Printf("%-39s reply-ttl=%d\n", "", r.HopLimits[0])
+	}
+	if r.PathMTU > 0 {
+		fmt.Printf("%-39s path-mtu=%d\n", "", r.PathMTU)
+	}
+	for _, ie := range r.ICMPErrors {
+		fmt.Printf("%-39s %s\n", "", ie.Error())
 	}
 }
 
