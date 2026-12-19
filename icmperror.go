@@ -1,0 +1,112 @@
+package icmpengine
+
+import (
+	"fmt"
+	"net/netip"
+	"syscall"
+)
+
+// ICMPErrorKind classifies why an echo request failed before its timeout.
+type ICMPErrorKind uint8
+
+const (
+	// Unreachable: an ICMP/ICMPv6 Destination Unreachable (other than
+	// fragmentation-needed) came back.
+	Unreachable ICMPErrorKind = iota + 1
+	// TimeExceeded: the TTL / hop limit ran out on the way (see WithTTL).
+	TimeExceeded
+	// PacketTooBig: IPv4 fragmentation-needed or ICMPv6 Packet Too Big; MTU
+	// holds the next-hop MTU the router reported (see WithDontFragment).
+	PacketTooBig
+	// ParameterProblem: a router rejected a header field.
+	ParameterProblem
+	// LocalError: the local kernel refused to send the packet (Errno says why;
+	// for EMSGSIZE, MTU holds the cached path MTU).
+	LocalError
+)
+
+// String returns a short lower-case name for the kind.
+func (k ICMPErrorKind) String() string {
+	switch k {
+	case Unreachable:
+		return "unreachable"
+	case TimeExceeded:
+		return "time-exceeded"
+	case PacketTooBig:
+		return "packet-too-big"
+	case ParameterProblem:
+		return "parameter-problem"
+	case LocalError:
+		return "local-error"
+	default:
+		return fmt.Sprintf("ICMPErrorKind(%d)", uint8(k))
+	}
+}
+
+// ICMPError describes one echo request that failed because of an ICMP error
+// (or a local send error) rather than a timeout. Reported in Result.ICMPErrors.
+type ICMPError struct {
+	// Seq is the packet's index within the Ping (0..count-1).
+	Seq int
+	// From is the address that sent the ICMP error (often a router on the
+	// path). It is the zero Addr for local errors.
+	From netip.Addr
+	Kind ICMPErrorKind
+	// Type and Code are the raw ICMP (or ICMPv6) type and code; 0 for local
+	// errors.
+	Type, Code uint8
+	// MTU is the reported MTU for PacketTooBig and local EMSGSIZE, else 0.
+	MTU int
+	// Errno is the kernel's errno for the error (e.g. EHOSTUNREACH).
+	Errno syscall.Errno
+}
+
+// Error implements error.
+func (e ICMPError) Error() string {
+	s := fmt.Sprintf("icmpengine: seq %d: %s", e.Seq, e.Kind)
+	if e.From.IsValid() {
+		s += " from " + e.From.String()
+	}
+	if e.MTU > 0 {
+		s += fmt.Sprintf(" (mtu %d)", e.MTU)
+	}
+	if e.Errno != 0 {
+		s += ": " + e.Errno.Error()
+	}
+	return s
+}
+
+// icmpErrorEvent is one entry read from a socket's error queue: an ICMP error
+// (or local error) about an echo request we sent.
+type icmpErrorEvent struct {
+	dst    netip.Addr // original destination of the echo request
+	seq    sequence   // wire sequence of the echo request (valid if hasSeq)
+	hasSeq bool       // local errors carry no packet, hence no sequence
+	err    ICMPError  // Seq is filled in by the Ping that owns the packet
+}
+
+// handleICMPError resolves the outstanding echo request an ICMP error refers
+// to, so its Ping records the failure immediately instead of at timeout.
+// Events for unknown (addr, seq) — stale, already answered, or already timed
+// out — are dropped.
+func (e *Engine) handleICMPError(ev icmpErrorEvent) {
+	if !ev.hasSeq {
+		e.logger.Debug("icmp error without sequence ignored", "dst", ev.dst, "err", ev.err)
+		return
+	}
+	e.mu.Lock()
+	p, ok := e.queue.remove(ev.dst, ev.seq)
+	if !ok {
+		e.mu.Unlock()
+		e.logger.Debug("icmp error for unknown ping", "dst", ev.dst, "seq", ev.seq, "kind", ev.err.Kind)
+		return
+	}
+	ch := e.failedChs[ev.dst]
+	e.mu.Unlock()
+
+	if ch != nil {
+		ie := ev.err
+		// Buffered to the ping's count and each sequence resolves once.
+		ch <- pingFailed{Seq: ev.seq, Send: p.send, Err: &ie}
+	}
+}

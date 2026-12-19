@@ -20,7 +20,7 @@ func echoReply(seq sequence, n int) []byte {
 
 // injectReply feeds a datagram into the engine as if a receiver read it.
 func injectReply(e *Engine, from netip.Addr, seq sequence, n int) {
-	e.handleReply(echoReply(seq, n), &net.UDPAddr{IP: net.IP(from.AsSlice())}, time.Now(), proto4, 0)
+	e.handleReply(echoReply(seq, n), -1, &net.UDPAddr{IP: net.IP(from.AsSlice())}, time.Now(), proto4, 0)
 }
 
 // TestStaleReplyMatching checks that a reply to an earlier, timed-out Ping is

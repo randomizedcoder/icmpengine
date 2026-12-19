@@ -166,6 +166,25 @@ probes the path MTU. On non-Linux platforms `Start` returns
 ```go
 eng, _ := icmpengine.New(icmpengine.WithDontFragment(true))
 res, _ := eng.Ping(ctx, addr, 1, 0, icmpengine.PayloadSize(1472)) // fails if the path MTU is smaller
+fmt.Println(res.PathMTU) // e.g. 1400, reported by the router (or 1500 from the local route)
+```
+
+### ICMP errors and reply hop limits
+
+On Linux the engine enables `IP_RECVERR` / `IPV6_RECVERR`, so a packet that
+draws an ICMP error fails immediately instead of waiting for its timeout, and
+the error is reported in `Result.ICMPErrors` (`Unreachable`, `TimeExceeded`,
+`PacketTooBig`, `ParameterProblem`, or `LocalError` when the kernel refused to
+send it), with the reporting router's address and any MTU. `Result.PathMTU` is
+the smallest MTU reported. `Result.HopLimits` holds each reply's TTL / hop
+limit alongside `RTTs`. Other platforms do not report these: such packets time
+out and `HopLimits` entries are `-1`.
+
+```go
+res, _ := eng.Ping(ctx, addr, 3, time.Second)
+for _, e := range res.ICMPErrors {
+	fmt.Println(e) // icmpengine: seq 1: time-exceeded from 192.0.2.254: no route to host
+}
 ```
 
 The CLI exposes these as `-size` (bytes), `-dscp` (0–63), `-ttl` (1–255),

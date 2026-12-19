@@ -85,7 +85,7 @@ func (e *Engine) receiver(proto protocol, index int, socket socketReader) {
 		readDeadline := time.Duration(float64(e.readDeadline) * timeoutsInARowCalculator(timeoutsInARow))
 		_ = socket.SetReadDeadline(time.Now().Add(readDeadline))
 
-		n, peer, err := socket.ReadFrom(*buf)
+		n, hopLimit, peer, err := socket.readMsg(*buf)
 		receiveTime := time.Now()
 
 		var netErr net.Error
@@ -93,7 +93,7 @@ func (e *Engine) receiver(proto protocol, index int, socket socketReader) {
 		case err == nil:
 			timeoutsInARow, errsInARow = 0, 0
 			if n > 0 {
-				e.handleReply((*buf)[:n], peer, receiveTime, proto, index)
+				e.handleReply((*buf)[:n], hopLimit, peer, receiveTime, proto, index)
 			}
 		case errors.As(err, &netErr) && netErr.Timeout():
 			timeoutsInARow++
@@ -111,6 +111,13 @@ func (e *Engine) receiver(proto protocol, index int, socket socketReader) {
 			e.cancel()
 			return
 		default:
+			// A pending ICMP error surfaces as a read error: drain and
+			// dispatch the error queue. If that explained it, carry on at
+			// full speed; otherwise back off.
+			if e.drainErrQueue(socket) > 0 {
+				errsInARow = 0
+				break
+			}
 			errsInARow++
 			if errsInARow == 1 || errsInARow%readErrLogEvery == 0 {
 				e.logger.Debug("receiver read error, continuing", "proto", proto, "index", index, "err", err, "inARow", errsInARow)
@@ -122,6 +129,19 @@ func (e *Engine) receiver(proto protocol, index int, socket socketReader) {
 		}
 		bufPool.Put(buf)
 	}
+}
+
+// drainErrQueue reads every queued ICMP error from socket and resolves the
+// pings they refer to. It returns how many entries were read.
+func (e *Engine) drainErrQueue(socket socketReader) int {
+	events, err := socket.readErrQueue()
+	if err != nil {
+		e.logger.Debug("reading icmp error queue", "err", err)
+	}
+	for _, ev := range events {
+		e.handleICMPError(ev)
+	}
+	return len(events)
 }
 
 // readErrBackoff returns the delay after the n-th consecutive transient read
@@ -144,16 +164,9 @@ func (e *Engine) sleepCtx(d time.Duration) bool {
 	}
 }
 
-// socketReader is the subset of *icmp.PacketConn the receiver needs; it also
-// allows the receiver loop to be exercised without a real socket.
-type socketReader interface {
-	SetReadDeadline(t time.Time) error
-	ReadFrom(b []byte) (int, net.Addr, error)
-}
-
 // handleReply parses a received datagram, matches it to an outstanding ping,
 // and forwards a pingSuccess to the waiting Ping call.
-func (e *Engine) handleReply(buf []byte, peer net.Addr, receiveTime time.Time, proto protocol, index int) {
+func (e *Engine) handleReply(buf []byte, hopLimit int, peer net.Addr, receiveTime time.Time, proto protocol, index int) {
 	echoReply, err := ParseICMPEchoReply(buf)
 	if err != nil {
 		e.logger.Debug("parse reply failed", "proto", proto, "index", index, "err", err)
@@ -190,6 +203,7 @@ func (e *Engine) handleReply(buf []byte, peer net.Addr, receiveTime time.Time, p
 			Send:     p.send,
 			Received: receiveTime,
 			RTT:      receiveTime.Sub(p.send),
+			HopLimit: hopLimit,
 		}
 	}
 }

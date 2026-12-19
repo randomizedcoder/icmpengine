@@ -182,9 +182,12 @@ func WithSource(addr netip.Addr) Option { return func(c *config) { c.source = ad
 // WithDontFragment sets the IPv4 Don't-Fragment bit (and the IPv6 equivalent) on
 // outgoing echo requests by enabling path-MTU discovery on the socket
 // (IP_MTU_DISCOVER / IPV6_MTU_DISCOVER = DO). Combined with WithPayloadSize it
-// lets a caller probe the path MTU without privileged raw sockets. It is applied
-// at Start; on platforms other than Linux, Start returns
-// ErrDontFragmentUnsupported. Defaults to false.
+// lets a caller probe the path MTU without privileged raw sockets: a probe too
+// big for the path fails with a PacketTooBig ICMPError from the router that
+// dropped it, and later probes larger than the kernel's cached path MTU fail
+// at once with a LocalError (EMSGSIZE); both carry the MTU, and the smallest
+// is reported as Result.PathMTU. It is applied at Start; on platforms other
+// than Linux, Start returns ErrDontFragmentUnsupported. Defaults to false.
 func WithDontFragment(b bool) Option { return func(c *config) { c.dontFragment = b } }
 
 // WithIPv4 enables or disables the IPv4 socket and its receivers. Defaults to
@@ -241,7 +244,7 @@ type Engine struct {
 	socketsOpen bool
 	queue       expiryTracker
 	successChs  map[netip.Addr]chan pingSuccess
-	expiredChs  map[netip.Addr]chan pingExpired
+	failedChs   map[netip.Addr]chan pingFailed
 	expirerRun  bool
 	// available holds the families usable by Ping: those whose socket opened
 	// at Start (or every enabled family in fake-success mode).
@@ -320,7 +323,7 @@ func New(opts ...Option) (*Engine, error) {
 		sockets:      make(map[protocol]*icmp.PacketConn),
 		queue:        newExpiryTracker(c.backend),
 		successChs:   make(map[netip.Addr]chan pingSuccess),
-		expiredChs:   make(map[netip.Addr]chan pingExpired),
+		failedChs:    make(map[netip.Addr]chan pingFailed),
 		available:    make(map[protocol]bool),
 	}
 	return e, nil
@@ -382,7 +385,7 @@ func (e *Engine) startReceivers() {
 		}
 		for r := 0; r < e.receivers[p]; r++ {
 			e.receiversWG.Add(1)
-			go e.receiver(p, r, socket)
+			go e.receiver(p, r, icmpSocket{p: p, c: socket})
 			if e.splay && e.receivers[p] > 0 {
 				splay := time.Duration(float64(e.readDeadline) / float64(e.receivers[p]))
 				select {

@@ -10,7 +10,8 @@ import (
 )
 
 // configureSocket applies the per-socket IP options the engine sets once, at
-// open time: DSCP marking, TTL / hop limit and the Don't-Fragment bit. IPv4
+// open time: DSCP marking, TTL / hop limit, the Don't-Fragment bit, and (on
+// Linux) ICMP error and reply hop-limit reporting. IPv4
 // exposes these only as persistent socket-level options, so they are set here
 // rather than per packet.
 func configureSocket(sock *icmp.PacketConn, p protocol, dscp, ttl int, dontFragment bool) error {
@@ -20,7 +21,10 @@ func configureSocket(sock *icmp.PacketConn, p protocol, dscp, ttl int, dontFragm
 	if err := applyTTL(sock, p, ttl); err != nil {
 		return err
 	}
-	return applyDontFragment(sock, p, dontFragment)
+	if err := applyDontFragment(sock, p, dontFragment); err != nil {
+		return err
+	}
+	return enableErrQueue(sock, p)
 }
 
 // applyDSCP writes the 6-bit DSCP value into the socket's IPv4 ToS / IPv6

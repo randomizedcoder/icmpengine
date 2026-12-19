@@ -152,11 +152,11 @@ func TestResultStats(t *testing.T) {
 			var st rttStats
 			for i, o := range tc.outcomes {
 				if o == lost {
-					recordFailure(&r)
+					recordFailure(&r, nil, i)
 					continue
 				}
 				ooo := tc.outOfOrder != nil && tc.outOfOrder[i]
-				recordSuccess(&r, &st, o, ooo)
+				recordSuccess(&r, &st, o, -1, ooo)
 			}
 			r = finishResult(r, st, pingConfig{sortRTTs: tc.sort}, time.Now())
 

@@ -52,7 +52,7 @@ func (e *Engine) expirer() {
 
 			now := time.Now()
 			if ch != nil {
-				ch <- pingSuccess{Seq: p.seq, Send: p.send, Received: now, RTT: now.Sub(p.send)}
+				ch <- pingSuccess{Seq: p.seq, Send: p.send, Received: now, RTT: now.Sub(p.send), HopLimit: -1}
 			}
 			continue
 		}
@@ -75,11 +75,11 @@ func (e *Engine) expirer() {
 			e.mu.Unlock()
 			continue
 		}
-		ch := e.expiredChs[addr]
+		ch := e.failedChs[addr]
 		e.mu.Unlock()
 
 		if ch != nil {
-			ch <- pingExpired{Seq: expired.seq, Send: expired.send}
+			ch <- pingFailed{Seq: expired.seq, Send: expired.send}
 		}
 	}
 }
