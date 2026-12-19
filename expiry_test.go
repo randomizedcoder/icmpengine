@@ -254,3 +254,176 @@ func TestTrackerPushDuplicate(t *testing.T) {
 		}
 	})
 }
+
+// trackerIndexLen reports how many addresses q's index knows.
+func trackerIndexLen(t *testing.T, q expiryTracker) int {
+	t.Helper()
+	switch q := q.(type) {
+	case *heapExpiry:
+		return len(q.index)
+	case *btreeExpiry:
+		return len(q.index)
+	case *daryExpiry:
+		return len(q.index)
+	case *radixExpiry:
+		return len(q.index)
+	case *pairingExpiry:
+		return len(q.index)
+	case *wheelExpiry:
+		return len(q.index)
+	}
+	t.Fatalf("unknown tracker %T", q)
+	return 0
+}
+
+// trackerFreeLen reports the longest free list q keeps (0 for the backends
+// that have none).
+func trackerFreeLen(q expiryTracker) int {
+	switch q := q.(type) {
+	case *radixExpiry:
+		return max(len(q.freeInner.nodes), len(q.freeLeaf.nodes), len(q.freeEntry.nodes))
+	case *pairingExpiry:
+		return len(q.free.nodes)
+	case *wheelExpiry:
+		return len(q.free.nodes)
+	}
+	return 0
+}
+
+// TestTrackerIndexRetention covers the bookkeeping the backends keep between
+// operations so that steady-state pushes allocate nothing: an address stays
+// indexed until deleteAddr, and removed nodes wait on a bounded free list.
+// Neither may change what the tracker returns or grow without bound.
+func TestTrackerIndexRetention(t *testing.T) {
+	base := time.Unix(1_700_000_000, 0)
+	ip := mustAddr("192.0.2.1")
+	type result struct {
+		found    bool // the row's last remove found an entry
+		second   bool // ...and it was the second pending pushed
+		length   int  // q.len() at the end
+		indexed  int  // addresses left in the index
+		freeOver bool // a free list grew past freeListCap
+	}
+	tests := []struct {
+		description string
+		run         func(t *testing.T, q expiryTracker) result
+		expected    result
+	}{
+		{
+			description: "positive: push, remove, push the same (addr, seq) again",
+			run: func(t *testing.T, q expiryTracker) result {
+				first, second := newPending(ip, 7, base), newPending(ip, 7, base.Add(time.Second))
+				q.push(first)
+				q.remove(ip, 7)
+				q.push(second)
+				got, ok := q.remove(ip, 7)
+				return result{found: ok, second: got == second, length: q.len(), indexed: trackerIndexLen(t, q)}
+			},
+			expected: result{found: true, second: true, indexed: 1},
+		},
+		{
+			description: "positive: an emptied address is found again by peek after a new push",
+			run: func(t *testing.T, q expiryTracker) result {
+				q.push(newPending(ip, 7, base))
+				q.remove(ip, 7)
+				second := newPending(ip, 8, base.Add(time.Second))
+				q.push(second)
+				got, ok := q.peek()
+				return result{found: ok, second: got == second, length: q.len(), indexed: trackerIndexLen(t, q)}
+			},
+			expected: result{found: true, second: true, length: 1, indexed: 1},
+		},
+		{
+			description: "negative: remove from an address whose entries were all removed",
+			run: func(t *testing.T, q expiryTracker) result {
+				q.push(newPending(ip, 7, base))
+				q.remove(ip, 7)
+				_, ok := q.remove(ip, 7)
+				return result{found: ok, length: q.len(), indexed: trackerIndexLen(t, q)}
+			},
+			expected: result{indexed: 1},
+		},
+		{
+			description: "negative: remove after deleteAddr",
+			run: func(t *testing.T, q expiryTracker) result {
+				q.push(newPending(ip, 7, base))
+				q.deleteAddr(ip)
+				_, ok := q.remove(ip, 7)
+				return result{found: ok, length: q.len(), indexed: trackerIndexLen(t, q)}
+			},
+			expected: result{},
+		},
+		{
+			description: "boundary: deleteAddr on an address with no entries left",
+			run: func(t *testing.T, q expiryTracker) result {
+				q.push(newPending(ip, 7, base))
+				q.remove(ip, 7)
+				q.deleteAddr(ip)
+				q.deleteAddr(ip) // and again, now that it is unknown
+				_, ok := q.peek()
+				return result{found: ok, length: q.len(), indexed: trackerIndexLen(t, q)}
+			},
+			expected: result{},
+		},
+		{
+			description: "corner: 1,000 addresses pushed and removed once, then deleteAddr for each",
+			run: func(t *testing.T, q expiryTracker) result {
+				addrs := makeBenchAddrs(1000)
+				for i, a := range addrs {
+					q.push(newPending(a, 1, base.Add(time.Duration(i)*time.Millisecond)))
+				}
+				for _, a := range addrs {
+					q.remove(a, 1)
+				}
+				kept := trackerIndexLen(t, q)
+				for _, a := range addrs {
+					q.deleteAddr(a)
+				}
+				if kept != len(addrs) {
+					t.Errorf("index held %d addresses before deleteAddr, want %d", kept, len(addrs))
+				}
+				return result{length: q.len(), indexed: trackerIndexLen(t, q), freeOver: trackerFreeLen(q) > freeListCap}
+			},
+			expected: result{},
+		},
+		{
+			description: "corner: 2,000 distinct expiries pushed, then removed: the free lists stay capped",
+			run: func(t *testing.T, q expiryTracker) result {
+				for i := range 2000 {
+					q.push(newPending(ip, sequence(i), base.Add(time.Duration(i)*time.Hour))) //nolint:gosec // i < 2000
+				}
+				for i := range 2000 {
+					q.remove(ip, sequence(i)) //nolint:gosec // i < 2000
+				}
+				return result{length: q.len(), indexed: trackerIndexLen(t, q), freeOver: trackerFreeLen(q) > freeListCap}
+			},
+			expected: result{indexed: 1},
+		},
+		{
+			description: "corner: a recycled node carries nothing over to its next entry",
+			run: func(t *testing.T, q expiryTracker) result {
+				// Fill the free lists, then check order on a fresh population.
+				for i := range 100 {
+					q.push(newPending(ip, sequence(i), base.Add(time.Duration(100-i)*time.Hour))) //nolint:gosec // i < 100
+				}
+				q.deleteAddr(ip)
+				second := newPending(ip, 2, base.Add(time.Minute))
+				q.push(newPending(ip, 1, base.Add(time.Hour)))
+				q.push(second)
+				q.push(newPending(ip, 3, base.Add(2*time.Hour)))
+				got, ok := q.peek()
+				return result{found: ok, second: got == second, length: q.len(), indexed: trackerIndexLen(t, q)}
+			},
+			expected: result{found: true, second: true, length: 3, indexed: 1},
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.description, func(t *testing.T) {
+			forEachBackend(t, func(t *testing.T, q expiryTracker) {
+				if got := tc.run(t, q); got != tc.expected {
+					t.Errorf("got %+v, want %+v", got, tc.expected)
+				}
+			})
+		})
+	}
+}

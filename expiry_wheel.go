@@ -102,6 +102,7 @@ type wheelExpiry struct {
 	overflow *btree.BTreeG[*pending]
 	n        int
 	index    map[netip.Addr]map[sequence]*wnode
+	free     freeList[wnode]
 }
 
 func newWheelExpiry() *wheelExpiry {
@@ -130,12 +131,16 @@ func (q *wheelExpiry) locate(k int64) (lvl, slot int, over bool) {
 	return 0, 0, true
 }
 
+// removeNode takes node out of the wheel and recycles it: the caller must not
+// use node afterwards.
 func (q *wheelExpiry) removeNode(node *wnode) {
 	if node.lvl == -1 {
 		q.overflow.Delete(node.p)
 	} else {
 		q.lvls[node.lvl].unlink(node.slot, node)
 	}
+	*node = wnode{}
+	q.free.put(node)
 }
 
 func (q *wheelExpiry) push(p *pending) {
@@ -151,7 +156,8 @@ func (q *wheelExpiry) push(p *pending) {
 		q.base = p.expiry.UnixNano()
 		q.hasBase = true
 	}
-	node := &wnode{p: p}
+	node := q.free.get()
+	node.p = p
 	lvl, slot, over := q.locate(p.expiry.UnixNano())
 	if over {
 		node.lvl = -1
@@ -196,13 +202,11 @@ func (q *wheelExpiry) remove(addr netip.Addr, seq sequence) (*pending, bool) {
 	if !ok {
 		return nil, false
 	}
+	p := node.p
 	q.removeNode(node)
 	q.n--
 	delete(m, seq)
-	if len(m) == 0 {
-		delete(q.index, addr)
-	}
-	return node.p, true
+	return p, true
 }
 
 func (q *wheelExpiry) deleteAddr(addr netip.Addr) {

@@ -68,9 +68,6 @@ func (t *btreeExpiry) remove(addr netip.Addr, seq sequence) (*pending, bool) {
 	}
 	t.tree.Delete(p)
 	delete(m, seq)
-	if len(m) == 0 {
-		delete(t.index, addr)
-	}
 	return p, true
 }
 

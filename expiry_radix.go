@@ -45,6 +45,10 @@ type rnode struct {
 type radixExpiry struct {
 	root  *rnode
 	index map[netip.Addr]map[sequence]*rentry
+	// Pruned nodes and entries, for reuse. Inner nodes keep their (empty)
+	// child map, so they have a list of their own.
+	freeInner, freeLeaf freeList[rnode]
+	freeEntry           freeList[rentry]
 }
 
 func newRadixExpiry() *radixExpiry {
@@ -81,16 +85,22 @@ func (q *radixExpiry) insert(p *pending) *rentry {
 		setOcc(&node.occ, d)
 		child := node.child[d]
 		if child == nil {
-			child = &rnode{parent: node, digit: d, level: lvl + 1}
 			if lvl+1 < radixDigits {
-				child.child = make(map[uint8]*rnode)
+				child = q.freeInner.get()
+				if child.child == nil {
+					child.child = make(map[uint8]*rnode)
+				}
+			} else {
+				child = q.freeLeaf.get()
 			}
+			child.parent, child.digit, child.level = node, d, lvl+1
 			node.child[d] = child
 		}
 		node = child
 		node.count++
 	}
-	e := &rentry{p: p, leaf: node}
+	e := q.freeEntry.get()
+	e.p, e.leaf = p, node
 	if node.tail == nil {
 		node.head, node.tail = e, e
 	} else {
@@ -101,6 +111,8 @@ func (q *radixExpiry) insert(p *pending) *rentry {
 	return e
 }
 
+// removeEntry takes e out of the trie, pruning the nodes it leaves empty, and
+// recycles e and those nodes: the caller must not use e afterwards.
 func (q *radixExpiry) removeEntry(e *rentry) {
 	leaf := e.leaf
 	if e.prev != nil {
@@ -113,7 +125,8 @@ func (q *radixExpiry) removeEntry(e *rentry) {
 	} else {
 		leaf.tail = e.prev
 	}
-	e.prev, e.next = nil, nil
+	*e = rentry{}
+	q.freeEntry.put(e)
 
 	for node := leaf; node != nil; {
 		node.count--
@@ -121,7 +134,14 @@ func (q *radixExpiry) removeEntry(e *rentry) {
 		if node.count == 0 && parent != nil {
 			clearOcc(&parent.occ, node.digit)
 			delete(parent.child, node.digit)
-			node.parent = nil
+			// An empty node has no children, occupancy bits or entries left.
+			if children := node.child; children != nil {
+				*node = rnode{child: children}
+				q.freeInner.put(node)
+			} else {
+				*node = rnode{}
+				q.freeLeaf.put(node)
+			}
 		}
 		node = parent
 	}
@@ -158,12 +178,10 @@ func (q *radixExpiry) remove(addr netip.Addr, seq sequence) (*pending, bool) {
 	if !ok {
 		return nil, false
 	}
+	p := e.p
 	q.removeEntry(e)
 	delete(m, seq)
-	if len(m) == 0 {
-		delete(q.index, addr)
-	}
-	return e.p, true
+	return p, true
 }
 
 func (q *radixExpiry) deleteAddr(addr netip.Addr) {

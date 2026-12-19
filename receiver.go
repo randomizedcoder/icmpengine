@@ -93,7 +93,7 @@ func (e *Engine) receiver(proto protocol, index int, socket socketReader) {
 		case err == nil:
 			timeoutsInARow, errsInARow = 0, 0
 			if n > 0 {
-				e.handleReply((*buf)[:n], hopLimit, peer, receiveTime, proto, index)
+				e.handleReply((*buf)[:n], hopLimit, peer, receiveTime, proto, index) // bce:ok n is the read's return value
 			}
 		case errors.As(err, &netErr) && netErr.Timeout():
 			timeoutsInARow++
@@ -119,7 +119,7 @@ func (e *Engine) receiver(proto protocol, index int, socket socketReader) {
 				break
 			}
 			errsInARow++
-			if errsInARow == 1 || errsInARow%readErrLogEvery == 0 {
+			if (errsInARow == 1 || errsInARow%readErrLogEvery == 0) && e.debugOn() {
 				e.logger.Debug("receiver read error, continuing", "proto", proto, "index", index, "err", err, "inARow", errsInARow)
 			}
 			if !e.sleepCtx(readErrBackoff(errsInARow, e.readDeadline)) {
@@ -135,7 +135,7 @@ func (e *Engine) receiver(proto protocol, index int, socket socketReader) {
 // pings they refer to. It returns how many entries were read.
 func (e *Engine) drainErrQueue(socket socketReader) int {
 	events, err := socket.readErrQueue()
-	if err != nil {
+	if err != nil && e.debugOn() {
 		e.logger.Debug("reading icmp error queue", "err", err)
 	}
 	for _, ev := range events {
@@ -167,19 +167,19 @@ func (e *Engine) sleepCtx(d time.Duration) bool {
 // handleReply parses a received datagram, matches it to an outstanding ping,
 // and forwards a pingSuccess to the waiting Ping call.
 func (e *Engine) handleReply(buf []byte, hopLimit int, peer net.Addr, receiveTime time.Time, proto protocol, index int) {
-	echoReply, err := ParseICMPEchoReply(buf)
-	if err != nil {
-		e.logger.Debug("parse reply failed", "proto", proto, "index", index, "err", err)
+	echoReply, ok := parseEchoReply(buf)
+	if !ok {
+		if e.debugOn() {
+			e.logger.Debug("parse reply failed", "proto", proto, "index", index, "err", errMessageTooShort)
+		}
 		return
 	}
 
-	host, _, err := net.SplitHostPort(peer.String())
-	if err != nil {
-		host = peer.String()
-	}
-	ip, err := netip.ParseAddr(host)
-	if err != nil {
-		e.logger.Debug("unparseable reply peer", "proto", proto, "index", index, "peer", peer.String())
+	ip, ok := peerAddr(peer)
+	if !ok {
+		if e.debugOn() {
+			e.logger.Debug("unparseable reply peer", "proto", proto, "index", index, "peer", peer)
+		}
 		return
 	}
 	seq := sequence(echoReply.Seq)
@@ -188,7 +188,9 @@ func (e *Engine) handleReply(buf []byte, hopLimit int, peer net.Addr, receiveTim
 	p, ok := e.queue.remove(ip, seq)
 	if !ok {
 		e.mu.Unlock()
-		e.logger.Debug("reply for unknown ping", "ip", ip, "seq", seq)
+		if e.debugOn() {
+			e.logger.Debug("reply for unknown ping", "ip", ip, "seq", seq)
+		}
 		return
 	}
 	ch := e.successChs[ip]
@@ -206,4 +208,54 @@ func (e *Engine) handleReply(buf []byte, hopLimit int, peer net.Addr, receiveTim
 			HopLimit: hopLimit,
 		}
 	}
+}
+
+// peerAddr returns the address a reply came from, IPv4-mapped addresses
+// unmapped and the IPv6 zone kept, so that it compares equal to the address
+// the Ping was sent to. The ICMP sockets hand back a *net.UDPAddr, which is
+// converted without going through its string form; any other net.Addr takes
+// the string route.
+func peerAddr(peer net.Addr) (netip.Addr, bool) {
+	switch a := peer.(type) {
+	case *net.UDPAddr:
+		if a == nil {
+			return netip.Addr{}, false
+		}
+		return ipZoneAddr(a.IP, a.Zone)
+	case *net.IPAddr:
+		if a == nil {
+			return netip.Addr{}, false
+		}
+		return ipZoneAddr(a.IP, a.Zone)
+	case nil:
+		return netip.Addr{}, false
+	}
+	return peerAddrString(peer.String())
+}
+
+// ipZoneAddr converts a net.IP and zone to a netip.Addr.
+func ipZoneAddr(ip net.IP, zone string) (netip.Addr, bool) {
+	addr, ok := netip.AddrFromSlice(ip)
+	if !ok {
+		return netip.Addr{}, false
+	}
+	addr = addr.Unmap()
+	if zone != "" && addr.Is6() {
+		addr = addr.WithZone(zone)
+	}
+	return addr, true
+}
+
+// peerAddrString parses the string form of a net.Addr: "host:port",
+// "[host]:port" or a bare host.
+func peerAddrString(s string) (netip.Addr, bool) {
+	host, _, err := net.SplitHostPort(s)
+	if err != nil {
+		host = s
+	}
+	addr, err := netip.ParseAddr(host)
+	if err != nil {
+		return netip.Addr{}, false
+	}
+	return addr.Unmap(), true
 }

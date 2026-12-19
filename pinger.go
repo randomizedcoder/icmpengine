@@ -14,8 +14,6 @@ import (
 	"time"
 
 	"golang.org/x/net/icmp"
-	"golang.org/x/net/ipv4"
-	"golang.org/x/net/ipv6"
 )
 
 // Result holds the aggregated statistics for a single Ping call.
@@ -157,7 +155,24 @@ func (e *Engine) Ping(ctx context.Context, addr netip.Addr, count int, interval 
 	}
 	defer cleanup()
 
-	base := e.reserveSeqBlock(count)
+	// Everything the packets share is built once, so that sending one
+	// allocates nothing: the destination, the wire bytes (patched per sequence)
+	// and the expiry-queue entries.
+	ps := pingSend{
+		addr:    addr,
+		proto:   proto,
+		socket:  socket,
+		base:    e.reserveSeqBlock(count),
+		timeout: timeout,
+		pending: make([]pending, count),
+	}
+	if !e.fakeSuccess {
+		ps.dst = &net.UDPAddr{IP: net.IP(addr.AsSlice())}
+		ps.pkt = newEchoPacket(e.pid, proto, pc.payloadSize)
+	}
+	base := ps.base
+	var pace sleepTimer // one timer for all of this Ping's intervals
+	defer pace.stop()
 	result := Result{IP: addr, RTTs: make([]time.Duration, 0, count), HopLimits: make([]int, 0, count)}
 	var st rttStats
 	startTime := time.Now()
@@ -167,7 +182,7 @@ func (e *Engine) Ping(ctx context.Context, addr netip.Addr, count int, interval 
 		loopStart := time.Now()
 		drop := pc.dropProb > 0 && fakeDrop(pc.dropProb)
 
-		status, sendErr, serr := e.sendPacket(addr, proto, socket, base, i, drop, timeout, pc.payloadSize)
+		status, sendErr, serr := e.sendPacket(&ps, i, drop)
 		if serr != nil {
 			return finishResult(result, st, pc, startTime), serr
 		}
@@ -193,7 +208,7 @@ func (e *Engine) Ping(ctx context.Context, addr netip.Addr, count int, interval 
 			break
 		}
 
-		if i+1 < count && !sleepInterval(pctx, interval-time.Since(loopStart)) {
+		if i+1 < count && !pace.sleep(pctx, interval-time.Since(loopStart)) {
 			canceled = true
 			break
 		}
@@ -315,14 +330,28 @@ func isPacketSendErr(err error) bool {
 	return false
 }
 
+// pingSend is what one Ping's packets share, built once by Ping. It belongs to
+// that Ping's goroutine.
+type pingSend struct {
+	addr    netip.Addr
+	socket  *icmp.PacketConn
+	dst     *net.UDPAddr  // nil in fake-success mode
+	pkt     echoPacket    // unset in fake-success mode
+	pending []pending     // one expiry-queue entry per packet, indexed like the packets
+	timeout time.Duration // per packet
+	base    sequence      // wire sequence of packet 0
+	proto   protocol
+}
+
 // sendPacket registers echo request i (wire sequence base+i) in the expiry
-// queue (expiring after timeout) and writes it to the wire, unless faking
-// success or a drop. It reports sendStopped if the engine has shut down, and
-// sendFailed (with the pending entry removed, and a LocalError describing it)
-// if the kernel rejected the packet for a per-packet reason; other write errors
-// are returned.
-func (e *Engine) sendPacket(addr netip.Addr, proto protocol, socket *icmp.PacketConn, base sequence, i int, drop bool, timeout time.Duration, payloadSize int) (sendStatus, *ICMPError, error) {
-	seq := base + sequence(i) //nolint:gosec // i < count <= maxSequence; wrap is intended
+// queue (expiring after the Ping's timeout) and writes it to the wire, unless
+// faking success or a drop. It reports sendStopped if the engine has shut
+// down, and sendFailed (with the pending entry removed, and a LocalError
+// describing it) if the kernel rejected the packet for a per-packet reason;
+// other write errors are returned.
+func (e *Engine) sendPacket(ps *pingSend, i int, drop bool) (sendStatus, *ICMPError, error) {
+	addr, timeout := ps.addr, ps.timeout
+	seq := ps.base + sequence(i) //nolint:gosec // i < count <= maxSequence; wrap is intended
 
 	// Test-only simulation: when a responder is installed, the fake-success path
 	// delivers a simulated RTT after a timer rather than an instant success. A
@@ -336,26 +365,17 @@ func (e *Engine) sendPacket(addr netip.Addr, proto protocol, socket *icmp.Packet
 		simRTT = rtt
 	}
 
-	var (
-		wb  []byte
-		dst *net.UDPAddr
-	)
-	if !e.fakeSuccess && !drop {
-		var err error
-		wb, err = buildICMPMessage(e.pid, seq, proto, payloadSize).Marshal(nil)
-		if err != nil {
-			return sendStopped, nil, fmt.Errorf("icmpengine: marshal echo request: %w", err)
-		}
-		dst = &net.UDPAddr{IP: net.IP(addr.AsSlice())}
-	}
-
 	e.mu.Lock()
 	if e.ctx.Err() != nil {
 		e.mu.Unlock()
 		return sendStopped, nil, nil
 	}
 	send := time.Now()
-	e.queue.push(&pending{addr: addr, seq: seq, send: send, expiry: send.Add(timeout), fakeDrop: drop})
+	// Each packet has its own entry, and a sequence is sent once, so the entry
+	// is not in the queue (or in the expirer's hands) from an earlier packet.
+	p := &ps.pending[i]
+	*p = pending{addr: addr, seq: seq, send: send, expiry: send.Add(timeout), fakeDrop: drop}
+	e.queue.push(p)
 	e.ensureExpirer()
 	e.mu.Unlock()
 
@@ -364,18 +384,20 @@ func (e *Engine) sendPacket(addr netip.Addr, proto protocol, socket *icmp.Packet
 	}
 
 	if !e.fakeSuccess && !drop {
-		sawPacketErr, werr := writeWithRetry(socket, wb, dst)
-		if werr == nil && sawPacketErr && socket != nil {
+		sawPacketErr, werr := writeWithRetry(ps.socket, ps.pkt.withSeq(seq), ps.dst)
+		if werr == nil && sawPacketErr && ps.socket != nil {
 			// The error was another probe's: deliver what it left queued.
-			e.drainErrQueue(icmpSocket{p: proto, c: socket})
+			e.drainErrQueue(icmpSocket{p: ps.proto, c: ps.socket})
 		}
 		if werr != nil {
 			e.mu.Lock()
 			e.queue.remove(addr, seq)
 			e.mu.Unlock()
 			if isPacketSendErr(werr) {
-				e.logger.Debug("echo request rejected by kernel", "addr", addr, "seq", seq, "err", werr)
-				return sendFailed, e.localSendError(proto, socket, addr, werr), nil
+				if e.debugOn() {
+					e.logger.Debug("echo request rejected by kernel", "addr", addr, "seq", seq, "err", werr)
+				}
+				return sendFailed, e.localSendError(ps.proto, ps.socket, addr, werr), nil
 			}
 			return sendStopped, nil, werr
 		}
@@ -443,19 +465,37 @@ func finishResult(result Result, st rttStats, pc pingConfig, startTime time.Time
 	return result
 }
 
-// sleepInterval waits for d (if positive) or until pctx is done, reporting
-// false if pctx was canceled first.
-func sleepInterval(pctx context.Context, d time.Duration) bool {
+// sleepTimer is a timer made on its first wait and reset for each one after,
+// so that a loop of waits (a Ping's intervals, the expirer) allocates one
+// timer instead of one per wait. It belongs to one goroutine at a time. The zero value is ready to use.
+type sleepTimer struct{ t *time.Timer }
+
+// sleep waits for d (if positive) or until pctx is done, reporting false if
+// pctx was canceled first.
+func (it *sleepTimer) sleep(pctx context.Context, d time.Duration) bool {
 	if d <= 0 {
 		return true
 	}
-	timer := time.NewTimer(d)
-	defer timer.Stop()
+	if it.t == nil {
+		it.t = time.NewTimer(d)
+	} else {
+		// The timer has fired and been received from, or was stopped: either
+		// way its channel is empty (and since Go 1.23 Reset guarantees it).
+		it.t.Reset(d)
+	}
 	select {
-	case <-timer.C:
+	case <-it.t.C:
 		return true
 	case <-pctx.Done():
+		it.t.Stop()
 		return false
+	}
+}
+
+// stop releases the timer, if one was made.
+func (it *sleepTimer) stop() {
+	if it.t != nil {
+		it.t.Stop()
 	}
 }
 
@@ -561,27 +601,4 @@ func writeTo(socket *icmp.PacketConn, wb []byte, dst *net.UDPAddr) error {
 		return fmt.Errorf("icmpengine: short write to %s: wrote %d of %d bytes", dst.IP, n, len(wb))
 	}
 	return nil
-}
-
-// buildICMPMessage builds the icmp.Echo request for the given protocol. When
-// payloadSize > 0 it appends that many data bytes after the 8-byte ICMP header.
-func buildICMPMessage(id int, seq sequence, proto protocol, payloadSize int) *icmp.Message {
-	body := &icmp.Echo{ID: id, Seq: int(seq)}
-	if payloadSize > 0 {
-		body.Data = makePayload(payloadSize)
-	}
-	if proto == proto4 {
-		return &icmp.Message{Type: ipv4.ICMPTypeEcho, Code: 0, Body: body}
-	}
-	return &icmp.Message{Type: ipv6.ICMPTypeEchoRequest, Code: 0, Body: body}
-}
-
-// makePayload returns n data bytes filled with a repeating 0x00..0xff pattern,
-// mirroring how iputils ping fills its echo payload.
-func makePayload(n int) []byte {
-	b := make([]byte, n)
-	for i := range b {
-		b[i] = byte(i)
-	}
-	return b
 }

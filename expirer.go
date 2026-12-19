@@ -26,7 +26,9 @@ func (e *Engine) ensureExpirer() {
 // synthesizes an immediate success for every non-dropped ping.
 func (e *Engine) expirer() {
 	defer e.expirerWG.Done()
-	e.logger.Debug("expirer started", "fakeSuccess", e.fakeSuccess)
+	if e.debugOn() {
+		e.logger.Debug("expirer started", "fakeSuccess", e.fakeSuccess)
+	}
 
 	for {
 		select {
@@ -41,7 +43,9 @@ func (e *Engine) expirer() {
 			// Nothing outstanding: stop, so Ping re-arms us on the next push.
 			e.expirerRun = false
 			e.mu.Unlock()
-			e.logger.Debug("expirer idle, stopping")
+			if e.debugOn() {
+				e.logger.Debug("expirer idle, stopping")
+			}
 			return
 		}
 
@@ -60,11 +64,7 @@ func (e *Engine) expirer() {
 		addr, seq, expiry := p.addr, p.seq, p.expiry
 		e.mu.Unlock()
 
-		timer := time.NewTimer(time.Until(expiry))
-		select {
-		case <-timer.C:
-		case <-e.ctx.Done():
-			timer.Stop()
+		if !e.expiryTimer.sleep(e.ctx, time.Until(expiry)) {
 			return
 		}
 

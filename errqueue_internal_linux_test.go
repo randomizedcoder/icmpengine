@@ -4,6 +4,7 @@ package icmpengine
 
 import (
 	"encoding/binary"
+	"errors"
 	"net/netip"
 	"syscall"
 	"testing"
@@ -17,7 +18,7 @@ func cmsgBytes(level, typ int32, data []byte) []byte {
 	b := make([]byte, unix.CmsgSpace(len(data)))
 	ne := binary.NativeEndian
 	l := unix.CmsgLen(len(data))
-	off := 0
+	var off int
 	if unix.SizeofCmsghdr == 16 { // 64-bit: size_t cmsg_len
 		ne.PutUint64(b[0:8], uint64(l))
 		off = 8
@@ -395,4 +396,114 @@ func FuzzParseErrQueueMsg(f *testing.F) {
 			t.Fatalf("hasSeq with a %d-byte payload", len(payload))
 		}
 	})
+}
+
+// TestErrQueueBufs covers the pooled buffers of an error-queue drain: a drain
+// works on any socket, repeatedly, and a buffer that held one message does
+// not leak it into the next.
+func TestErrQueueBufs(t *testing.T) {
+	udpSocket := func(t *testing.T) int {
+		t.Helper()
+		fd, err := unix.Socket(unix.AF_INET, unix.SOCK_DGRAM|unix.SOCK_CLOEXEC, 0)
+		if err != nil {
+			t.Skipf("no UDP socket: %v", err)
+		}
+		return fd
+	}
+	dst := netip.MustParseAddr("192.0.2.1")
+	longOOB := cmsgBytes(unix.SOL_IP, unix.IP_RECVERR, extErr(syscall.EMSGSIZE, eeOriginICMP, 3, 4, 1400, sin("192.0.2.254")))
+	shortOOB := cmsgBytes(unix.SOL_IP, unix.IP_RECVERR, extErr(syscall.EMSGSIZE, eeOriginLocal, 0, 0, 1500, unspec()))
+
+	type want struct {
+		events int
+		errno  syscall.Errno // 0 = no error
+		same   bool          // the reused buffers parse like fresh ones
+	}
+	tests := []struct {
+		description string
+		run         func(t *testing.T) want
+		expected    want
+	}{
+		{
+			description: "positive: the pool hands out buffers of the read sizes",
+			run: func(t *testing.T) want {
+				bufs, ok := errQueuePool.Get().(*errQueueBufs)
+				defer errQueuePool.Put(bufs)
+				return want{same: ok && len(bufs.buf) == errQueueBufSize && len(bufs.oob) == errQueueOOBSize}
+			},
+			expected: want{same: true},
+		},
+		{
+			description: "positive: two drains in a row of an empty error queue",
+			run: func(t *testing.T) want {
+				fd := udpSocket(t)
+				defer func() { _ = unix.Close(fd) }()
+				bufs := &errQueueBufs{oob: make([]byte, errQueueOOBSize)}
+				var got want
+				for range 2 {
+					events, err := drainErrQueueFD(fd, bufs)
+					got.events += len(events)
+					if err != nil {
+						got.errno, _ = errors.AsType[syscall.Errno](err)
+					}
+				}
+				return got
+			},
+			expected: want{},
+		},
+		{
+			description: "negative: draining a closed descriptor reports the error",
+			run: func(t *testing.T) want {
+				fd := udpSocket(t)
+				if err := unix.Close(fd); err != nil {
+					t.Fatalf("close: %v", err)
+				}
+				events, err := drainErrQueueFD(fd, &errQueueBufs{oob: make([]byte, errQueueOOBSize)})
+				errno, _ := errors.AsType[syscall.Errno](err)
+				return want{events: len(events), errno: errno}
+			},
+			expected: want{errno: syscall.EBADF},
+		},
+		{
+			description: "corner: a shorter message in buffers that held a longer one",
+			run: func(t *testing.T) want {
+				bufs := &errQueueBufs{oob: make([]byte, errQueueOOBSize)}
+				// The longer message: an ICMP error with its echo request.
+				n := copy(bufs.buf[:], echoReq(false, 7))
+				oobn := copy(bufs.oob, longOOB)
+				first, err := parseErrQueueMsg(bufs.buf[:n], bufs.oob[:oobn], dst)
+				if err != nil || !first.hasSeq {
+					t.Fatalf("first message: %+v, %v", first, err)
+				}
+				// The shorter one, a local error with no packet, over the top.
+				oobn = copy(bufs.oob, shortOOB)
+				reused, rerr := parseErrQueueMsg(bufs.buf[:0], bufs.oob[:oobn], dst)
+				fresh, ferr := parseErrQueueMsg(nil, shortOOB, dst)
+				if rerr != nil || ferr != nil {
+					t.Fatalf("second message: %v, %v", rerr, ferr)
+				}
+				return want{events: 1, same: reused == fresh && !reused.hasSeq && reused.err.Kind == LocalError}
+			},
+			expected: want{events: 1, same: true},
+		},
+		{
+			description: "boundary: a message that fills the payload buffer exactly",
+			run: func(t *testing.T) want {
+				bufs := &errQueueBufs{oob: make([]byte, errQueueOOBSize)}
+				full := append(echoReq(false, 9), make([]byte, errQueueBufSize)...)[:errQueueBufSize]
+				n := copy(bufs.buf[:], full)
+				oobn := copy(bufs.oob, longOOB)
+				ev, err := parseErrQueueMsg(bufs.buf[:n], bufs.oob[:oobn], dst)
+				return want{events: 1, same: err == nil && n == errQueueBufSize && ev.seq == 9}
+			},
+			expected: want{events: 1, same: true},
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.description, func(t *testing.T) {
+			if got := tc.run(t); got != tc.expected {
+				t.Errorf("got %+v, want %+v", got, tc.expected)
+			}
+		})
+	}
 }

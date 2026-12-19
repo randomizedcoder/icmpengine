@@ -205,7 +205,6 @@ func runMixed(b *testing.B, newTracker func() expiryTracker, n int) {
 func BenchmarkDaryFanout(b *testing.B) {
 	for _, d := range []int{2, 4, 8, 16} {
 		for _, n := range []int{1000, 100000} {
-			d, n := d, n
 			b.Run(fmt.Sprintf("d=%d/N=%d", d, n), func(b *testing.B) {
 				runMixed(b, func() expiryTracker { return newDaryExpiry(d) }, n)
 			})

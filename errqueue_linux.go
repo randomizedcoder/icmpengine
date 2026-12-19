@@ -20,6 +20,7 @@ import (
 	"errors"
 	"fmt"
 	"net/netip"
+	"sync"
 	"syscall"
 
 	"golang.org/x/net/icmp"
@@ -83,6 +84,17 @@ func enableErrQueue(sock *icmp.PacketConn, p protocol) error {
 	return nil
 }
 
+// errQueueBufs is the pair of buffers one error-queue read needs. The parsed
+// events copy what they keep, so the buffers can be reused straight away.
+type errQueueBufs struct {
+	oob []byte
+	buf [errQueueBufSize]byte
+}
+
+var errQueuePool = sync.Pool{
+	New: func() any { return &errQueueBufs{oob: make([]byte, errQueueOOBSize)} },
+}
+
 // readErrQueue drains the socket's error queue without blocking and returns
 // the parsed entries. Unparseable entries are skipped.
 func (s icmpSocket) readErrQueue() ([]icmpErrorEvent, error) {
@@ -90,32 +102,36 @@ func (s icmpSocket) readErrQueue() ([]icmpErrorEvent, error) {
 	if err != nil {
 		return nil, err
 	}
+	bufs, _ := errQueuePool.Get().(*errQueueBufs)
+	defer errQueuePool.Put(bufs)
 	var (
 		events  []icmpErrorEvent
 		readErr error
 	)
-	buf := make([]byte, errQueueBufSize)
-	oob := make([]byte, errQueueOOBSize)
-	cerr := rc.Control(func(fd uintptr) {
-		for {
-			n, oobn, _, from, err := unix.Recvmsg(int(fd), buf, oob, unix.MSG_ERRQUEUE|unix.MSG_DONTWAIT)
-			if err != nil {
-				if !errors.Is(err, unix.EAGAIN) {
-					readErr = err
-				}
-				return
-			}
-			ev, perr := parseErrQueueMsg(buf[:n], oob[:oobn], sockaddrAddr(from))
-			if perr != nil {
-				continue
-			}
-			events = append(events, ev)
-		}
-	})
-	if cerr != nil {
+	if cerr := rc.Control(func(fd uintptr) { events, readErr = drainErrQueueFD(int(fd), bufs) }); cerr != nil {
 		return events, cerr
 	}
 	return events, readErr
+}
+
+// drainErrQueueFD reads fd's error queue until it is empty, using bufs for
+// every read.
+func drainErrQueueFD(fd int, bufs *errQueueBufs) (events []icmpErrorEvent, err error) {
+	buf, oob := bufs.buf[:], bufs.oob
+	for {
+		n, oobn, _, from, rerr := unix.Recvmsg(fd, buf, oob, unix.MSG_ERRQUEUE|unix.MSG_DONTWAIT)
+		if rerr != nil {
+			if errors.Is(rerr, unix.EAGAIN) {
+				return events, nil
+			}
+			return events, rerr
+		}
+		ev, perr := parseErrQueueMsg(buf[:n], oob[:oobn], sockaddrAddr(from)) // bce:ok recvmsg's return values
+		if perr != nil {
+			continue
+		}
+		events = append(events, ev)
+	}
 }
 
 // sockaddrAddr converts a unix.Sockaddr to a netip.Addr (zero if unknown).

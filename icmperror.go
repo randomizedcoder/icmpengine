@@ -91,14 +91,18 @@ type icmpErrorEvent struct {
 // out — are dropped.
 func (e *Engine) handleICMPError(ev icmpErrorEvent) {
 	if !ev.hasSeq {
-		e.logger.Debug("icmp error without sequence ignored", "dst", ev.dst, "err", ev.err)
+		if e.debugOn() {
+			e.logger.Debug("icmp error without sequence ignored", "dst", ev.dst, "err", ev.err)
+		}
 		return
 	}
 	e.mu.Lock()
 	p, ok := e.queue.remove(ev.dst, ev.seq)
 	if !ok {
 		e.mu.Unlock()
-		e.logger.Debug("icmp error for unknown ping", "dst", ev.dst, "seq", ev.seq, "kind", ev.err.Kind)
+		if e.debugOn() {
+			e.logger.Debug("icmp error for unknown ping", "dst", ev.dst, "seq", ev.seq, "kind", ev.err.Kind)
+		}
 		return
 	}
 	ch := e.failedChs[ev.dst]

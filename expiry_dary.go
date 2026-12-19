@@ -111,9 +111,6 @@ func (q *daryExpiry) remove(addr netip.Addr, seq sequence) (*pending, bool) {
 	}
 	q.removeAt(p.index)
 	delete(m, seq)
-	if len(m) == 0 {
-		delete(q.index, addr)
-	}
 	return p, true
 }
 
