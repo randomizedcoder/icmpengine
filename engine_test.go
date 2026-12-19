@@ -282,34 +282,48 @@ func TestPingNotStarted(t *testing.T) {
 	}
 }
 
+// errAny marks a row that expects New to fail with any (non-sentinel) error.
+var errAny = errors.New("any error")
+
 // TestNewValidation checks constructor validation.
 func TestNewValidation(t *testing.T) {
-	if _, err := icmpengine.New(icmpengine.WithTimeout(0)); err == nil {
-		t.Error("timeout=0: want error")
+	fake := icmpengine.WithFakeSuccess(true)
+	tests := []struct {
+		description string
+		opts        []icmpengine.Option
+		expected    error // nil = success; errAny = any error; else errors.Is target
+	}{
+		{"positive: defaults", nil, nil},
+		{"positive: DSCP EF (46)", []icmpengine.Option{fake, icmpengine.WithDSCP(46)}, nil},
+		{"positive: IPv4 only", []icmpengine.Option{icmpengine.WithIPv6(false)}, nil},
+		{"boundary: DSCP 0", []icmpengine.Option{fake, icmpengine.WithDSCP(0)}, nil},
+		{"boundary: DSCP 63", []icmpengine.Option{fake, icmpengine.WithDSCP(63)}, nil},
+		{"negative: DSCP -1", []icmpengine.Option{fake, icmpengine.WithDSCP(-1)}, icmpengine.ErrDSCPRange},
+		{"negative: DSCP 64", []icmpengine.Option{fake, icmpengine.WithDSCP(64)}, icmpengine.ErrDSCPRange},
+		{"boundary: TTL 0 (kernel default)", []icmpengine.Option{fake, icmpengine.WithTTL(0)}, nil},
+		{"boundary: TTL 255", []icmpengine.Option{fake, icmpengine.WithTTL(255)}, nil},
+		{"negative: TTL -1", []icmpengine.Option{fake, icmpengine.WithTTL(-1)}, icmpengine.ErrTTLRange},
+		{"negative: TTL 256", []icmpengine.Option{fake, icmpengine.WithTTL(256)}, icmpengine.ErrTTLRange},
+		{"negative: timeout 0", []icmpengine.Option{icmpengine.WithTimeout(0)}, errAny},
+		{"negative: negative timeout", []icmpengine.Option{icmpengine.WithTimeout(-time.Second)}, errAny},
+		{"negative: read deadline 0", []icmpengine.Option{icmpengine.WithReadDeadline(0)}, errAny},
+		{"negative: negative receivers", []icmpengine.Option{icmpengine.WithReceivers(-1, 2)}, errAny},
+		{"negative: zero receivers on real sockets", []icmpengine.Option{icmpengine.WithReceivers(0, 0)}, errAny},
+		{"negative: both families disabled", []icmpengine.Option{icmpengine.WithIPv4(false), icmpengine.WithIPv6(false)}, icmpengine.ErrNoFamilies},
+		{"corner: zero receivers with fake success", []icmpengine.Option{fake, icmpengine.WithReceivers(0, 0)}, nil},
 	}
-	if _, err := icmpengine.New(icmpengine.WithReadDeadline(-1)); err == nil {
-		t.Error("readDeadline<0: want error")
-	}
-	if _, err := icmpengine.New(icmpengine.WithReceivers(0, 0)); err == nil {
-		t.Error("no receivers (non-fake): want error")
-	}
-	if _, err := icmpengine.New(icmpengine.WithFakeSuccess(true), icmpengine.WithDSCP(-1)); !errors.Is(err, icmpengine.ErrDSCPRange) {
-		t.Errorf("dscp=-1: err = %v, want ErrDSCPRange", err)
-	}
-	if _, err := icmpengine.New(icmpengine.WithFakeSuccess(true), icmpengine.WithDSCP(64)); !errors.Is(err, icmpengine.ErrDSCPRange) {
-		t.Errorf("dscp=64: err = %v, want ErrDSCPRange", err)
-	}
-	if _, err := icmpengine.New(icmpengine.WithFakeSuccess(true), icmpengine.WithDSCP(46)); err != nil {
-		t.Errorf("dscp=46 (EF): unexpected err = %v", err)
-	}
-	if _, err := icmpengine.New(icmpengine.WithFakeSuccess(true), icmpengine.WithTTL(-1)); !errors.Is(err, icmpengine.ErrTTLRange) {
-		t.Errorf("ttl=-1: err = %v, want ErrTTLRange", err)
-	}
-	if _, err := icmpengine.New(icmpengine.WithFakeSuccess(true), icmpengine.WithTTL(256)); !errors.Is(err, icmpengine.ErrTTLRange) {
-		t.Errorf("ttl=256: err = %v, want ErrTTLRange", err)
-	}
-	if _, err := icmpengine.New(icmpengine.WithFakeSuccess(true), icmpengine.WithTTL(1)); err != nil {
-		t.Errorf("ttl=1: unexpected err = %v", err)
+	for _, tc := range tests {
+		t.Run(tc.description, func(t *testing.T) {
+			_, err := icmpengine.New(tc.opts...)
+			switch {
+			case tc.expected == nil && err != nil:
+				t.Errorf("err = %v, want nil", err)
+			case tc.expected == errAny && err == nil:
+				t.Error("err = nil, want an error")
+			case tc.expected != nil && tc.expected != errAny && !errors.Is(err, tc.expected):
+				t.Errorf("err = %v, want %v", err, tc.expected)
+			}
+		})
 	}
 }
 

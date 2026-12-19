@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 
-	"github.com/go-cmd/cmd"
 	"golang.org/x/net/icmp"
 )
 
@@ -107,9 +106,8 @@ func (e *Engine) openSockets() error {
 	return nil
 }
 
-// openSocket opens and configures the socket for one protocol. If the listen
-// fails and WithHackSysctl was set and the engine is running as root, it tries
-// the sysctl workaround once before retrying. Assumes e.mu is held.
+// openSocket opens and configures the socket for one protocol. Assumes e.mu
+// is held.
 func (e *Engine) openSocket(p protocol) (*icmp.PacketConn, error) {
 	network, address := networkForProtocol(p)
 	// Bind to the configured source for its own family; the other family
@@ -117,22 +115,9 @@ func (e *Engine) openSocket(p protocol) (*icmp.PacketConn, error) {
 	if e.source.IsValid() && e.source.Is4() == (p == proto4) {
 		address = e.source.String()
 	}
-	var (
-		sock      *icmp.PacketConn
-		listenErr error
-	)
-	for retries := 0; retries < openSocketsRetries; retries++ {
-		sock, listenErr = listenPacket(network, address)
-		if listenErr == nil {
-			break
-		}
-		if e.hackSysctl && e.hackSysctlOnce() {
-			continue
-		}
-		break
-	}
-	if listenErr != nil {
-		return nil, fmt.Errorf("icmpengine: opening %s socket: %w", network, listenErr)
+	sock, err := listenPacket(network, address)
+	if err != nil {
+		return nil, fmt.Errorf("icmpengine: opening %s socket: %w", network, err)
 	}
 	if err := configure(sock, p, e.dscp, e.ttl, e.dontFragment); err != nil {
 		_ = sock.Close()
@@ -167,17 +152,4 @@ func (e *Engine) closeSocketsLocked() error {
 	clear(e.available)
 	e.socketsOpen = false
 	return errors.Join(errs...)
-}
-
-// hackSysctlOnce runs "sysctl -w net.ipv4.ping_group_range=0 2147483647" when
-// running as root. It reports whether it attempted the change. Assumes the
-// engine mutex is held. Requires root (euid 0).
-func (e *Engine) hackSysctlOnce() bool {
-	if e.eid != 0 {
-		return false
-	}
-	sysctlCmd := cmd.NewCmd(`sysctl`, `-w`, `net.ipv4.ping_group_range=0 2147483647`)
-	status := <-sysctlCmd.Start()
-	e.logger.Debug("hack sysctl ping_group_range", "exit", status.Exit)
-	return true
 }

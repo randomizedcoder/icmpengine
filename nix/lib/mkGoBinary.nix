@@ -5,7 +5,9 @@
 # Parameters:
 #   name           — binary name (matches cmd/<name>/)
 #   src            — source tree (typically the repo root)
-#   subPath        — subdir with the main package (default cmd/${name})
+#   subPath        — subdir holding the binary's own Go module (default
+#                    cmd/${name}); it is the buildGoModule modRoot, and the
+#                    module reaches the library via `replace => ../..`
 #   variant        — one of "debug", "default", "stripped" (see versions.nix
 #                    buildVariants). Drives ldflags, the strip(1) pass, and
 #                    the derivation pname suffix.
@@ -31,7 +33,7 @@ in
   src,
   subPath ? "cmd/${name}",
   variant ? "default",
-  vendorHash ? versions.goVendorHash,
+  vendorHash ? versions.cmdVendorHash,
   tag ? "0.0.0-nix",
   commit ? "nix",
   date ? "1970-01-01-00:00",
@@ -53,7 +55,10 @@ buildGoModule {
     doCheck
     ;
 
-  subPackages = [ subPath ];
+  # cmd/<name> is its own module (keeps CLI-only deps out of the library's
+  # go.mod). src stays the repo root so its `replace => ../..` resolves.
+  modRoot = subPath;
+  subPackages = [ "." ];
 
   env = {
     CGO_ENABLED = if versions.cgoEnabled then "1" else "0";
@@ -70,8 +75,27 @@ buildGoModule {
     ]
     ++ extraLdflags;
 
+  # The cmd module reaches the library through `replace => ../..`, so
+  # `go mod vendor` would copy the library into the fixed-output vendor tree
+  # and every library change would invalidate vendorHash. Drop it from the
+  # vendor derivation and copy the current library sources in at build time.
+  overrideModAttrs = _: {
+    # The vendor derivation inherits preBuild; it has no vendor/ to patch yet.
+    preBuild = "";
+    postInstall = ''
+      rm -rf $out/github.com/randomizedcoder/icmpengine
+    '';
+  };
+
   preBuild = ''
     export GOFLAGS="-trimpath ''${GOFLAGS:-}"
+    lib=vendor/github.com/randomizedcoder/icmpengine
+    chmod -R u+w vendor
+    rm -rf "$lib"
+    mkdir -p "$lib"
+    for f in ${src}/*.go; do
+      case "$f" in *_test.go) ;; *) cp "$f" "$lib/" ;; esac
+    done
   '';
 
   # Filippo's trick: `strip` after -s -w shaves a bit more off. Only applied

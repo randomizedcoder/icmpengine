@@ -88,7 +88,7 @@ Runnable examples and a fuller CLI:
 ```
 go run ./example/simple     -dest 8.8.8.8 -count 5
 go run ./example/concurrent -dest 8.8.8.8,1.1.1.1 -workers 4
-go run ./cmd/icmpengine     -dest 127.0.0.1,::1 -count 10
+(cd cmd/icmpengine && go run . -dest 127.0.0.1,::1 -count 10)  # separate module
 ```
 
 ### Logging
@@ -262,32 +262,37 @@ Dependancy                                                     | License        
 ---                                                            | ---             | ---
 Golang                                                         | BSD             | https://golang.org/LICENSE
 github.com/google/btree v1.1.3                                 | Apache 2.0      | https://github.com/google/btree/blob/master/LICENSE
-github.com/go-cmd/cmd v1.4.3                                   | MIT             | https://github.com/go-cmd/cmd/blob/master/LICENSE
+golang.org/x/net v0.57.0                                       | BSD             | https://golang.org/LICENSE
+golang.org/x/sys v0.47.0                                       | BSD             | https://golang.org/LICENSE
+
+CLI only (`cmd/icmpengine`, a separate Go module):
+
+Dependancy                                                     | License         | Link
+---                                                            | ---             | ---
 github.com/pkg/profile v1.7.0                                  | BSD             | https://github.com/pkg/profile/blob/master/LICENSE
 github.com/prometheus/client_golang v1.23.2                    | Apache 2.0      | https://github.com/prometheus/client_golang/blob/master/LICENSE
-golang.org/x/net v0.57.0                                       | BSD             | https://golang.org/LICENSE
 
 The IP type is the standard library [net/netip](https://pkg.go.dev/net/netip),
 and logging is the standard library [log/slog](https://pkg.go.dev/log/slog), so
 neither `inet.af/netaddr` nor `hashicorp/go-hclog` is a dependency any more.
 
-The **library** needs only `golang.org/x/net` and `github.com/google/btree`
-(the latter tiny, with zero transitive dependencies). The remaining modules are
-used solely by the `cmd/icmpengine` CLI (profiling, Prometheus metrics, and the
-root sysctl helper), so embedding the library does not pull them in.
+The **library** needs only `golang.org/x/net`, `golang.org/x/sys` and
+`github.com/google/btree` (the latter tiny, with zero transitive dependencies),
+and never executes external commands. The CLI lives in its own module
+(`cmd/icmpengine/go.mod`), so its profiling and Prometheus dependencies never
+appear in the library's module graph. The `go 1.25.0` floor is the oldest Go
+with `testing/synctest`, and matches `golang.org/x/net`.
 
 ```
 $ cat go.mod
 module github.com/randomizedcoder/icmpengine
 
-go 1.26.4
+go 1.25.0
 
 require (
-	github.com/go-cmd/cmd v1.4.3
 	github.com/google/btree v1.1.3
-	github.com/pkg/profile v1.7.0
-	github.com/prometheus/client_golang v1.23.2
 	golang.org/x/net v0.57.0
+	golang.org/x/sys v0.47.0
 )
 ```
 
