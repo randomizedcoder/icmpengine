@@ -19,7 +19,7 @@
 
 let
   versions = import ../versions.nix { inherit pkgs; };
-  pureTests = "^(TestParseICMPEchoReply|TestFakeDrop|TestBuildICMPMessage|TestLoopbackAddrClassification|TestTiarCalculator|TestResultStats|TestSequenceBlocks|TestSeqIndex|TestSequenceBlocksConcurrent|TestStaleReplyMatching)$";
+  pureTests = "^(TestParseICMPEchoReply|TestFakeDrop|TestBuildICMPMessage|TestLoopbackAddrClassification|TestTiarCalculator|TestResultStats|TestSequenceBlocks|TestSeqIndex|TestSequenceBlocksConcurrent|TestStaleReplyMatching|TestOpenSocketsFamilies|TestReceiverReadErrors|TestReadErrBackoff|TestSendErrors)$";
 in
 pkgs.runCommand "icmpengine-go-unit"
   {

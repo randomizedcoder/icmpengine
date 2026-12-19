@@ -25,6 +25,7 @@ import (
 	"log/slog"
 	"net/netip"
 	"os"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -62,6 +63,12 @@ var (
 	// set on a platform where the engine cannot set it on non-privileged sockets
 	// (everything except Linux).
 	ErrDontFragmentUnsupported = errors.New("icmpengine: dont fragment is only supported on linux")
+	// ErrFamilyUnavailable is returned by Ping when the destination's address
+	// family (IPv4 or IPv6) was disabled with WithIPv4/WithIPv6, or its socket
+	// could not be opened at Start (e.g. IPv6 disabled in a container).
+	ErrFamilyUnavailable = errors.New("icmpengine: address family unavailable")
+	// ErrNoFamilies is returned by New when both IPv4 and IPv6 are disabled.
+	ErrNoFamilies = errors.New("icmpengine: both IPv4 and IPv6 are disabled")
 )
 
 // maxSequence is the largest ICMP sequence number (16 bits).
@@ -114,6 +121,8 @@ type config struct {
 	ttl          int
 	source       netip.Addr
 	dontFragment bool
+	ipv4         bool
+	ipv6         bool
 }
 
 // Option configures an Engine created by New.
@@ -185,6 +194,17 @@ func WithSource(addr netip.Addr) Option { return func(c *config) { c.source = ad
 // ErrDontFragmentUnsupported. Defaults to false.
 func WithDontFragment(b bool) Option { return func(c *config) { c.dontFragment = b } }
 
+// WithIPv4 enables or disables the IPv4 socket and its receivers. Defaults to
+// true. With both families enabled, Start succeeds as long as at least one
+// socket opens; Ping to a family that is disabled or failed to open returns
+// ErrFamilyUnavailable.
+func WithIPv4(b bool) Option { return func(c *config) { c.ipv4 = b } }
+
+// WithIPv6 enables or disables the IPv6 socket and its receivers. Defaults to
+// true. Disable it on hosts without IPv6 to skip the attempt entirely; see
+// WithIPv4 for how a failure to open is handled.
+func WithIPv6(b bool) Option { return func(c *config) { c.ipv6 = b } }
+
 // Engine sends ICMP echo requests and matches them to replies. Create one with
 // New, Start it, call Ping/PingAll, then Close it. An Engine is safe for
 // concurrent use by multiple goroutines. It implements io.Closer.
@@ -192,7 +212,7 @@ type Engine struct {
 	logger       *slog.Logger
 	timeout      time.Duration
 	readDeadline time.Duration
-	protocols    []protocol
+	protocols    []protocol // enabled families, in open order
 	receivers    map[protocol]int
 	splay        bool
 	fakeSuccess  bool
@@ -232,6 +252,9 @@ type Engine struct {
 	successChs  map[netip.Addr]chan pingSuccess
 	expiredChs  map[netip.Addr]chan pingExpired
 	expirerRun  bool
+	// available holds the families usable by Ping: those whose socket opened
+	// at Start (or every enabled family in fake-success mode).
+	available map[protocol]bool
 
 	receiversWG sync.WaitGroup
 	expirerWG   sync.WaitGroup
@@ -254,6 +277,8 @@ func New(opts ...Option) (*Engine, error) {
 		receivers6:   defaultReceivers6,
 		backend:      BackendDaryHeap, // fastest across the benchmarks; see docs/backends.md
 		ttl:          defaultTTL,      // matches the Linux ping / kernel default
+		ipv4:         true,
+		ipv6:         true,
 	}
 	for _, o := range opts {
 		o(&c)
@@ -277,12 +302,22 @@ func New(opts ...Option) (*Engine, error) {
 	if c.ttl < 0 || c.ttl > maxTTL {
 		return nil, ErrTTLRange
 	}
+	if !c.ipv4 && !c.ipv6 {
+		return nil, ErrNoFamilies
+	}
+	var protocols []protocol
+	if c.ipv4 {
+		protocols = append(protocols, proto4)
+	}
+	if c.ipv6 {
+		protocols = append(protocols, proto6)
+	}
 
 	e := &Engine{
 		logger:       loggerOrDiscard(c.logger),
 		timeout:      c.timeout,
 		readDeadline: c.readDeadline,
-		protocols:    []protocol{proto4, proto6},
+		protocols:    protocols,
 		receivers:    map[protocol]int{proto4: c.receivers4, proto6: c.receivers6},
 		splay:        c.splay,
 		fakeSuccess:  c.fakeSuccess,
@@ -297,6 +332,7 @@ func New(opts ...Option) (*Engine, error) {
 		queue:        newExpiryTracker(c.backend),
 		successChs:   make(map[netip.Addr]chan pingSuccess),
 		expiredChs:   make(map[netip.Addr]chan pingExpired),
+		available:    make(map[protocol]bool),
 	}
 	return e, nil
 }
@@ -320,6 +356,9 @@ func (e *Engine) Start(ctx context.Context) error {
 		if e.fakeSuccess {
 			// No sockets or receivers: the expirer synthesizes successes.
 			e.mu.Lock()
+			for _, p := range e.protocols {
+				e.available[p] = true
+			}
 			e.started = true
 			e.mu.Unlock()
 			e.logger.Debug("engine started in fake-success mode")
@@ -348,7 +387,10 @@ func (e *Engine) startReceivers() {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	for _, p := range e.protocols {
-		socket := e.sockets[p]
+		socket, ok := e.sockets[p]
+		if !ok {
+			continue // disabled or failed to open
+		}
 		for r := 0; r < e.receivers[p]; r++ {
 			e.receiversWG.Add(1)
 			go e.receiver(p, r, socket)
@@ -437,3 +479,6 @@ func protocolFor(addr netip.Addr) (protocol, bool) {
 		return 0, false
 	}
 }
+
+// enabled reports whether protocol p was enabled at New (WithIPv4/WithIPv6).
+func (e *Engine) enabled(p protocol) bool { return slices.Contains(e.protocols, p) }

@@ -51,16 +51,29 @@ func tiarCalculator(tiar int, low int, medium int, high int, mLow float64, mMedi
 	return multiplier
 }
 
+// Read-error backoff: after a transient (non-timeout) read error the receiver
+// sleeps readErrBackoffMin, doubling per consecutive error up to the read
+// deadline, so a persistent error cannot busy-spin a core.
+const readErrBackoffMin = time.Millisecond
+
+// readErrLogEvery rate-limits transient read-error logging: the first error of
+// a run is logged, then every readErrLogEvery-th.
+const readErrLogEvery = 1000
+
 // receiver reads ICMP echo replies from one socket, matches them to outstanding
 // pings, and forwards the round-trip time to the waiting Ping call. It runs
 // until the engine context is canceled. A blocking ReadFrom is bounded by a
 // read deadline (backed off via the tiar table) so cancellation is observed.
+//
+// Only a closed socket is fatal. Other read errors (for example ICMP errors
+// such as ECONNREFUSED or EHOSTUNREACH surfaced on the socket, or ENOBUFS) are
+// transient: they are logged, backed off, and the receiver keeps going.
 func (e *Engine) receiver(proto protocol, index int, socket socketReader) {
 	defer e.receiversWG.Done()
 
 	e.logger.Debug("receiver started", "proto", proto, "index", index)
 
-	for timeoutsInARow := 0; ; {
+	for timeoutsInARow, errsInARow := 0, 0; ; {
 		select {
 		case <-e.ctx.Done():
 			return
@@ -75,31 +88,59 @@ func (e *Engine) receiver(proto protocol, index int, socket socketReader) {
 		n, peer, err := socket.ReadFrom(*buf)
 		receiveTime := time.Now()
 
-		if err != nil {
-			var netErr net.Error
-			if errors.As(err, &netErr) && netErr.Timeout() {
-				timeoutsInARow++
-			} else {
+		var netErr net.Error
+		switch {
+		case err == nil:
+			timeoutsInARow, errsInARow = 0, 0
+			if n > 0 {
+				e.handleReply((*buf)[:n], peer, receiveTime, proto, index)
+			}
+		case errors.As(err, &netErr) && netErr.Timeout():
+			timeoutsInARow++
+			errsInARow = 0
+		case e.ctx.Err() != nil:
+			// Expected: the socket was closed as part of shutdown.
+			bufPool.Put(buf)
+			return
+		case errors.Is(err, net.ErrClosed):
+			// The socket is gone while the engine is live: nothing more can be
+			// received, so record it and shut the engine down.
+			bufPool.Put(buf)
+			e.setErr(fmt.Errorf("icmpengine: receiver proto=%d index=%d read: %w", proto, index, err))
+			e.logger.Error("receiver socket closed, shutting engine down", "proto", proto, "index", index, "err", err)
+			e.cancel()
+			return
+		default:
+			errsInARow++
+			if errsInARow == 1 || errsInARow%readErrLogEvery == 0 {
+				e.logger.Debug("receiver read error, continuing", "proto", proto, "index", index, "err", err, "inARow", errsInARow)
+			}
+			if !e.sleepCtx(readErrBackoff(errsInARow, e.readDeadline)) {
 				bufPool.Put(buf)
-				if e.ctx.Err() != nil {
-					// Expected: the socket was closed as part of shutdown.
-					return
-				}
-				// A genuine, unexpected read error: record it and trigger a
-				// graceful engine shutdown instead of killing the process.
-				e.setErr(fmt.Errorf("icmpengine: receiver proto=%d index=%d read: %w", proto, index, err))
-				e.logger.Error("receiver read error, shutting engine down", "proto", proto, "index", index, "err", err)
-				e.cancel()
 				return
 			}
-		} else {
-			timeoutsInARow = 0
-		}
-
-		if n > 0 {
-			e.handleReply((*buf)[:n], peer, receiveTime, proto, index)
 		}
 		bufPool.Put(buf)
+	}
+}
+
+// readErrBackoff returns the delay after the n-th consecutive transient read
+// error: readErrBackoffMin doubling per error, capped at maxDelay.
+func readErrBackoff(n int, maxDelay time.Duration) time.Duration {
+	d := readErrBackoffMin << min(max(n-1, 0), 20)
+	return min(d, maxDelay)
+}
+
+// sleepCtx sleeps for d or until the engine shuts down, reporting false if the
+// engine shut down first.
+func (e *Engine) sleepCtx(d time.Duration) bool {
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-t.C:
+		return true
+	case <-e.ctx.Done():
+		return false
 	}
 }
 
