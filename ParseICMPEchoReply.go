@@ -10,6 +10,9 @@ var (
 	errMessageTooShort = errors.New("message too short")
 )
 
+// echoHeaderLen is the length of the ICMP / ICMPv6 echo header.
+const echoHeaderLen = 8
+
 // ICMPEchoReply represents Echo Reply messages
 // per the IPv4/rfc792 and IPv6/rfc2463 ( see extended comments below )
 type ICMPEchoReply struct {
@@ -20,43 +23,39 @@ type ICMPEchoReply struct {
 	Seq        uint16
 }
 
-// ParseICMPEchoReply parses the ICMP echo reply messages
-// This was originally based on on the the golang standard icmp
-// ParseMessage, which for unknown reasons don't parse ICMP echo
-// https://pkg.go.dev/golang.org/x/net/icmp#ParseMessage
-// https://github.com/golang/net/blob/7fd8e65b6420/icmp/message.go#L139
-func ParseICMPEchoReply(b []byte) (*ICMPEchoReply, error) {
-
-	if len(b) < 8 {
-		return nil, errMessageTooShort
+// parseEchoReply decodes the 8-byte echo header at the start of b, reporting
+// false if b is shorter than that. It is the receiver's per-packet parser:
+// no allocation, and one length check that covers every field load.
+func parseEchoReply(b []byte) (ICMPEchoReply, bool) {
+	if len(b) < echoHeaderLen {
+		return ICMPEchoReply{}, false
 	}
-	er := &ICMPEchoReply{}
-	br := bytes.NewReader(b)
-	err := binary.Read(br, binary.BigEndian, er)
-	if err != nil {
-		return nil, err
-	}
-
-	return er, nil
+	return ICMPEchoReply{
+		Type:       b[0],
+		Code:       b[1],
+		Checksum:   binary.BigEndian.Uint16(b[2:4]),
+		Identifier: binary.BigEndian.Uint16(b[4:6]),
+		Seq:        binary.BigEndian.Uint16(b[6:8]),
+	}, true
 }
 
-// ParseICMPEchoReplyBB is the same as ParseICMPEchoReply, except
-// uses bytes.Buffer, instead of []byte
-// This is mostly to allow use of sync.Pool, which should be faster (maybe?)
-// https://www.akshaydeo.com/blog/2017/12/23/How-did-I-improve-latency-by-700-percent-using-syncPool/
-func ParseICMPEchoReplyBB(b bytes.Buffer) (*ICMPEchoReply, error) {
-
-	if b.Len() < 8 {
+// ParseICMPEchoReply parses the 8-byte header of an ICMP or ICMPv6 echo reply
+// (the two share a layout, see the diagrams below). It returns an error if b
+// is shorter than the header; any data after the header is ignored.
+func ParseICMPEchoReply(b []byte) (*ICMPEchoReply, error) {
+	er, ok := parseEchoReply(b)
+	if !ok {
 		return nil, errMessageTooShort
 	}
-	er := &ICMPEchoReply{}
-	br := bytes.NewReader(b.Bytes())
-	err := binary.Read(br, binary.BigEndian, er)
-	if err != nil {
-		return nil, err
-	}
+	return &er, nil
+}
 
-	return er, nil
+// ParseICMPEchoReplyBB is ParseICMPEchoReply for a bytes.Buffer. It reads the
+// buffer's unread bytes without consuming them.
+//
+//nolint:gocritic // hugeParam: the by-value bytes.Buffer is the published signature
+func ParseICMPEchoReplyBB(b bytes.Buffer) (*ICMPEchoReply, error) {
+	return ParseICMPEchoReply(b.Bytes()) // bce:ok Buffer.Bytes slices its own storage
 }
 
 // IPv4

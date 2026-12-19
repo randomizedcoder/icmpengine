@@ -102,7 +102,7 @@ in
     ) scope.goModules
     // {
       default = scope.icmpengine;
-      inherit (tests) coverage fuzz-all;
+      inherit (tests) coverage fuzz-all icmpengine-nopgo;
       inherit (scope) quality-report;
       test-binaries = tests.testBinaries;
     };
@@ -114,6 +114,8 @@ in
       test-go-unit = tests.go-unit;
       test-go-race = tests.go-race;
       test-fuzz = tests.fuzz;
+      test-bench-smoke = tests.bench-smoke;
+      test-pgo-args = tests.pgo-args;
     }
     // vms.checks or { };
 
@@ -121,7 +123,13 @@ in
     {
       default = scope.icmpengine;
       inherit (scope) quality-report govulncheck-fresh;
-      inherit (tests) fuzz-all bench;
+      inherit (tests)
+        fuzz-all
+        bench
+        bench-stat
+        pgo-profile
+        pgo-compare
+        ;
     }
     // vms.apps or { }
   );

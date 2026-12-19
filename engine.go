@@ -112,12 +112,13 @@ type config struct {
 	readDeadline time.Duration
 	receivers4   int
 	receivers6   int
-	splay        bool
-	fakeSuccess  bool
 	backend      Backend
 	dscp         int
 	ttl          int
 	source       netip.Addr
+	// The flags sit together so they pack into one word.
+	splay        bool
+	fakeSuccess  bool
 	dontFragment bool
 	ipv4         bool
 	ipv6         bool
@@ -210,12 +211,9 @@ type Engine struct {
 	readDeadline time.Duration
 	protocols    []protocol // enabled families, in open order
 	receivers    map[protocol]int
-	splay        bool
-	fakeSuccess  bool
 	dscp         int
 	ttl          int
 	source       netip.Addr
-	dontFragment bool
 	pid          int
 
 	// responder, when non-nil, makes the fake-success path deliver a simulated
@@ -224,7 +222,11 @@ type Engine struct {
 	responder func(addr netip.Addr, index int) (time.Duration, bool)
 
 	// seqNext is the next ICMP sequence number to hand out; see reserveSeqBlock.
-	seqNext atomic.Uint32
+	// The flags follow it so that all four pack into one word.
+	seqNext      atomic.Uint32
+	splay        bool
+	fakeSuccess  bool
+	dontFragment bool
 
 	startOnce sync.Once
 	closeOnce sync.Once
@@ -234,18 +236,23 @@ type Engine struct {
 	ctx    context.Context
 	cancel context.CancelFunc
 
+	// expiryTimer is the expirer's sleep timer. At most one expirer runs at a
+	// time (expirerRun), and one that stops has finished with the timer before
+	// it clears the flag, so the next one can reuse it.
+	expiryTimer sleepTimer
+
 	// mu guards every field below. A single mutex is intentional: sharding
 	// per-address state is possible (and the -pprof mutex profile would show
 	// if it is ever needed) but the global "soonest expiry" invariant does not
 	// shard cleanly, so it is deliberately left as future work.
 	mu          sync.Mutex
 	started     bool
-	sockets     map[protocol]*icmp.PacketConn
 	socketsOpen bool
+	expirerRun  bool
+	sockets     map[protocol]*icmp.PacketConn
 	queue       expiryTracker
 	successChs  map[netip.Addr]chan pingSuccess
 	failedChs   map[netip.Addr]chan pingFailed
-	expirerRun  bool
 	// available holds the families usable by Ping: those whose socket opened
 	// at Start (or every enabled family in fake-success mode).
 	available map[protocol]bool
@@ -308,6 +315,9 @@ func New(opts ...Option) (*Engine, error) {
 	}
 
 	e := &Engine{
+		// Start replaces ctx with the engine's own; until then it only has to
+		// be usable.
+		ctx:          context.Background(),
 		logger:       loggerOrDiscard(c.logger),
 		timeout:      c.timeout,
 		readDeadline: c.readDeadline,
@@ -383,7 +393,7 @@ func (e *Engine) startReceivers() {
 		if !ok {
 			continue // disabled or failed to open
 		}
-		for r := 0; r < e.receivers[p]; r++ {
+		for r := range e.receivers[p] {
 			e.receiversWG.Add(1)
 			go e.receiver(p, r, icmpSocket{p: p, c: socket})
 			if e.splay && e.receivers[p] > 0 {
@@ -451,6 +461,13 @@ func (e *Engine) setErr(err error) {
 		e.bgErr = err
 	}
 	e.errMu.Unlock()
+}
+
+// debugOn reports whether debug logging is enabled. The per-packet paths ask
+// before they log: building a log call's arguments allocates even when the
+// handler then discards the record.
+func (e *Engine) debugOn() bool {
+	return e.logger.Enabled(e.ctx, slog.LevelDebug)
 }
 
 // isStarted reports whether the engine is currently started.

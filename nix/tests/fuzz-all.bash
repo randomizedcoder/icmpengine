@@ -12,7 +12,7 @@
 #   FUZZ_PARALLEL     fuzz workers per target (default 2)
 #   FUZZ_MINIMIZE     -fuzzminimizetime (default 5s)
 #   FUZZ_FILTER       extended regex on "pkg:target"; only matches run
-#   FUZZ_MIN_TARGETS  fail if discovery finds fewer (default 2)
+#   FUZZ_MIN_TARGETS  fail if discovery finds fewer (default 6)
 #   FUZZ_LOG_DIR      per-target logs (default: a new temporary directory)
 #
 # Run from the repository root: nix develop -c fuzz-all, or nix run .#fuzz-all.
@@ -22,7 +22,7 @@ fuzztime=${FUZZTIME:-10s}
 parallel=${FUZZ_PARALLEL:-2}
 minimize=${FUZZ_MINIMIZE:-5s}
 filter=${FUZZ_FILTER:-}
-min_targets=${FUZZ_MIN_TARGETS:-2}
+min_targets=${FUZZ_MIN_TARGETS:-6}
 log_dir=${FUZZ_LOG_DIR:-$(mktemp -d -t fuzz-all.XXXXXX)}
 
 if [[ ! -f go.mod ]]; then

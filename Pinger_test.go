@@ -4,6 +4,7 @@ import (
 	"net/netip"
 	"testing"
 
+	"golang.org/x/net/icmp"
 	"golang.org/x/net/ipv4"
 	"golang.org/x/net/ipv6"
 )
@@ -141,4 +142,28 @@ func TestLoopbackAddrClassification(t *testing.T) {
 			}
 		})
 	}
+}
+
+// buildICMPMessage is the reference echo request: x/net's marshaller, which
+// echoPacket replaced on the send path and is tested against. When
+// payloadSize > 0 it appends that many data bytes after the 8-byte ICMP header.
+func buildICMPMessage(id int, seq sequence, proto protocol, payloadSize int) *icmp.Message {
+	body := &icmp.Echo{ID: id, Seq: int(seq)}
+	if payloadSize > 0 {
+		body.Data = makePayload(payloadSize)
+	}
+	if proto == proto4 {
+		return &icmp.Message{Type: ipv4.ICMPTypeEcho, Code: 0, Body: body}
+	}
+	return &icmp.Message{Type: ipv6.ICMPTypeEchoRequest, Code: 0, Body: body}
+}
+
+// makePayload returns n data bytes filled with a repeating 0x00..0xff pattern,
+// mirroring how iputils ping fills its echo payload.
+func makePayload(n int) []byte {
+	b := make([]byte, n)
+	for i := range b {
+		b[i] = byte(i)
+	}
+	return b
 }

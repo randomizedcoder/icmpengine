@@ -26,7 +26,8 @@ let
       touch $out
     '';
 
-  # vet, fix, lint and gosec, once for each Go module: go-vet, go-vet-cmd, ...
+  # vet, fix, lint (standard and performance) and gosec, once for each Go
+  # module: go-vet, go-vet-cmd, ...
   perModule = lib.concatMapAttrs (
     suffix: module:
     lib.mapAttrs'
@@ -42,6 +43,7 @@ let
           go-vet
           go-fix
           golangci-lint
+          golangci-lint-perf
           go-sec
           ;
       }
@@ -59,6 +61,8 @@ perModule
   govulncheck = callPackage ./govulncheck.nix { };
   go-mod-hygiene = callPackage ./go-mod-hygiene.nix { };
   cross-build = callPackage ./cross-build.nix { };
+  perf-guards = callPackage ./perf-guards.nix { };
+  pgo-applied = callPackage ./pgo-applied.nix { };
 
   # go.mod's `go` line is a promise to users on that release. Everything else
   # builds with the latest Go, which accepts newer APIs; this vets and tests

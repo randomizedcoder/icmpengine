@@ -20,6 +20,10 @@ nixos-unstable is behind it. The flake exports `x86_64-linux` and
 | Run one VM test by hand, keeping the evidence | `nix run .#test-vm-topology-vm` |
 | Fuzz every target | `FUZZTIME=30s nix run .#fuzz-all` |
 | Run the benchmarks | `nix run .#bench` |
+| Compare benchmarks with a baseline, with profiles | `nix run .#bench-stat -- --output /tmp/after --baseline /tmp/before` |
+| Capture a profile to optimise the binary with | `nix run .#pgo-profile` (writes `cmd/icmpengine/default.pgo`, untracked) |
+| Measure what that profile gains | `nix run .#pgo-compare -- --output /tmp/pgo` |
+| Read the compiler's bounds-check, escape and inlining reports | `nix build .#checks.x86_64-linux.perf-guards && less result/escape.txt` |
 | Get a coverage report | `nix build .#coverage && xdg-open result/coverage.html` |
 | Get one report from every tool | `nix build .#quality-report && cat result/quality-report.md` |
 | Scan against the live vuln DB | `nix run .#govulncheck-fresh` |
@@ -40,6 +44,9 @@ nixos-unstable is behind it. The flake exports `x86_64-linux` and
 | `go-vet`, `go-vet-cmd` | `go vet`, library and `cmd/icmpengine` module |
 | `go-fix`, `go-fix-cmd` | no pending `go fix` modernisations (fix with `go fix -tags vmtest ./...` in the module) |
 | `golangci-lint-quick`, `golangci-lint`, `golangci-lint-cmd` | Tier 0 and Tier 1 lint ([.golangci.yml](../.golangci.yml)) |
+| `golangci-lint-perf`, `golangci-lint-perf-cmd` | performance lint ([.golangci-perf.yml](../.golangci-perf.yml)): struct padding, needless allocation and conversion |
+| `perf-guards` | the per-packet files keep no bounds check, and the hot functions stay inlinable (`settings.perfGuards`) |
+| `pgo-applied` | the binary is built with `cmd/icmpengine/default.pgo` when that file exists, and `icmpengine-nopgo` never is |
 | `go-sec`, `go-sec-cmd` | gosec, exclusions in `settings.gosecExcludes` |
 | `govulncheck` | reachable vulnerabilities, both modules, against the `vulndb` flake input |
 | `go-mod-hygiene` | the library's dependency graph has none of the CLI-only modules (prometheus, pkg/profile, go-cmd) |
@@ -48,6 +55,8 @@ nixos-unstable is behind it. The flake exports `x86_64-linux` and
 | `cli-smoke` | the binary starts and reports its build information |
 | `test-go-unit`, `test-go-race` | `go test ./...`, plain and under the race detector |
 | `test-fuzz` | every `Fuzz*` target for 10s |
+| `test-bench-smoke` | every benchmark runs once through `bench-stat`, and `bench-stat`'s argument table |
+| `test-pgo-args` | the argument table of `pgo-profile` and `pgo-compare`, through `--dry-run` |
 | `vm-*` | the microVM tests below |
 
 Tier 2 lint (`nix build .#golangci-lint-comprehensive`, and `-cmd` for the CLI
@@ -56,6 +65,80 @@ module) and coverage are reports, not gates.
 The Nix sandbox has no ping sockets, so the socket tests skip themselves in
 the sandboxed test checks. They run for real in the VMs, where any skip is a
 failure.
+
+## Performance
+
+Four things keep the per-packet path from regressing:
+- **Allocation tests.** `TestHotPathAllocs` and `TestTrackerSteadyStateAllocs`
+  ([perf_internal_test.go](../perf_internal_test.go)) pin the heap allocations
+  of the per-packet code at zero: building and registering an echo request,
+  parsing a reply, converting its peer address, `handleReply`, a reply or ICMP
+  error nobody is waiting for, the interval timer, and one push + remove on
+  each expiry backend. They run in `test-go-unit`.
+- **`perf-guards`.** Compiles the library with `-gcflags=-m=2
+  -d=ssa/check_bce/debug=1`. A bounds check in a guarded file fails the check
+  unless its line ends in `// bce:ok <reason>`; so does a guarded function the
+  compiler can no longer inline. `result/bce.txt`, `escape.txt` and
+  `inline.txt` hold the whole package's reports.
+- **`golangci-lint-perf`.** Wasted struct padding, growing slices, needless
+  conversions and copies. `lint-perf` in the dev shell.
+- **Fuzzing against references.** `FuzzExpiryTrackers` drives all six expiry
+  backends and a map-and-scan model with one operation stream.
+  `FuzzEchoPacket`, `FuzzParseEchoReplyDifferential` and `FuzzPeerAddr`
+  compare the fast paths with the x/net, reflection and string code they
+  replaced. `test-fuzz` gives each target 10s;
+  `FUZZTIME=10m FUZZ_FILTER=Trackers nix run .#fuzz-all` digs.
+
+To measure a change, run `bench-stat` before and after:
+
+```
+nix run .#bench-stat -- --output /tmp/before --bench 'Tracker|EngineFleet'
+# ...change the code...
+nix run .#bench-stat -- --output /tmp/after --bench 'Tracker|EngineFleet' --baseline /tmp/before
+cat /tmp/after/benchstat.txt /tmp/after/cpu-top.txt
+```
+
+It runs each benchmark 10 times (`--count`), from the tracked files of the
+flake, and writes `bench.txt`, `benchstat.txt`, CPU and heap profiles with
+their top-40 tables, and a manifest.
+
+### Profile-guided optimisation
+
+`go build` applies `default.pgo` from a main package's directory, so once
+`cmd/icmpengine/default.pgo` exists the binary (`nix build path:.#icmpengine`,
+or `go build .` in `cmd/icmpengine`) is compiled with it.
+`nix build .#icmpengine-nopgo` is the same build with `-pgo=off`.
+
+The profile is not tracked in git: on the loopback load below it saved about
+1% of CPU time per packet (30.90µs to 30.57µs), because most of that time is
+syscalls and the Go scheduler. A clean checkout therefore builds without PGO.
+Git ignores the file, so use `path:.` for Nix to see it.
+
+```
+nix run path:.#pgo-profile                       # capture; about 3 minutes
+nix run path:.#pgo-compare -- --output /tmp/pgo  # both builds, 10 runs each; about 10 minutes
+cat /tmp/pgo/benchstat.txt
+```
+
+- **The load.** Both ping 2,000 loopback addresses (`127.1.0.0` upward, and
+  `::1`) 10 times a second each: 20,000 packets a second, none leaving the
+  host. They need ping sockets (`net.ipv4.ping_group_range`), so they are
+  apps, not checks. `--targets`, `--rate` and `--duration` change the load.
+- **What the profile covers.** Loopback always answers, so the send and reply
+  paths are profiled; timeouts and ICMP errors are not, and IPv6 is one target
+  in 2,000. Only the default `dary` backend runs, so the other backends get
+  no samples and no optimisation.
+- **What `pgo-compare` measures.** User, system and total CPU time per packet.
+  The interval fixes the packet rate, so wall time says nothing.
+- **Refreshing.** Recapture after a change to the per-packet code. A stale
+  profile is safe: Go matches it by function and line offset and ignores what
+  no longer fits.
+- **The benchmarks.** A library's test binary gets no profile.
+  `nix run .#bench-stat -- --pgo cmd/icmpengine/default.pgo --baseline <run with --pgo off>`
+  shows what the profile does to them.
+- **Programs that import the library** are not optimised by this file: Go
+  reads the profile of the main package being built. Profile your own program
+  the same way, with its own `default.pgo`.
 
 ## microVM tests
 
@@ -117,12 +200,12 @@ them in one scope and `callPackage` supplies them from that scope or nixpkgs.
 | Path | Holds |
 |---|---|
 | [default.nix](default.nix) | the scope, and the flake's per-system outputs |
-| [settings.nix](settings.nix) | the Go release, vendor hashes, build variants, lint tiers, gosec exclusions, cross-build targets |
+| [settings.nix](settings.nix) | the Go release, vendor hashes, build variants, lint tiers, gosec exclusions, performance guards, cross-build targets |
 | [package.nix](package.nix), [oci.nix](oci.nix) | the binary and its OCI image, one per variant |
 | [lib/](lib) | `go` (the toolchain and the floor), `goSource`, `goModules` (vendored trees), `mkGoCheck`, `vulndb` |
 | [formatter.nix](formatter.nix) | treefmt for `nix fmt` and `checks.fmt` |
 | [checks/](checks) | static checks. [tools.nix](checks/tools.nix) holds each tool's command once, for the checks and the quality report alike |
-| [tests/](tests) | unit, race, fuzz, bench, coverage, test binaries |
+| [tests/](tests) | unit, race, fuzz, bench, bench-stat, pgo, coverage, test binaries |
 | [microvms/](microvms) | guests, topology and the VM runner |
 | [quality-report/](quality-report) | the aggregated report |
 | [devshell.nix](devshell.nix) | the dev shell |

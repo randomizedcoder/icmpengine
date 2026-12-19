@@ -15,6 +15,7 @@
   gotools,
   delve,
   go-tools, # staticcheck
+  goperf, # benchstat
   golangci-lint,
   gosec,
   govulncheck,
@@ -27,7 +28,8 @@
   skopeo,
 }:
 let
-  # lint-quick, lint, lint-comprehensive: settings.lintTiers over the checkout.
+  # lint-quick, lint, lint-perf, lint-comprehensive: settings.lintTiers over
+  # the checkout.
   # The configs ask for vendor mode, which is right for the sandboxed checks;
   # a checkout has no vendor/ directory, hence readonly here.
   lintScripts = lib.mapAttrsToList (
@@ -49,6 +51,7 @@ mkShell {
     gotools
     delve
     go-tools
+    goperf
     golangci-lint
     gosec
     govulncheck
@@ -69,7 +72,8 @@ mkShell {
     icmpengine dev shell — $(go version)
 
       go test ./...        the suite (socket tests need ping permission, below)
-      lint-quick | lint | lint-comprehensive [--fix]    golangci-lint tiers
+      lint-quick | lint | lint-perf | lint-comprehensive [--fix]    golangci-lint tiers
+      benchstat OLD NEW    compare go test -bench runs (or: nix run .#bench-stat)
       fuzz-all             fuzz every target (FUZZTIME=30s fuzz-all)
       nix fmt              format *.nix and *.go
       nix flake check -L   every lint, test and microVM test

@@ -16,11 +16,11 @@ import (
 // other backends ignore it.
 type pending struct {
 	addr     netip.Addr
-	seq      sequence
 	send     time.Time
 	expiry   time.Time
-	fakeDrop bool
 	index    int // heap-only: position in the heap, -1 once removed
+	seq      sequence
+	fakeDrop bool
 }
 
 // expiryTracker stores outstanding pings ordered by expiry time. Implementations
@@ -31,9 +31,13 @@ type expiryTracker interface {
 	push(p *pending)
 	// peek returns the entry with the soonest expiry without removing it.
 	peek() (*pending, bool)
-	// remove deletes and returns the entry for (addr, seq) if present.
+	// remove deletes and returns the entry for (addr, seq) if present. The
+	// address stays known to the tracker, so that the next push for it reuses
+	// its bookkeeping instead of allocating it again.
 	remove(addr netip.Addr, seq sequence) (*pending, bool)
-	// deleteAddr removes every outstanding entry for addr.
+	// deleteAddr removes every outstanding entry for addr and forgets the
+	// address. Every address that was pushed must end with a deleteAddr (Ping's
+	// cleanup does it), or its empty bookkeeping is kept for good.
 	deleteAddr(addr netip.Addr)
 	// len reports the number of outstanding entries.
 	len() int
@@ -99,5 +103,32 @@ func newExpiryTracker(b Backend) expiryTracker {
 		return newWheelExpiry()
 	default:
 		return newHeapExpiry()
+	}
+}
+
+// freeListCap bounds how many removed nodes a backend keeps for reuse.
+const freeListCap = 1024
+
+// freeList is a bounded stack of nodes a backend took out of its structure,
+// so that a push reuses one instead of allocating. Callers zero a node before
+// put.
+type freeList[T any] struct{ nodes []*T }
+
+// get returns a reusable node, or a new zero one.
+func (f *freeList[T]) get() *T {
+	n := len(f.nodes)
+	if n == 0 {
+		return new(T)
+	}
+	x := f.nodes[n-1]
+	f.nodes[n-1] = nil
+	f.nodes = f.nodes[:n-1]
+	return x
+}
+
+// put keeps x for reuse unless the list is full.
+func (f *freeList[T]) put(x *T) {
+	if len(f.nodes) < freeListCap {
+		f.nodes = append(f.nodes, x)
 	}
 }

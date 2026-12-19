@@ -10,6 +10,10 @@
   cmdVendoredSource,
   settings,
   variant ? "default",
+  # false builds with -pgo=off: without the profile in
+  # cmd/icmpengine/default.pgo, which `go build` otherwise applies on its
+  # own (nix/tests/pgo.nix).
+  pgo ? true,
 }:
 let
   v = {
@@ -20,7 +24,8 @@ let
     stripAll = false;
   }
   // settings.variants.${variant};
-  suffix = lib.optionalString (variant != "default") "-${variant}";
+  suffix =
+    lib.optionalString (variant != "default") "-${variant}" + lib.optionalString (!pgo) "-nopgo";
 
   # Build information for --version. Fixed, so the build is reproducible;
   # release builds outside Nix inject the real values the same way.
@@ -38,6 +43,10 @@ buildGoModule {
   subPackages = [ "." ];
 
   env.CGO_ENABLED = "0";
+  # buildGoModule's GOFLAGS argument collides with the env.GOFLAGS it sets.
+  preBuild = lib.optionalString (!pgo) ''
+    export GOFLAGS="$GOFLAGS -pgo=off"
+  '';
   inherit (settings) tags;
   ldflags = v.ldflags ++ [
     "-X main.tag=${tag}"
@@ -53,7 +62,7 @@ buildGoModule {
   dontStrip = !v.stripAll;
   stripAllList = lib.optionals v.stripAll [ "bin" ];
 
-  passthru = { inherit variant; };
+  passthru = { inherit variant pgo; };
 
   meta = {
     description = "Non-privileged ICMP ping engine (${variant} build)";

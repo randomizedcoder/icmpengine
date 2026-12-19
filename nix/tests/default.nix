@@ -46,4 +46,11 @@ in
   fuzz-all = callPackage ./fuzz-all.nix { };
   fuzz = callPackage ./fuzz.nix { };
   bench = callPackage ./bench.nix { };
+  inherit (callPackage ./bench-stat.nix { }) bench-stat bench-smoke;
+  inherit (callPackage ./pgo.nix { })
+    pgo-profile
+    pgo-compare
+    pgo-args
+    icmpengine-nopgo
+    ;
 }

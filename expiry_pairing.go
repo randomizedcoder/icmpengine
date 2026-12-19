@@ -18,6 +18,7 @@ type pairingExpiry struct {
 	n       int
 	index   map[netip.Addr]map[sequence]*pnode
 	scratch []*pnode // reused by mergePairs to avoid per-removal allocation
+	free    freeList[pnode]
 }
 
 func newPairingExpiry() *pairingExpiry {
@@ -85,6 +86,8 @@ func (q *pairingExpiry) detach(node *pnode) {
 	node.prev, node.sibling = nil, nil
 }
 
+// deleteNode takes node out of the heap and recycles it: the caller must not
+// use node afterwards.
 func (q *pairingExpiry) deleteNode(node *pnode) {
 	if node == q.root {
 		q.root = q.mergePairs(node.child)
@@ -92,10 +95,11 @@ func (q *pairingExpiry) deleteNode(node *pnode) {
 		q.detach(node)
 		q.root = pmeld(q.root, q.mergePairs(node.child))
 	}
-	node.child = nil
 	if q.root != nil {
 		q.root.prev, q.root.sibling = nil, nil
 	}
+	*node = pnode{}
+	q.free.put(node)
 }
 
 func (q *pairingExpiry) push(p *pending) {
@@ -107,7 +111,8 @@ func (q *pairingExpiry) push(p *pending) {
 		q.deleteNode(old)
 		q.n--
 	}
-	node := &pnode{p: p}
+	node := q.free.get()
+	node.p = p
 	m[p.seq] = node
 	q.root = pmeld(q.root, node)
 	q.root.prev, q.root.sibling = nil, nil
@@ -130,13 +135,11 @@ func (q *pairingExpiry) remove(addr netip.Addr, seq sequence) (*pending, bool) {
 	if !ok {
 		return nil, false
 	}
+	p := node.p
 	q.deleteNode(node)
 	q.n--
 	delete(m, seq)
-	if len(m) == 0 {
-		delete(q.index, addr)
-	}
-	return node.p, true
+	return p, true
 }
 
 func (q *pairingExpiry) deleteAddr(addr netip.Addr) {
