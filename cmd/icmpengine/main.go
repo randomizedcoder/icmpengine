@@ -133,6 +133,15 @@ func main() {
 		}
 		fmt.Printf("%-39s sent=%d success=%d loss=%.1f%% min=%s mean=%s max=%s stddev=%s\n",
 			r.IP, r.Count, r.Successes, loss, r.Min, r.Mean, r.Max, r.StdDev)
+		if len(r.HopLimits) > 0 && r.HopLimits[0] >= 0 {
+			fmt.Printf("%-39s reply-ttl=%d\n", "", r.HopLimits[0])
+		}
+		if r.PathMTU > 0 {
+			fmt.Printf("%-39s path-mtu=%d\n", "", r.PathMTU)
+		}
+		for _, ie := range r.ICMPErrors {
+			fmt.Printf("%-39s %s\n", "", ie.Error())
+		}
 	}
 }
 

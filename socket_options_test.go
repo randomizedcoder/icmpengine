@@ -3,6 +3,10 @@ package icmpengine_test
 import (
 	"context"
 	"net/netip"
+	"os"
+	"runtime"
+	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -84,5 +88,47 @@ func TestWithDontFragmentLoopback(t *testing.T) {
 	}
 	if res.Successes != 1 {
 		t.Fatalf("successes = %d, want 1", res.Successes)
+	}
+}
+
+// TestHopLimitLoopback checks that reply TTLs / hop limits are reported. A
+// loopback reply is sent by the local kernel with its default TTL / hop limit.
+func TestHopLimitLoopback(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("reply hop limits are reported on linux only")
+	}
+	skipUnlessNonPrivICMP(t)
+	eng, ctx := startRealEngine(t)
+	tests := []struct {
+		description string
+		addr        string
+		sysctl      string // file holding the kernel's default TTL / hop limit (the expected value)
+	}{
+		{"positive: IPv4 loopback reply TTL", "127.0.0.1", "/proc/sys/net/ipv4/ip_default_ttl"},
+		{"positive: IPv6 loopback reply hop limit", "::1", "/proc/sys/net/ipv6/conf/lo/hop_limit"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.description, func(t *testing.T) {
+			raw, err := os.ReadFile(tc.sysctl)
+			if err != nil {
+				t.Skipf("reading %s: %v", tc.sysctl, err)
+			}
+			expected, err := strconv.Atoi(strings.TrimSpace(string(raw)))
+			if err != nil {
+				t.Fatalf("parsing %s: %v", tc.sysctl, err)
+			}
+			res, err := eng.Ping(ctx, netip.MustParseAddr(tc.addr), 2, 0)
+			if err != nil {
+				t.Fatalf("Ping: %v", err)
+			}
+			if len(res.HopLimits) != res.Successes || res.Successes == 0 {
+				t.Fatalf("HopLimits = %v, Successes = %d", res.HopLimits, res.Successes)
+			}
+			for _, h := range res.HopLimits {
+				if h != expected {
+					t.Errorf("hop limit = %d, want %d", h, expected)
+				}
+			}
+		})
 	}
 }

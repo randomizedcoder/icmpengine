@@ -41,6 +41,19 @@ type Result struct {
 	// Deprecated: use StdDev, which has meaningful units.
 	Variance time.Duration
 	Sum      time.Duration
+	// HopLimits holds the IPv4 TTL / IPv6 hop limit of each reply, aligned
+	// with RTTs (before SortRTTs reorders RTTs); -1 where unknown (non-Linux,
+	// or fake-success mode). The sender's initial TTL minus this value is the
+	// number of hops on the return path.
+	HopLimits []int
+	// ICMPErrors lists the packets that failed because of an ICMP error
+	// (unreachable, time exceeded, packet too big, ...) or a local send error
+	// rather than a timeout. They are included in Failures. ICMP errors are
+	// reported on Linux only; elsewhere those packets time out.
+	ICMPErrors []ICMPError
+	// PathMTU is the smallest MTU reported by a PacketTooBig or local EMSGSIZE
+	// error during this Ping, or 0 if none was reported.
+	PathMTU int
 	// Duration is the wall-clock time the Ping call took.
 	Duration time.Duration
 }
@@ -51,12 +64,15 @@ type pingSuccess struct {
 	Send     time.Time
 	Received time.Time
 	RTT      time.Duration
+	HopLimit int // -1 if unknown
 }
 
-// pingExpired is passed from the expirer to a Ping on timeout.
-type pingExpired struct {
+// pingFailed is passed to a Ping when a packet fails: from the expirer on
+// timeout (Err nil), or from the receiver on an ICMP error (Err set).
+type pingFailed struct {
 	Seq  sequence
 	Send time.Time
+	Err  *ICMPError
 }
 
 // pingConfig holds the per-call options assembled from PingOption values.
@@ -135,14 +151,14 @@ func (e *Engine) Ping(ctx context.Context, addr netip.Addr, count int, interval 
 	// not create a context, so contextcheck's warning does not apply here.
 	defer context.AfterFunc(e.ctx, cancel)() //nolint:contextcheck
 
-	socket, successCh, expiredCh, cleanup, err := e.registerPing(addr, proto, count)
+	socket, successCh, failedCh, cleanup, err := e.registerPing(addr, proto, count)
 	if err != nil {
 		return Result{}, err
 	}
 	defer cleanup()
 
 	base := e.reserveSeqBlock(count)
-	result := Result{IP: addr, RTTs: make([]time.Duration, 0, count)}
+	result := Result{IP: addr, RTTs: make([]time.Duration, 0, count), HopLimits: make([]int, 0, count)}
 	var st rttStats
 	startTime := time.Now()
 	canceled := false
@@ -151,7 +167,7 @@ func (e *Engine) Ping(ctx context.Context, addr netip.Addr, count int, interval 
 		loopStart := time.Now()
 		drop := pc.dropProb > 0 && fakeDrop(pc.dropProb)
 
-		status, serr := e.sendPacket(addr, proto, socket, base, i, drop, timeout, pc.payloadSize)
+		status, sendErr, serr := e.sendPacket(addr, proto, socket, base, i, drop, timeout, pc.payloadSize)
 		if serr != nil {
 			return finishResult(result, st, pc, startTime), serr
 		}
@@ -161,14 +177,14 @@ func (e *Engine) Ping(ctx context.Context, addr netip.Addr, count int, interval 
 		case sendFailed:
 			// The kernel rejected this packet (e.g. EMSGSIZE, EHOSTUNREACH):
 			// it is lost, but the Ping carries on with the next one.
-			recordFailure(&result)
+			recordFailure(&result, sendErr, i)
 		case sendOK:
 			// Wait for this packet to resolve (reply, timeout, or cancellation).
 			select {
 			case ps := <-successCh:
-				recordSuccess(&result, &st, ps.RTT, seqIndex(base, ps.Seq) != i)
-			case <-expiredCh:
-				recordFailure(&result)
+				recordSuccess(&result, &st, ps.RTT, ps.HopLimit, seqIndex(base, ps.Seq) != i)
+			case pf := <-failedCh:
+				recordFailure(&result, pf.Err, seqIndex(base, pf.Seq))
 			case <-pctx.Done():
 				canceled = true
 			}
@@ -195,10 +211,10 @@ func (e *Engine) Ping(ctx context.Context, addr netip.Addr, count int, interval 
 
 // registerPing wires up the per-address result channels and marks the ping
 // active. The returned cleanup must be deferred by the caller.
-func (e *Engine) registerPing(addr netip.Addr, proto protocol, count int) (socket *icmp.PacketConn, successCh chan pingSuccess, expiredCh chan pingExpired, cleanup func(), err error) {
+func (e *Engine) registerPing(addr netip.Addr, proto protocol, count int) (socket *icmp.PacketConn, successCh chan pingSuccess, failedCh chan pingFailed, cleanup func(), err error) {
 	// Buffered to count so receiver/expirer never block sending results.
 	successCh = make(chan pingSuccess, count)
-	expiredCh = make(chan pingExpired, count)
+	failedCh = make(chan pingFailed, count)
 
 	e.mu.Lock()
 	if e.ctx.Err() != nil {
@@ -215,19 +231,19 @@ func (e *Engine) registerPing(addr netip.Addr, proto protocol, count int) (socke
 	}
 	socket = e.sockets[proto]
 	e.successChs[addr] = successCh
-	e.expiredChs[addr] = expiredCh
+	e.failedChs[addr] = failedCh
 	e.pingersWG.Add(1)
 	e.mu.Unlock()
 
 	cleanup = func() {
 		e.mu.Lock()
 		delete(e.successChs, addr)
-		delete(e.expiredChs, addr)
+		delete(e.failedChs, addr)
 		e.queue.deleteAddr(addr)
 		e.mu.Unlock()
 		e.pingersWG.Done()
 	}
-	return socket, successCh, expiredCh, cleanup, nil
+	return socket, successCh, failedCh, cleanup, nil
 }
 
 // reserveSeqBlock reserves count consecutive ICMP sequence numbers (wrapping at
@@ -277,9 +293,10 @@ func isPacketSendErr(err error) bool {
 // sendPacket registers echo request i (wire sequence base+i) in the expiry
 // queue (expiring after timeout) and writes it to the wire, unless faking
 // success or a drop. It reports sendStopped if the engine has shut down, and
-// sendFailed (with the pending entry removed) if the kernel rejected the
-// packet for a per-packet reason; other write errors are returned.
-func (e *Engine) sendPacket(addr netip.Addr, proto protocol, socket *icmp.PacketConn, base sequence, i int, drop bool, timeout time.Duration, payloadSize int) (sendStatus, error) {
+// sendFailed (with the pending entry removed, and a LocalError describing it)
+// if the kernel rejected the packet for a per-packet reason; other write errors
+// are returned.
+func (e *Engine) sendPacket(addr netip.Addr, proto protocol, socket *icmp.PacketConn, base sequence, i int, drop bool, timeout time.Duration, payloadSize int) (sendStatus, *ICMPError, error) {
 	seq := base + sequence(i) //nolint:gosec // i < count <= maxSequence; wrap is intended
 
 	// Test-only simulation: when a responder is installed, the fake-success path
@@ -302,7 +319,7 @@ func (e *Engine) sendPacket(addr netip.Addr, proto protocol, socket *icmp.Packet
 		var err error
 		wb, err = buildICMPMessage(e.pid, seq, proto, payloadSize).Marshal(nil)
 		if err != nil {
-			return sendStopped, fmt.Errorf("icmpengine: marshal echo request: %w", err)
+			return sendStopped, nil, fmt.Errorf("icmpengine: marshal echo request: %w", err)
 		}
 		dst = &net.UDPAddr{IP: net.IP(addr.AsSlice())}
 	}
@@ -310,7 +327,7 @@ func (e *Engine) sendPacket(addr netip.Addr, proto protocol, socket *icmp.Packet
 	e.mu.Lock()
 	if e.ctx.Err() != nil {
 		e.mu.Unlock()
-		return sendStopped, nil
+		return sendStopped, nil, nil
 	}
 	send := time.Now()
 	e.queue.push(&pending{addr: addr, seq: seq, send: send, expiry: send.Add(timeout), fakeDrop: drop})
@@ -328,12 +345,38 @@ func (e *Engine) sendPacket(addr netip.Addr, proto protocol, socket *icmp.Packet
 			e.mu.Unlock()
 			if isPacketSendErr(werr) {
 				e.logger.Debug("echo request rejected by kernel", "addr", addr, "seq", seq, "err", werr)
-				return sendFailed, nil
+				return sendFailed, e.localSendError(proto, socket, addr, werr), nil
 			}
-			return sendStopped, werr
+			return sendStopped, nil, werr
 		}
 	}
-	return sendOK, nil
+	return sendOK, nil, nil
+}
+
+// localSendError describes a packet the kernel refused to send. For EMSGSIZE
+// it drains the error queue, where the kernel left the cached path MTU (any
+// ICMP errors found on the way are dispatched as usual).
+func (e *Engine) localSendError(proto protocol, socket *icmp.PacketConn, addr netip.Addr, werr error) *ICMPError {
+	ie := &ICMPError{Kind: LocalError}
+	var errno syscall.Errno
+	if errors.As(werr, &errno) {
+		ie.Errno = errno
+	}
+	if errno != syscall.EMSGSIZE || socket == nil {
+		return ie
+	}
+	events, err := icmpSocket{p: proto, c: socket}.readErrQueue()
+	if err != nil {
+		e.logger.Debug("reading icmp error queue after EMSGSIZE", "err", err)
+	}
+	for _, ev := range events {
+		if !ev.hasSeq && ev.err.Kind == LocalError && ev.dst == addr && ev.err.MTU > 0 {
+			ie.MTU = ev.err.MTU
+			continue
+		}
+		e.handleICMPError(ev)
+	}
+	return ie
 }
 
 // scheduleFakeSuccess (test-only, responder path) delivers a simulated success
@@ -348,7 +391,7 @@ func (e *Engine) scheduleFakeSuccess(addr netip.Addr, seq sequence, send time.Ti
 		if !ok || ch == nil {
 			return
 		}
-		ch <- pingSuccess{Seq: seq, Send: send, Received: send.Add(rtt), RTT: rtt}
+		ch <- pingSuccess{Seq: seq, Send: send, Received: send.Add(rtt), RTT: rtt, HopLimit: -1}
 	})
 }
 
@@ -395,8 +438,9 @@ type rttStats struct {
 }
 
 // recordSuccess folds one reply's RTT into the result and running statistics.
-func recordSuccess(result *Result, st *rttStats, rtt time.Duration, outOfOrder bool) {
+func recordSuccess(result *Result, st *rttStats, rtt time.Duration, hopLimit int, outOfOrder bool) {
 	result.RTTs = append(result.RTTs, rtt)
+	result.HopLimits = append(result.HopLimits, hopLimit)
 	result.Sum += rtt
 	if result.Successes == 0 {
 		result.Min = rtt
@@ -417,8 +461,20 @@ func recordSuccess(result *Result, st *rttStats, rtt time.Duration, outOfOrder b
 	st.m2 += d * (x - st.mean)
 }
 
-// recordFailure counts one lost (timed-out) packet.
-func recordFailure(result *Result) { result.Failures++ }
+// recordFailure counts one lost packet: a timeout when ie is nil, otherwise an
+// ICMP or local error for packet index idx (which also updates PathMTU).
+func recordFailure(result *Result, ie *ICMPError, idx int) {
+	result.Failures++
+	if ie == nil {
+		return
+	}
+	rec := *ie
+	rec.Seq = idx
+	result.ICMPErrors = append(result.ICMPErrors, rec)
+	if rec.MTU > 0 && (result.PathMTU == 0 || rec.MTU < result.PathMTU) {
+		result.PathMTU = rec.MTU
+	}
+}
 
 // PingAll pings every target concurrently with at most concurrency pings in
 // flight at once (concurrency <= 0 means one worker per target). Results are

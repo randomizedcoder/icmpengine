@@ -16,28 +16,43 @@ import (
 
 // readResult is one scripted outcome of fakeSocket.ReadFrom.
 type readResult struct {
-	data []byte
-	peer net.Addr
-	err  error
+	data     []byte
+	hopLimit int
+	peer     net.Addr
+	err      error
 }
 
 // fakeSocket is a socketReader fed from a channel. With nothing queued it
 // blocks until the read deadline and returns a timeout, like a real socket.
+// errq holds error-queue entries returned by readErrQueue.
 type fakeSocket struct {
 	ch       chan readResult
+	errq     chan icmpErrorEvent
 	deadline time.Time
+}
+
+func (f *fakeSocket) readErrQueue() ([]icmpErrorEvent, error) {
+	var evs []icmpErrorEvent
+	for {
+		select {
+		case ev := <-f.errq:
+			evs = append(evs, ev)
+		default:
+			return evs, nil
+		}
+	}
 }
 
 func (f *fakeSocket) SetReadDeadline(t time.Time) error { f.deadline = t; return nil }
 
-func (f *fakeSocket) ReadFrom(b []byte) (int, net.Addr, error) {
+func (f *fakeSocket) readMsg(b []byte) (int, int, net.Addr, error) {
 	timer := time.NewTimer(time.Until(f.deadline))
 	defer timer.Stop()
 	select {
 	case r := <-f.ch:
-		return copy(b, r.data), r.peer, r.err
+		return copy(b, r.data), r.hopLimit, r.peer, r.err
 	case <-timer.C:
-		return 0, nil, os.ErrDeadlineExceeded
+		return 0, -1, nil, os.ErrDeadlineExceeded
 	}
 }
 
@@ -73,6 +88,7 @@ func TestReceiverReadErrors(t *testing.T) {
 
 	type want struct {
 		successes  int           // Ping B successes (when pingB)
+		icmpErrs   int           // Ping B len(ICMPErrors) (when pingB)
 		alive      bool          // engine context still live afterwards
 		errIs      error         // errors.Is target for Engine.Err(); nil = Err() nil
 		maxLogs    int64         // upper bound on "read error" log lines (0 = unchecked)
@@ -84,6 +100,7 @@ func TestReceiverReadErrors(t *testing.T) {
 		cancelFirst bool // shut the engine down before the script runs
 		idle        time.Duration
 		script      func(bSeq sequence) []readResult
+		errq        func(bSeq sequence) []icmpErrorEvent // queued before the script
 		expected    want
 	}{
 		{
@@ -123,6 +140,15 @@ func TestReceiverReadErrors(t *testing.T) {
 			pingB:       true,
 			script:      func(b sequence) []readResult { return append(errs(syscall.ENOBUFS, 1), reply(b)) },
 			expected:    want{successes: 1, alive: true},
+		},
+		{
+			description: "positive: a read error caused by a queued ICMP error resolves the ping",
+			pingB:       true,
+			errq: func(b sequence) []icmpErrorEvent {
+				return []icmpErrorEvent{{dst: target, seq: b, hasSeq: true, err: ICMPError{Kind: Unreachable, Errno: syscall.EHOSTUNREACH}}}
+			},
+			script:   func(sequence) []readResult { return errs(syscall.EHOSTUNREACH, 1) },
+			expected: want{icmpErrs: 1, alive: true},
 		},
 		{
 			description: "negative: socket closed while the engine is live is fatal",
@@ -167,7 +193,7 @@ func TestReceiverReadErrors(t *testing.T) {
 				}
 				defer func() { _ = e.Close() }()
 
-				fs := &fakeSocket{ch: make(chan readResult, 10001)}
+				fs := &fakeSocket{ch: make(chan readResult, 10001), errq: make(chan icmpErrorEvent, 16)}
 				e.receiversWG.Add(1)
 				go e.receiver(proto4, 0, fs)
 
@@ -185,6 +211,11 @@ func TestReceiverReadErrors(t *testing.T) {
 				}
 
 				start := time.Now()
+				if tc.errq != nil {
+					for _, ev := range tc.errq(bSeq) {
+						fs.errq <- ev
+					}
+				}
 				for _, r := range tc.script(bSeq) {
 					fs.ch <- r
 				}
@@ -200,8 +231,9 @@ func TestReceiverReadErrors(t *testing.T) {
 
 				ex := tc.expected
 				if tc.pingB {
-					if r := <-done; r.Successes != ex.successes {
-						t.Errorf("Ping B successes = %d, want %d", r.Successes, ex.successes)
+					r := <-done
+					if r.Successes != ex.successes || len(r.ICMPErrors) != ex.icmpErrs {
+						t.Errorf("Ping B successes/icmpErrs = %d/%d, want %d/%d", r.Successes, len(r.ICMPErrors), ex.successes, ex.icmpErrs)
 					}
 				}
 				if alive := e.ctx.Err() == nil; alive != ex.alive {
