@@ -131,8 +131,8 @@ func main() {
 		if r.Count > 0 {
 			loss = 100 * float64(r.Failures) / float64(r.Count)
 		}
-		fmt.Printf("%-39s sent=%d success=%d loss=%.1f%% min=%s mean=%s max=%s\n",
-			r.IP, r.Count, r.Successes, loss, r.Min, r.Mean, r.Max)
+		fmt.Printf("%-39s sent=%d success=%d loss=%.1f%% min=%s mean=%s max=%s stddev=%s\n",
+			r.IP, r.Count, r.Successes, loss, r.Min, r.Mean, r.Max, r.StdDev)
 	}
 }
 

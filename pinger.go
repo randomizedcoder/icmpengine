@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"math/rand/v2"
 	"net"
 	"net/netip"
@@ -23,13 +24,23 @@ type Result struct {
 	Successes  int
 	Failures   int
 	OutOfOrder int
-	RTTs       []time.Duration
-	Count      int
-	Min        time.Duration
-	Max        time.Duration
-	Mean       time.Duration
-	Variance   time.Duration
-	Sum        time.Duration
+	// RTTs holds the round-trip time of every successful reply, in arrival
+	// order (or ascending with SortRTTs). Lost packets are not included, so
+	// len(RTTs) == Successes.
+	RTTs  []time.Duration
+	Count int
+	Min   time.Duration
+	Max   time.Duration
+	Mean  time.Duration
+	// StdDev is the population standard deviation of RTTs (like ping's mdev).
+	StdDev time.Duration
+	// Variance is the population variance of RTTs in seconds², stored scaled
+	// by time.Second (so a variance of 0.0067s² reads as 6.7ms). It underflows
+	// to 0 when StdDev is below ~32µs.
+	//
+	// Deprecated: use StdDev, which has meaningful units.
+	Variance time.Duration
+	Sum      time.Duration
 	// Duration is the wall-clock time the Ping call took.
 	Duration time.Duration
 }
@@ -130,7 +141,9 @@ func (e *Engine) Ping(ctx context.Context, addr netip.Addr, count int, interval 
 	}
 	defer cleanup()
 
-	result := Result{IP: addr, RTTs: make([]time.Duration, count)}
+	base := e.reserveSeqBlock(count)
+	result := Result{IP: addr, RTTs: make([]time.Duration, 0, count)}
+	var st rttStats
 	startTime := time.Now()
 	canceled := false
 
@@ -138,9 +151,9 @@ func (e *Engine) Ping(ctx context.Context, addr netip.Addr, count int, interval 
 		loopStart := time.Now()
 		drop := pc.dropProb > 0 && fakeDrop(pc.dropProb)
 
-		sent, serr := e.sendPacket(addr, proto, socket, i, drop, timeout, pc.payloadSize)
+		sent, serr := e.sendPacket(addr, proto, socket, base, i, drop, timeout, pc.payloadSize)
 		if serr != nil {
-			return finishResult(result, pc, startTime), serr
+			return finishResult(result, st, pc, startTime), serr
 		}
 		if !sent {
 			canceled = true
@@ -150,9 +163,9 @@ func (e *Engine) Ping(ctx context.Context, addr netip.Addr, count int, interval 
 		// Wait for this packet to resolve (reply, timeout, or cancellation).
 		select {
 		case ps := <-successCh:
-			recordSuccess(&result, ps, sequence(i))
+			recordSuccess(&result, &st, ps.RTT, seqIndex(base, ps.Seq) != i)
 		case <-expiredCh:
-			result.Failures++
+			recordFailure(&result)
 		case <-pctx.Done():
 			canceled = true
 		}
@@ -166,7 +179,7 @@ func (e *Engine) Ping(ctx context.Context, addr netip.Addr, count int, interval 
 		}
 	}
 
-	result = finishResult(result, pc, startTime)
+	result = finishResult(result, st, pc, startTime)
 	if canceled {
 		if e.ctx.Err() != nil {
 			return result, fmt.Errorf("icmpengine: engine closed: %w", e.ctx.Err())
@@ -209,11 +222,25 @@ func (e *Engine) registerPing(addr netip.Addr, proto protocol, count int) (socke
 	return socket, successCh, expiredCh, cleanup, nil
 }
 
-// sendPacket registers echo request seq i in the expiry queue (expiring after
-// timeout) and writes it to the wire, unless faking success or a drop. It
-// returns false if the engine has shut down and no packet was registered.
-func (e *Engine) sendPacket(addr netip.Addr, proto protocol, socket *icmp.PacketConn, i int, drop bool, timeout time.Duration, payloadSize int) (sent bool, err error) {
-	seq := sequence(i)
+// reserveSeqBlock reserves count consecutive ICMP sequence numbers (wrapping at
+// 65535) for one Ping and returns the first. Blocks are engine-wide, so a late
+// reply to an earlier Ping to the same address carries a sequence number the
+// current Ping never sent and is not mistaken for one of its replies.
+func (e *Engine) reserveSeqBlock(count int) sequence {
+	n := uint32(count) //nolint:gosec // count is validated to [0, maxSequence]
+	return sequence(e.seqNext.Add(n) - n)
+}
+
+// seqIndex returns the packet index within a Ping for wire sequence seq, given
+// the Ping's first sequence number base (wrap-around safe).
+func seqIndex(base, seq sequence) int { return int(seq - base) }
+
+// sendPacket registers echo request i (wire sequence base+i) in the expiry
+// queue (expiring after timeout) and writes it to the wire, unless faking
+// success or a drop. It returns false if the engine has shut down and no packet
+// was registered.
+func (e *Engine) sendPacket(addr netip.Addr, proto protocol, socket *icmp.PacketConn, base sequence, i int, drop bool, timeout time.Duration, payloadSize int) (sent bool, err error) {
+	seq := base + sequence(i) //nolint:gosec // i < count <= maxSequence; wrap is intended
 
 	// Test-only simulation: when a responder is installed, the fake-success path
 	// delivers a simulated RTT after a timer rather than an instant success. A
@@ -221,7 +248,7 @@ func (e *Engine) sendPacket(addr netip.Addr, proto protocol, socket *icmp.Packet
 	// else (no response, or an RTT past the timeout) falls through to a timeout.
 	simulateSuccess, simRTT := false, time.Duration(0)
 	if e.fakeSuccess && e.responder != nil {
-		rtt, respond := e.responder(addr, seq)
+		rtt, respond := e.responder(addr, i)
 		drop = true // the expirer only ever times these out; success comes via timer
 		simulateSuccess = respond && rtt < timeout
 		simRTT = rtt
@@ -277,10 +304,18 @@ func (e *Engine) scheduleFakeSuccess(addr netip.Addr, seq sequence, send time.Ti
 	})
 }
 
-// finishResult fills in the derived fields (duration, count, sorted RTTs).
-func finishResult(result Result, pc pingConfig, startTime time.Time) Result {
+// finishResult fills in the derived fields (duration, count, mean, spread,
+// sorted RTTs).
+func finishResult(result Result, st rttStats, pc pingConfig, startTime time.Time) Result {
 	result.Duration = time.Since(startTime)
 	result.Count = result.Successes + result.Failures
+	if st.n > 0 {
+		v := st.m2 / float64(st.n) // population variance, ns²
+		result.Mean = time.Duration(math.Round(st.mean))
+		result.StdDev = time.Duration(math.Round(math.Sqrt(v)))
+		// ns² -> s² is /1e18; scaled by time.Second (1e9 ns) leaves /1e9.
+		result.Variance = time.Duration(math.Round(v / float64(time.Second)))
+	}
 	if pc.sortRTTs {
 		slices.Sort(result.RTTs)
 	}
@@ -303,27 +338,39 @@ func sleepInterval(pctx context.Context, d time.Duration) bool {
 	}
 }
 
-// recordSuccess folds one reply into the running statistics using Welford's
-// one-pass mean/variance algorithm.
-func recordSuccess(result *Result, ps pingSuccess, i sequence) {
-	val := ps.RTT
-	result.RTTs[i] = val
-	result.Sum += val
+// rttStats accumulates the running mean and sum of squared deviations (M2) of
+// the RTTs in float64 nanoseconds, using Welford's one-pass algorithm.
+type rttStats struct {
+	n    int
+	mean float64 // ns
+	m2   float64 // ns²
+}
+
+// recordSuccess folds one reply's RTT into the result and running statistics.
+func recordSuccess(result *Result, st *rttStats, rtt time.Duration, outOfOrder bool) {
+	result.RTTs = append(result.RTTs, rtt)
+	result.Sum += rtt
 	if result.Successes == 0 {
-		result.Min = val
-		result.Max = val
+		result.Min = rtt
+		result.Max = rtt
 	} else {
-		result.Min = min(result.Min, val)
-		result.Max = max(result.Max, val)
+		result.Min = min(result.Min, rtt)
+		result.Max = max(result.Max, rtt)
 	}
 	result.Successes++
-	oldMean := result.Mean
-	result.Mean += time.Duration(float64(val-oldMean) / float64(result.Successes))
-	result.Variance += time.Duration(((val.Seconds() - oldMean.Seconds()) * (val.Seconds() - result.Mean.Seconds()))) * time.Second
-	if ps.Seq != i {
+	if outOfOrder {
 		result.OutOfOrder++
 	}
+
+	st.n++
+	x := float64(rtt)
+	d := x - st.mean
+	st.mean += d / float64(st.n)
+	st.m2 += d * (x - st.mean)
 }
+
+// recordFailure counts one lost (timed-out) packet.
+func recordFailure(result *Result) { result.Failures++ }
 
 // PingAll pings every target concurrently with at most concurrency pings in
 // flight at once (concurrency <= 0 means one worker per target). Results are

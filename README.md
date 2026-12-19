@@ -5,8 +5,10 @@ requests and receiving replies concurrently, without blocking on per-packet
 timeouts.
 
 Key features:
-- One IPv4 socket and one IPv6 socket; matches replies to requests across many destinations concurrently.
-- Does not wait for a packet's timeout before sending the next — outstanding pings are tracked centrally.
+- One IPv4 socket and one IPv6 socket shared by every target; replies are matched to requests across many destinations concurrently.
+- Concurrency is across targets: each `Ping` is sequential (send, wait for the reply or its timeout, sleep the interval, send the next), while many `Ping`s to different hosts run at once (see `PingAll`). Outstanding packets from all of them are tracked centrally.
+- Sequence numbers are reserved engine-wide per `Ping`, so a late reply to an earlier, timed-out `Ping` is never counted as a reply to a later one.
+- `Result` reports min/mean/max/stddev and the RTT of every received reply (lost packets are counted in `Failures`, not as zero RTTs).
 - A single expiry timer tracks the soonest-expiring outstanding ping using [container/heap](https://pkg.go.dev/container/heap) (a typed priority queue). Timeouts are per-ping, so one engine can mix a 10ms LAN host and an hours-away link (see `PingTimeout`).
 - Built to embed: `context.Context` cancellation, functional-options construction, errors returned instead of `log.Fatal`, and standard-library [log/slog](https://pkg.go.dev/log/slog) logging (pass `nil` for none — no logging dependency).
 - Leverages [golang.org/x/net/icmp](https://pkg.go.dev/golang.org/x/net/icmp) and IPPROTO_ICMP NonPrivilegedPing sockets ([lwn.net/Articles/422330](https://lwn.net/Articles/422330/)).
@@ -168,7 +170,10 @@ icmpengine -dest 8.8.8.8,2001:4860:4860::8888 -count 5 -size 56 -dscp 46 -ttl 64
 ### Expiry backend
 
 Outstanding pings are tracked in a swappable "expiry tracker" (a priority queue
-with arbitrary removal). Six backends are built in and selectable at construction,
+with arbitrary removal). Because each `Ping` has at most one packet in flight,
+the tracker holds at most one entry per concurrently pinged target, so the
+backend choice only matters at thousands of concurrent targets; the default is
+fine otherwise. Six backends are built in and selectable at construction,
 all validated by the same correctness suite:
 
 - `icmpengine.BackendDaryHeap` — 8-ary array heap (**default**; fastest on the realistic workload, O(1) peek, no external dependency).
