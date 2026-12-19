@@ -58,6 +58,6 @@ func main() {
 		os.Exit(1)
 	}
 
-	fmt.Printf("%s: sent=%d success=%d failed=%d min=%s mean=%s max=%s\n",
-		res.IP, res.Count, res.Successes, res.Failures, res.Min, res.Mean, res.Max)
+	fmt.Printf("%s: sent=%d success=%d failed=%d min=%s mean=%s max=%s stddev=%s\n",
+		res.IP, res.Count, res.Successes, res.Failures, res.Min, res.Mean, res.Max, res.StdDev)
 }

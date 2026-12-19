@@ -26,6 +26,7 @@ import (
 	"net/netip"
 	"os"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"golang.org/x/net/icmp"
@@ -206,7 +207,10 @@ type Engine struct {
 	// responder, when non-nil, makes the fake-success path deliver a simulated
 	// RTT (or a drop/timeout) instead of an instant success. It is a test-only
 	// hook installed via export_test.go before Start, so it needs no locking.
-	responder func(netip.Addr, sequence) (time.Duration, bool)
+	responder func(addr netip.Addr, index int) (time.Duration, bool)
+
+	// seqNext is the next ICMP sequence number to hand out; see reserveSeqBlock.
+	seqNext atomic.Uint32
 
 	startOnce sync.Once
 	closeOnce sync.Once
