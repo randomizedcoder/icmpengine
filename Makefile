@@ -1,32 +1,19 @@
-all:
-	date -u +"UTC %Y-%m-%d-%H:%M"
-	echo "go test"
-	go test -failfast -timeout 4m
-	date -u +"UTC %Y-%m-%d-%H:%M"
-	echo "go race"
-	go test -race -failfast -timeout 4m
-	date -u +"UTC %Y-%m-%d-%H:%M"
+# Thin wrappers. The Nix flake is the source of truth; see nix/README.md.
 
-each: block channel runstop tiar fakedrop fakesuccess race
+.PHONY: test race check vm
 
-block:
-	go test -failfast -timeout 2m -run TestPinger
-
-channel:
-	go test -failfast -timeout 2m --run TestPingerWithStatsChannel 
-
-runstop:
-	go test -failfast -timeout 2m --run TestRunStopLoop
-
-tiar:
-	go test -failfast -timeout 5s --run TestTiarCalculator
-
-fakedrop:
-	go test -failfast -timeout 2m --run TestPingerFakeDrop
-
-fakesuccess:
-	go test -failfast -timeout 2m --run TestPingerFakeSuccess
+# All Go tests on the host. The socket tests need ping permission
+# (net.ipv4.ping_group_range) and skip without it.
+test:
+	go test -failfast -timeout 4m ./...
 
 race:
-	go test -race -failfast -timeout 2m
+	go test -race -failfast -timeout 4m ./...
 
+# Every check, including the microVM tests (x86_64 with /dev/kvm).
+check:
+	nix flake check -L
+
+# Just the microVM tests.
+vm:
+	nix build .#checks.x86_64-linux.vm-all -L

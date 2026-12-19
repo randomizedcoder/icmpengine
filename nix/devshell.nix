@@ -1,71 +1,83 @@
 # nix/devshell.nix
 #
-# Developer environment. `nix develop` lands here.
+# `nix develop`: the same Go and tools the checks use, plus editor and
+# network debugging tools.
 #
-{ pkgs, lib }:
-
+{
+  lib,
+  mkShell,
+  writeShellScriptBin,
+  go,
+  formatter,
+  fuzz-all,
+  settings,
+  gopls,
+  gotools,
+  delve,
+  go-tools, # staticcheck
+  golangci-lint,
+  gosec,
+  govulncheck,
+  statix,
+  deadnix,
+  iproute2,
+  tcpdump,
+  curl,
+  jq,
+  skopeo,
+}:
 let
-  versions = import ./versions.nix { inherit pkgs; };
-  packages = import ./packages.nix { inherit pkgs; };
+  # lint-quick, lint, lint-comprehensive: settings.lintTiers over the checkout.
+  # The configs ask for vendor mode, which is right for the sandboxed checks;
+  # a checkout has no vendor/ directory, hence readonly here.
+  lintScripts = lib.mapAttrsToList (
+    name: tier:
+    writeShellScriptBin (lib.removePrefix "golangci-" name) ''
+      exec golangci-lint run --config ${tier.config} --timeout ${tier.timeout} \
+        --modules-download-mode=readonly "$@" ./...
+    ''
+  ) settings.lintTiers;
 in
-pkgs.mkShell {
+mkShell {
   name = "icmpengine-dev";
 
-  packages = packages.allDevPackages;
+  packages = [
+    go
+    formatter
+    fuzz-all
+    gopls
+    gotools
+    delve
+    go-tools
+    golangci-lint
+    gosec
+    govulncheck
+    statix
+    deadnix
+    iproute2
+    tcpdump
+    curl
+    jq
+    skopeo
+  ]
+  ++ lintScripts;
+
+  env.CGO_ENABLED = "0";
 
   shellHook = ''
-        export CGO_ENABLED=0
+    cat <<EOF
+    icmpengine dev shell — $(go version)
 
-        icmpengine-help() {
-          cat <<'EOF'
+      go test ./...        the suite (socket tests need ping permission, below)
+      lint-quick | lint | lint-comprehensive [--fix]    golangci-lint tiers
+      fuzz-all             fuzz every target (FUZZTIME=30s fuzz-all)
+      nix fmt              format *.nix and *.go
+      nix flake check -L   every lint, test and microVM test
 
-    icmpengine dev shell
-    ====================
-    Build:
-      nix build .#icmpengine              Build the main binary (default variant)
-      nix build .#icmpengine-debug        Debug variant (symbols + DWARF)
-      nix build .#icmpengine-stripped     Smallest
-      nix build .#oci-icmpengine          Build the OCI image
+    nix/README.md lists every build, check, app and VM test.
 
-    Test / lint:
-      go test ./...                       Full suite (loopback ICMP; see note below)
-      lint-quick                          Tier 0  (~30s, pre-commit)
-      lint                                Tier 1  (~2min, CI gating)
-      lint-comprehensive                  Tier 2  (~10min, on-demand)
-      lint-fix                            Apply auto-fixable findings
-      gosec                               Security scan
-      nix build .#quality-report          Aggregate every tool into one report
-      nix flake check                     Tier 0+1 + gosec + gofmt + nix-fmt + go-vet + smokes + race
-
-    Run:
-      ./result/bin/icmpengine --dest 127.0.0.1,::1 --count 5
-
-    Note: opening non-privileged ICMP sockets needs a permissive sysctl:
+    Non-privileged ICMP sockets need a permissive sysctl:
       sudo sysctl -w net.ipv4.ping_group_range="0 2147483647"
-
     EOF
-        }
-
-        lint-quick() {
-          ${versions.golangci-lint}/bin/golangci-lint run \
-            --config .golangci-quick.yml --timeout 5m ./...
-        }
-
-        lint() {
-          ${versions.golangci-lint}/bin/golangci-lint run \
-            --config .golangci.yml --timeout 5m ./...
-        }
-
-        lint-comprehensive() {
-          ${versions.golangci-lint}/bin/golangci-lint run \
-            --config .golangci-comprehensive.yml --timeout 15m ./...
-        }
-
-        lint-fix() {
-          ${versions.golangci-lint}/bin/golangci-lint run \
-            --config .golangci.yml --fix ./...
-        }
-
-        icmpengine-help
   '';
 }

@@ -1,57 +1,84 @@
 #
 # flake.nix — icmpengine
 #
-# Thin orchestrator. Every concern lives under ./nix/ and is wired up here.
-# See ./nix/default.nix for the per-system aggregator.
+# Thin orchestrator: inputs, systems and the overlay. Everything else is in
+# ./nix (start at nix/default.nix). nix/README.md lists every target.
 #
-# Quick references:
-#   nix develop                     # dev shell
-#   nix build .#icmpengine          # main binary (default variant)
-#   nix build .#icmpengine-debug    # debug variant (keeps symbols/DWARF)
-#   nix build .#icmpengine-stripped # smallest
-#   nix build .#oci-icmpengine      # OCI image (load via `./result | docker load`)
-#   nix flake check                 # gofmt + nix-fmt + go-vet + golangci-lint + smokes + race
+#   nix develop          dev shell
+#   nix build            the icmpengine binary
+#   nix flake check -L   every lint, test and microVM test
+#   nix fmt              format *.nix and *.go
 #
 {
   description = "icmpengine — non-privileged ICMP echo request/reply engine";
 
+  nixConfig = {
+    extra-substituters = [ "https://microvm.cachix.org" ];
+    extra-trusted-public-keys = [
+      "microvm.cachix.org-1:oXnBc6hRE3eX5rSYdRyMYXnfzcCxC7yKPTbZXALsqys="
+    ];
+  };
+
   inputs = {
+    # Every tool comes from here, and `nix flake update` moves them all. Go
+    # comes from here too unless nix/settings.nix names a newer stable release.
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
-    flake-utils.url = "github:numtide/flake-utils";
+
+    # microVM guests for the integration tests (nix/microvms).
+    microvm = {
+      url = "github:astro/microvm.nix";
+      inputs.nixpkgs.follows = "nixpkgs";
+    };
+
+    # The Go vulnerability database, for the offline checks.govulncheck.
+    vulndb = {
+      url = "github:golang/vulndb";
+      flake = false;
+    };
   };
 
   outputs =
     {
-      self,
       nixpkgs,
-      flake-utils,
+      microvm,
+      vulndb,
+      ...
     }:
-    flake-utils.lib.eachSystem
-      [
-        "x86_64-linux"
-        "aarch64-linux"
-      ]
-      (
-        system:
-        let
-          pkgs = import nixpkgs { inherit system; };
-          lib = nixpkgs.lib;
+    let
+      inherit (nixpkgs) lib;
+      perPkgs =
+        pkgs:
+        import ./nix {
+          inherit
+            pkgs
+            microvm
+            nixpkgs
+            vulndb
+            ;
+          src = ./.;
+        };
+      perSystem = lib.genAttrs [ "x86_64-linux" "aarch64-linux" ] (
+        system: perPkgs nixpkgs.legacyPackages.${system}
+      );
+      output = name: lib.mapAttrs (_: outputs: outputs.${name}) perSystem;
+    in
+    {
+      packages = output "packages";
+      checks = output "checks";
+      apps = output "apps";
+      devShells = output "devShells";
+      formatter = output "formatter";
 
-          aggregator = import ./nix {
-            inherit pkgs lib;
-            src = ./.;
-          };
+      # pkgs.icmpengine and pkgs.icmpengine-oci, built with the consumer's
+      # own package set.
+      overlays.default =
+        final: _prev:
+        let
+          inherit (perPkgs final) packages;
         in
         {
-          inherit (aggregator)
-            packages
-            devShells
-            checks
-            apps
-            ;
-        }
-      )
-    // {
-      overlays.default = import ./nix/overlays.nix { inherit self; };
+          inherit (packages) icmpengine;
+          icmpengine-oci = packages.oci-icmpengine;
+        };
     };
 }

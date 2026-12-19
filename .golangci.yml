@@ -16,6 +16,9 @@ run:
   # trip it; ~2min locally with a warm cache.
   timeout: 10m
   modules-download-mode: vendor
+  # Lint the microVM integration tests too (vm_integration_test.go).
+  build-tags:
+    - vmtest
 
 formatters:
   enable:

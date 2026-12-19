@@ -1,25 +1,88 @@
 # nix/checks/default.nix
 #
-# Aggregates the `nix flake check` static-analysis + smoke targets.
+# Every static check and smoke test. Tests are in ../tests, VM tests in
+# ../microvms; nix/default.nix merges all three into `checks`.
 #
 {
-  pkgs,
   lib,
+  callPackage,
+  runCommand,
   src,
-  vendoredSource,
-  binaries,
+  goFloor,
+  icmpengine,
+  mkGoCheck,
+  goModules,
+  checkTools,
 }:
+let
+  library = goModules."";
 
-{
-  gofmt = import ./gofmt.nix { inherit pkgs lib src; };
-  nix-fmt = import ./nix-fmt.nix { inherit pkgs lib src; };
-  go-vet = import ./go-vet.nix { inherit pkgs lib vendoredSource; };
-  # golangci-lint Tier 0 (quick) + Tier 1 (standard) both gate CI.
-  golangci-lint-quick = import ./golangci-lint-quick.nix { inherit pkgs lib vendoredSource; };
-  golangci-lint = import ./golangci-lint.nix { inherit pkgs lib vendoredSource; };
-  go-sec = import ./go-sec.nix { inherit pkgs lib vendoredSource; };
-  cli-version-smoke = import ./cli-version-smoke.nix { inherit pkgs lib binaries; };
-  # Tier 2 (comprehensive) is intentionally NOT here — it is exposed as a
-  # buildable package instead (see nix/default.nix) so its noisier findings
-  # don't gate `nix flake check`.
+  # A `tree` tool, over a writable copy of the whole repository.
+  treeCheck =
+    name: tool:
+    runCommand "icmpengine-${name}" { nativeBuildInputs = tool.tools; } ''
+      cp -r ${src} tree && chmod -R +w tree && cd tree
+      ${tool.script}
+      touch $out
+    '';
+
+  # vet, fix, lint and gosec, once for each Go module: go-vet, go-vet-cmd, ...
+  perModule = lib.concatMapAttrs (
+    suffix: module:
+    lib.mapAttrs'
+      (
+        tool: args:
+        let
+          name = "${tool}${suffix}";
+        in
+        lib.nameValuePair name (mkGoCheck (module // args // { inherit name; }))
+      )
+      {
+        inherit (checkTools.go)
+          go-vet
+          go-fix
+          golangci-lint
+          go-sec
+          ;
+      }
+  ) goModules;
+in
+perModule
+# fmt (nixfmt, gofmt), statix, deadnix.
+// lib.mapAttrs treeCheck checkTools.tree
+// {
+  # Tier 0 lint: the fast subset, library only.
+  golangci-lint-quick = mkGoCheck (
+    library // checkTools.go.golangci-lint-quick // { name = "golangci-lint-quick"; }
+  );
+
+  govulncheck = callPackage ./govulncheck.nix { };
+  go-mod-hygiene = callPackage ./go-mod-hygiene.nix { };
+  cross-build = callPackage ./cross-build.nix { };
+
+  # go.mod's `go` line is a promise to users on that release. Everything else
+  # builds with the latest Go, which accepts newer APIs; this vets and tests
+  # with the floor itself.
+  go-floor = mkGoCheck (
+    library
+    // {
+      name = "go-floor";
+      toolchain = goFloor;
+      script = ''
+        go version
+        go vet ./...
+        go test -count=1 ./...
+      '';
+    }
+  );
+
+  # The binary starts, and carries the injected build information.
+  cli-smoke = runCommand "icmpengine-cli-smoke" { nativeBuildInputs = [ icmpengine ]; } ''
+    icmpengine --version | tee version.txt
+    grep -q 'commit: nix' version.txt
+    rc=0
+    icmpengine -help > help.txt 2>&1 || rc=$?
+    [ "$rc" -le 2 ] && [ -s help.txt ]
+    touch $out
+  '';
 }

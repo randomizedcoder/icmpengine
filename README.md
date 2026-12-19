@@ -230,33 +230,20 @@ for the full methodology, result tables, and the fan-out sweep.
 
 ## Nix
 
-This repo ships a Nix flake (thin `flake.nix` orchestrator + modular `nix/`).
+This repo ships a Nix flake: a thin `flake.nix` plus modular `nix/`. See
+**[nix/README.md](./nix/README.md)** for every target, check and VM test.
 
 ```
-nix develop                     # dev shell (Go, golangci-lint, gopls, delve, ...)
-nix build .#icmpengine          # main binary (default variant)
-nix build .#icmpengine-debug    # keeps symbols + DWARF
-nix build .#icmpengine-stripped # smallest
+nix develop                     # dev shell
+nix build .#icmpengine          # main binary (also -debug, -stripped)
 nix run   .#default -- --dest 127.0.0.1,::1 --count 5
-
-nix flake check                 # gofmt + nix-fmt + go-vet + golangci (Tier 0+1) + gosec + version smoke + race
+nix flake check -L              # lint, vet, gosec, govulncheck, tests, microVM tests
+nix run   .#test-vm-topology-vm # ICMP errors through a namespace router, in a VM
 ```
 
-Static analysis is tiered (like the reference xtcp2 flake):
-
-```
-lint-quick                      # Tier 0 golangci (~30s) — dev shell helper
-lint                            # Tier 1 golangci (~2min, CI-gating)
-lint-comprehensive              # Tier 2 golangci (~10min, non-gating)
-nix build .#golangci-lint-comprehensive   # Tier 2 as a package
-nix build .#quality-report && cat result/quality-report.md   # every tool, one report
-nix run   .#quality-report      # print the aggregated report
-```
-
-`nix flake check` gates Tier 0, Tier 1, gosec, gofmt, nix-fmt, go-vet, the
-version smoke and the race detector. Tier 2 (complexity/duplication/naming) is
-surfaced for awareness via the `quality-report` and the comprehensive package,
-but does not gate CI.
+The Nix sandbox has no ping sockets, so the socket tests (and the real ICMP
+error tests) run inside microVM guests (`checks.x86_64-linux.vm-*`, need
+`/dev/kvm`).
 
 OCI image (scratch-based, single binary):
 
@@ -271,18 +258,14 @@ docker run --rm --sysctl net.ipv4.ping_group_range="0 2147483647" \
 Consumers can pull the binary via the overlay
 (`inputs.icmpengine.overlays.default` → `pkgs.icmpengine`).
 
-Note: the hermetic `nix flake check` runs only the socket-free unit tests; the
-loopback ICMP integration tests need privileges the Nix sandbox lacks and run in
-GitHub Actions instead.
-
 ## Dependency licenses
 
 Dependancy                                                     | License         | Link
 ---                                                            | ---             | ---
 Golang                                                         | BSD             | https://golang.org/LICENSE
 github.com/google/btree v1.1.3                                 | Apache 2.0      | https://github.com/google/btree/blob/master/LICENSE
-golang.org/x/net v0.57.0                                       | BSD             | https://golang.org/LICENSE
-golang.org/x/sys v0.47.0                                       | BSD             | https://golang.org/LICENSE
+golang.org/x/net v0.65.0                                       | BSD             | https://golang.org/LICENSE
+golang.org/x/sys v0.51.0                                       | BSD             | https://golang.org/LICENSE
 
 CLI only (`cmd/icmpengine`, a separate Go module):
 
@@ -299,19 +282,19 @@ The **library** needs only `golang.org/x/net`, `golang.org/x/sys` and
 `github.com/google/btree` (the latter tiny, with zero transitive dependencies),
 and never executes external commands. The CLI lives in its own module
 (`cmd/icmpengine/go.mod`), so its profiling and Prometheus dependencies never
-appear in the library's module graph. The `go 1.25.0` floor is the oldest Go
-with `testing/synctest`, and matches `golang.org/x/net`.
+appear in the library's module graph. The `go 1.27.5` floor is the current
+stable release, for its security fixes.
 
 ```
 $ cat go.mod
 module github.com/randomizedcoder/icmpengine
 
-go 1.25.0
+go 1.27.5
 
 require (
 	github.com/google/btree v1.1.3
-	golang.org/x/net v0.57.0
-	golang.org/x/sys v0.47.0
+	golang.org/x/net v0.65.0
+	golang.org/x/sys v0.51.0
 )
 ```
 

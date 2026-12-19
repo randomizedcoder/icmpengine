@@ -1,0 +1,8 @@
+# statix.toml
+#
+# Configuration for `statix`, the Nix antipattern linter (nix/checks/statix.nix).
+#
+# Findings are fixed by rewriting the code, never silenced per site: no
+# `# statix: ignore` comments in this tree. A lint disabled here is a scope
+# decision for the whole repo and must carry its reason. None are disabled.
+disabled = []
