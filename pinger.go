@@ -151,23 +151,27 @@ func (e *Engine) Ping(ctx context.Context, addr netip.Addr, count int, interval 
 		loopStart := time.Now()
 		drop := pc.dropProb > 0 && fakeDrop(pc.dropProb)
 
-		sent, serr := e.sendPacket(addr, proto, socket, base, i, drop, timeout, pc.payloadSize)
+		status, serr := e.sendPacket(addr, proto, socket, base, i, drop, timeout, pc.payloadSize)
 		if serr != nil {
 			return finishResult(result, st, pc, startTime), serr
 		}
-		if !sent {
+		switch status {
+		case sendStopped:
 			canceled = true
-			break
-		}
-
-		// Wait for this packet to resolve (reply, timeout, or cancellation).
-		select {
-		case ps := <-successCh:
-			recordSuccess(&result, &st, ps.RTT, seqIndex(base, ps.Seq) != i)
-		case <-expiredCh:
+		case sendFailed:
+			// The kernel rejected this packet (e.g. EMSGSIZE, EHOSTUNREACH):
+			// it is lost, but the Ping carries on with the next one.
 			recordFailure(&result)
-		case <-pctx.Done():
-			canceled = true
+		case sendOK:
+			// Wait for this packet to resolve (reply, timeout, or cancellation).
+			select {
+			case ps := <-successCh:
+				recordSuccess(&result, &st, ps.RTT, seqIndex(base, ps.Seq) != i)
+			case <-expiredCh:
+				recordFailure(&result)
+			case <-pctx.Done():
+				canceled = true
+			}
 		}
 		if canceled {
 			break
@@ -200,6 +204,10 @@ func (e *Engine) registerPing(addr netip.Addr, proto protocol, count int) (socke
 	if e.ctx.Err() != nil {
 		e.mu.Unlock()
 		return nil, nil, nil, nil, ErrNotStarted
+	}
+	if !e.available[proto] {
+		e.mu.Unlock()
+		return nil, nil, nil, nil, fmt.Errorf("%w: %s", ErrFamilyUnavailable, addr)
 	}
 	if _, dup := e.successChs[addr]; dup {
 		e.mu.Unlock()
@@ -235,11 +243,43 @@ func (e *Engine) reserveSeqBlock(count int) sequence {
 // the Ping's first sequence number base (wrap-around safe).
 func seqIndex(base, seq sequence) int { return int(seq - base) }
 
+// sendStatus is the outcome of sendPacket.
+type sendStatus uint8
+
+const (
+	sendOK      sendStatus = iota // registered (and written, unless faked)
+	sendStopped                   // engine shut down; nothing registered
+	sendFailed                    // the kernel rejected this one packet
+)
+
+// writePacket is an indirection over writeTo so tests can inject send errors.
+var writePacket = writeTo
+
+// isPacketSendErr reports whether a write error affects only this packet (the
+// destination or path is the problem), as opposed to the socket itself.
+func isPacketSendErr(err error) bool {
+	for _, errno := range []syscall.Errno{
+		syscall.EMSGSIZE,     // larger than the (path) MTU with DF set
+		syscall.EHOSTUNREACH, // no route / ICMP unreachable cached
+		syscall.ENETUNREACH,
+		syscall.EHOSTDOWN,
+		syscall.ENETDOWN,
+		syscall.ECONNREFUSED, // pending ICMP error reported on this send
+		syscall.ENOBUFS,      // transient: send buffer / qdisc full
+	} {
+		if errors.Is(err, errno) {
+			return true
+		}
+	}
+	return false
+}
+
 // sendPacket registers echo request i (wire sequence base+i) in the expiry
 // queue (expiring after timeout) and writes it to the wire, unless faking
-// success or a drop. It returns false if the engine has shut down and no packet
-// was registered.
-func (e *Engine) sendPacket(addr netip.Addr, proto protocol, socket *icmp.PacketConn, base sequence, i int, drop bool, timeout time.Duration, payloadSize int) (sent bool, err error) {
+// success or a drop. It reports sendStopped if the engine has shut down, and
+// sendFailed (with the pending entry removed) if the kernel rejected the
+// packet for a per-packet reason; other write errors are returned.
+func (e *Engine) sendPacket(addr netip.Addr, proto protocol, socket *icmp.PacketConn, base sequence, i int, drop bool, timeout time.Duration, payloadSize int) (sendStatus, error) {
 	seq := base + sequence(i) //nolint:gosec // i < count <= maxSequence; wrap is intended
 
 	// Test-only simulation: when a responder is installed, the fake-success path
@@ -259,9 +299,10 @@ func (e *Engine) sendPacket(addr netip.Addr, proto protocol, socket *icmp.Packet
 		dst *net.UDPAddr
 	)
 	if !e.fakeSuccess && !drop {
+		var err error
 		wb, err = buildICMPMessage(e.pid, seq, proto, payloadSize).Marshal(nil)
 		if err != nil {
-			return false, fmt.Errorf("icmpengine: marshal echo request: %w", err)
+			return sendStopped, fmt.Errorf("icmpengine: marshal echo request: %w", err)
 		}
 		dst = &net.UDPAddr{IP: net.IP(addr.AsSlice())}
 	}
@@ -269,7 +310,7 @@ func (e *Engine) sendPacket(addr netip.Addr, proto protocol, socket *icmp.Packet
 	e.mu.Lock()
 	if e.ctx.Err() != nil {
 		e.mu.Unlock()
-		return false, nil
+		return sendStopped, nil
 	}
 	send := time.Now()
 	e.queue.push(&pending{addr: addr, seq: seq, send: send, expiry: send.Add(timeout), fakeDrop: drop})
@@ -281,11 +322,18 @@ func (e *Engine) sendPacket(addr netip.Addr, proto protocol, socket *icmp.Packet
 	}
 
 	if !e.fakeSuccess && !drop {
-		if werr := writeTo(socket, wb, dst); werr != nil {
-			return false, werr
+		if werr := writePacket(socket, wb, dst); werr != nil {
+			e.mu.Lock()
+			e.queue.remove(addr, seq)
+			e.mu.Unlock()
+			if isPacketSendErr(werr) {
+				e.logger.Debug("echo request rejected by kernel", "addr", addr, "seq", seq, "err", werr)
+				return sendFailed, nil
+			}
+			return sendStopped, werr
 		}
 	}
-	return true, nil
+	return sendOK, nil
 }
 
 // scheduleFakeSuccess (test-only, responder path) delivers a simulated success

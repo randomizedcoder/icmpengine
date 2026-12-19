@@ -57,10 +57,22 @@ func networkForProtocol(p protocol) (network, address string) {
 	return "udp6", "::"
 }
 
-// openSockets opens one non-privileged ICMP socket per protocol. If a listen
-// fails and WithHackSysctl was set and the engine is running as root, it tries
-// the sysctl workaround once before retrying. It returns an error rather than
-// terminating the process.
+// listenPacket and configure are indirections over icmp.ListenPacket and
+// configureSocket so tests can inject per-family failures.
+var (
+	listenPacket = icmp.ListenPacket
+	configure    = configureSocket
+)
+
+// pingGroupHint is appended to socket-open errors: the usual cause is the
+// running gid being outside net.ipv4.ping_group_range.
+const pingGroupHint = `hint: sudo sysctl -w net.ipv4.ping_group_range="0 2147483647"`
+
+// openSockets opens one non-privileged ICMP socket per enabled protocol. Each
+// family is best-effort: a family whose socket cannot be opened or configured
+// is logged and skipped (Ping to it returns ErrFamilyUnavailable), so a host
+// with IPv6 disabled still works for IPv4. It fails if no family opened, or if
+// the family named by WithSource cannot bind to that source.
 func (e *Engine) openSockets() error {
 	e.mu.Lock()
 	defer e.mu.Unlock()
@@ -69,52 +81,64 @@ func (e *Engine) openSockets() error {
 		return nil
 	}
 
+	var errs []error
 	for _, p := range e.protocols {
-		network, address := networkForProtocol(p)
-		// Bind to the configured source for its own family; the other family
-		// keeps the wildcard address.
-		if e.source.IsValid() && e.source.Is4() == (p == proto4) {
-			address = e.source.String()
+		sock, err := e.openSocket(p)
+		if err != nil && e.source.IsValid() && e.source.Is4() == (p == proto4) {
+			// An explicitly requested source that cannot be used is a
+			// configuration error, not a missing family: fail Start.
+			_ = e.closeSocketsLocked() // the bind error is the one worth reporting
+			return err
 		}
-		var (
-			sock      *icmp.PacketConn
-			listenErr error
-		)
-		for retries := 0; retries < openSocketsRetries; retries++ {
-			sock, listenErr = icmp.ListenPacket(network, address)
-			if listenErr == nil {
-				break
-			}
-			if e.hackSysctl && e.hackSysctlOnce() {
-				continue
-			}
-			break
-		}
-		if listenErr != nil {
-			// Roll back any sockets already opened.
-			for _, op := range e.protocols {
-				if s, ok := e.sockets[op]; ok {
-					_ = s.Close()
-					delete(e.sockets, op)
-				}
-			}
-			return fmt.Errorf("icmpengine: opening %s socket: %w (hint: sudo sysctl -w net.ipv4.ping_group_range=\"0 2147483647\")", network, listenErr)
-		}
-		if err := configureSocket(sock, p, e.dscp, e.ttl, e.dontFragment); err != nil {
-			_ = sock.Close()
-			for _, op := range e.protocols {
-				if s, ok := e.sockets[op]; ok {
-					_ = s.Close()
-					delete(e.sockets, op)
-				}
-			}
-			return fmt.Errorf("icmpengine: configuring %s socket: %w", network, err)
+		if err != nil {
+			e.logger.Warn("icmp socket unavailable, family disabled", "proto", p, "err", err)
+			errs = append(errs, err)
+			continue
 		}
 		e.sockets[p] = sock
+		e.available[p] = true
+	}
+	if len(e.sockets) == 0 {
+		errs = append(errs, errors.New(pingGroupHint))
+		return errors.Join(errs...)
 	}
 
 	e.socketsOpen = true
 	return nil
+}
+
+// openSocket opens and configures the socket for one protocol. If the listen
+// fails and WithHackSysctl was set and the engine is running as root, it tries
+// the sysctl workaround once before retrying. Assumes e.mu is held.
+func (e *Engine) openSocket(p protocol) (*icmp.PacketConn, error) {
+	network, address := networkForProtocol(p)
+	// Bind to the configured source for its own family; the other family
+	// keeps the wildcard address.
+	if e.source.IsValid() && e.source.Is4() == (p == proto4) {
+		address = e.source.String()
+	}
+	var (
+		sock      *icmp.PacketConn
+		listenErr error
+	)
+	for retries := 0; retries < openSocketsRetries; retries++ {
+		sock, listenErr = listenPacket(network, address)
+		if listenErr == nil {
+			break
+		}
+		if e.hackSysctl && e.hackSysctlOnce() {
+			continue
+		}
+		break
+	}
+	if listenErr != nil {
+		return nil, fmt.Errorf("icmpengine: opening %s socket: %w", network, listenErr)
+	}
+	if err := configure(sock, p, e.dscp, e.ttl, e.dontFragment); err != nil {
+		_ = sock.Close()
+		return nil, fmt.Errorf("icmpengine: configuring %s socket: %w", network, err)
+	}
+	return sock, nil
 }
 
 // closeSockets closes all open sockets. It must be called after the receivers
@@ -126,7 +150,11 @@ func (e *Engine) closeSockets() error {
 	if !e.socketsOpen {
 		return nil
 	}
+	return e.closeSocketsLocked()
+}
 
+// closeSocketsLocked closes every open socket. Assumes e.mu is held.
+func (e *Engine) closeSocketsLocked() error {
 	var errs []error
 	for _, p := range e.protocols {
 		if s, ok := e.sockets[p]; ok {
@@ -136,6 +164,7 @@ func (e *Engine) closeSockets() error {
 			delete(e.sockets, p)
 		}
 	}
+	clear(e.available)
 	e.socketsOpen = false
 	return errors.Join(errs...)
 }

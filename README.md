@@ -25,6 +25,14 @@ Non-privileged ICMP on Linux requires the ping group range to include your gid:
 sudo sysctl -w net.ipv4.ping_group_range="0 2147483647"
 ```
 
+IPv4 and IPv6 are each best-effort: if one family's socket cannot be opened
+(for example IPv6 disabled in a container) `Start` logs a warning and carries
+on with the other, and `Ping` to the missing family returns
+`ErrFamilyUnavailable`. Use `WithIPv4(false)` / `WithIPv6(false)` to skip a
+family entirely. Read errors such as ICMP unreachable notifications no longer
+stop the engine, and a packet the kernel refuses to send (`EMSGSIZE`,
+`EHOSTUNREACH`, ...) counts as a failure for that packet only.
+
 ## Quickstart
 
 Ping a single host (see [./example/simple](./example/simple/main.go)):
