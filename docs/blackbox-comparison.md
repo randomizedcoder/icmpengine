@@ -1,0 +1,321 @@
+# blackbox_exporter ICMP: native prober against icmpengine
+
+A test plan for comparing the two ICMP backends of blackbox_exporter on real
+hardware, and for finding what to tune in each. **Status: plan only.** No test
+in this document has run yet, and the results tables are empty.
+
+Commands marked *(not yet run)* have not been tried on the hosts. Everything
+under [Testbed](#testbed) was read from the hosts on 2026-12-19.
+hp2 went off the network part way through, so its sysctl, limit and NIC values
+are assumed equal to hp1 and hp3, which agree with each other. To re-check.
+
+## Why
+
+A loopback benchmark (`prober/icmp_bench_test.go` on the blackbox branch
+`icmp-engine-backend`, 20 ms of `netem` delay, 20,000 probes per row) gave:
+
+| concurrent probes | native, raw sockets | native, unprivileged sockets | icmpengine |
+|---|---|---|---|
+| 100 | 219 µs/probe, 0 % failed | 202 µs | 202 µs |
+| 1,000 | 457 µs, 1.4 % failed | 23 µs | 22 µs |
+| 10,000 | 1,486 µs, 79 % failed | 16 µs | 18 µs |
+
+Memory per probe was about 73 KB native and 7.5 KB icmpengine. Peak file
+descriptors were 3,299 and 8.
+
+So icmpengine only wins on speed when the native prober falls back to raw
+sockets. That test had limits this plan removes: no NIC, no interrupts, one RTT
+for every target, no dead targets, and no HTTP: it called the prober function
+from `go test`, not the exporter.
+
+## Goals
+
+1. **Data.** Compare the backends under a load shaped like a Prometheus server
+   scraping a large fleet.
+2. **Tune blackbox_exporter in general.** Find costs in the probe path that do
+   not depend on the backend.
+3. **Tune icmpengine.**
+
+Questions the tests answer:
+
+- At what target count does each backend start to fail or delay probes?
+- What does one probe cost in CPU time, memory and file descriptors?
+- How do dead targets change that? A dead target holds its probe open for the
+  whole timeout.
+- Does the reported RTT stay correct under load?
+- Where does the time go: the Go runtime, the HTTP and metrics path, or the
+  kernel?
+
+## Testbed
+
+Three identical hosts, hp1, hp2 and hp3:
+
+- CPU: AMD Ryzen 5 PRO 2400G, 4 cores, 8 threads. RAM: 30 GB (hp1, hp2), 62 GB (hp3).
+- Kernel 7.2.6, NixOS. Go 1.26.7 and `perf` installed. `bpftrace` is not
+  installed: use `nix shell nixpkgs#bpftrace -c`.
+- 25 GbE (Mellanox ConnectX-4 Lx), one direct cable per pair, MTU 9,700:
+
+  | link | IPv4 | IPv6 | interface |
+  |---|---|---|---|
+  | hp1–hp2 | `10.10.12.1` – `10.10.12.2` | `fd10:10:12::1` – `::2` | hp1 `enp1s0f1np1`, hp2 `enp1s0f0np0` |
+  | hp1–hp3 | `10.10.13.1` – `10.10.13.3` | `fd10:10:13::1` – `::3` | hp1 `enp1s0f0np0`, hp3 `enp1s0f1np1` |
+  | hp2–hp3 | `10.10.23.2` – `10.10.23.3` | `fd10:10:23::2` – `::3` | hp2 `enp1s0f1np1`, hp3 `enp1s0f0np0` |
+
+- Management network on `eno1` (1 GbE). Passwordless `ssh root@hpN`.
+- Boot options: `isolcpus=2-7 nohz_full=2-7 rcu_nocbs=2-7 mitigations=off`,
+  performance governor. A normal process only runs on CPUs 0–1. The NIC's
+  receive interrupts are pinned to CPUs 2–7.
+- No firewall rules. `ip_forward = 0`.
+- Settings that matter for ICMP:
+
+  | setting | value | effect |
+  |---|---|---|
+  | `net.ipv4.ping_group_range` | `0 2147483647` | unprivileged ping sockets allowed |
+  | `net.ipv4.icmp_ratemask` | `6168` | echo replies are not rate limited |
+  | `net.ipv6.icmp.ratemask` | `0-1,3-127` | echo replies (type 129) are not rate limited |
+  | `net.core.rmem_default`, `rmem_max` | 26,214,400 | large socket buffers already |
+  | `net.core.netdev_max_backlog` | 50,000 | |
+  | service `LimitNOFILE` | soft 1,024, hard 524,288 | Go raises the soft limit to the hard limit at start |
+
+Roles:
+
+| host | role |
+|---|---|
+| hp1 | exporter under test |
+| hp2 | responder: answers echo requests for the target ranges |
+| hp3 | load driver; later a real Prometheus for the soak test |
+
+The hosts also carry the xdp2 and RDMA test setup. Every change this plan makes
+is a runtime change and is undone at the end. Nothing in `~/nixos/hp` changes.
+
+### CPUs for the exporter
+
+With `isolcpus`, the exporter would get 2 CPUs, and the scheduler does not
+spread threads over isolated CPUs. For these tests hp1 runs without isolation.
+
+Plan: start the same kernel again with `kexec` and a command line without
+`isolcpus`, `nohz_full` and `rcu_nocbs` *(not yet run)*. Nothing is written to
+disk, and the next normal reboot restores isolation.
+
+```sh
+# on hp1, as root
+cmd=$(sed -E 's/ (isolcpus|nohz_full|rcu_nocbs)=[^ ]*//g' /proc/cmdline)
+kexec -l /run/current-system/kernel --initrd=/run/current-system/initrd --command-line="$cmd"
+systemctl kexec
+```
+
+If `kexec` does not work on these hosts, the fallback is a NixOS
+specialisation without isolation. That is a change in `~/nixos/hp/hp1` and
+needs agreement first.
+
+hp2 and hp3 stay as they are. The kernel answers echo requests in the receive
+interrupt, which runs on hp2's CPUs 2–7. The driver on hp3 uses CPUs 0–1; the
+smoke test checks that it has spare CPU at the highest rate.
+
+## Many targets from one responder
+
+A `local` route makes a host accept packets for a whole range as its own.
+
+```sh
+# hp2 (responder), as root                                   (not yet run)
+ip route add local 10.20.0.0/16 dev lo
+ip -6 route add local fd20:20::/64 dev lo
+
+# hp1 (exporter), as root                                    (not yet run)
+ip route add 10.20.0.0/16 via 10.10.12.2      # live targets
+ip route add 10.21.0.0/16 via 10.10.12.2      # dead targets
+ip -6 route add fd20:20::/64 via fd10:10:12::2
+ip -6 route add fd21:21::/64 via fd10:10:12::2
+```
+
+- **Live targets:** `10.20.0.0/16`, 65,536 addresses, and `fd20:20::/64`.
+- **Dead targets:** `10.21.0.0/16` and `fd21:21::/64`. hp2 has no route for them
+  and does not forward, so it drops them without an error. The probe waits for
+  the whole timeout.
+- **Delay, jitter and loss:** `tc qdisc add dev enp1s0f0np0 root netem …` on
+  hp2, on the replies. This replaces the `mq`/`fq_codel` qdisc there; teardown
+  puts it back.
+
+To confirm in the smoke test: that a `local` route answers echo for every
+address in the range, for both families.
+
+## Variants
+
+| id | backend | sockets | how |
+|---|---|---|---|
+| N-U | native | unprivileged | default on these hosts |
+| N-R | native | raw | `ping_group_range = "1 0"` on hp1, exporter with `CAP_NET_RAW` |
+| E | icmpengine | unprivileged | module with `implementation: icmpengine` |
+
+- One exporter binary for all three, built from the blackbox branch
+  `icmp-engine-backend` with the same Go version. The backend is chosen by the
+  module, so N-U and E can be compared in one process or in two.
+- E cannot run with `ping_group_range` closed. That is a result, not a gap.
+- The `dont_fragment` rows use a build that also has the don't-fragment
+  branches, because the native prober on `master` needs a raw socket for it.
+- Later, each tuning change is one more variant, compared against its baseline.
+
+## Load
+
+Prometheus calls `/probe?module=M&target=T` once per target per scrape
+interval, spread over the interval. The driver on hp3 does the same:
+
+- **Open loop.** Requests start at a fixed rate, `targets ÷ interval`, whether
+  or not earlier ones have finished. A slow exporter then shows up as latency
+  and timeouts, not as a lower request rate.
+- Each target is probed once per interval, in the same order each time.
+- HTTP keep-alive on, as Prometheus does. Request timeout 10 s, sent as
+  `X-Prometheus-Scrape-Timeout-Seconds`.
+- The driver records, per request: start time, target, HTTP status, latency,
+  and `probe_success` and `probe_duration_seconds` from the response.
+
+Probes open at once ≈ rate × (live share × RTT + dead share × timeout). For
+65,536 targets every 15 s with half of them dead and a 10 s timeout, that is
+about 21,000 probes open at once, and for the native prober 21,000 sockets.
+
+A real Prometheus on hp3, with `file_sd`, runs the last test (the soak) to
+check that the driver's results hold with the real client.
+
+## Test matrix
+
+The base case is: 10,000 live targets, 15 s interval, IPv4, no added delay, no
+loss, default payload, 8 CPUs, 10 s timeout. Each group changes one thing from
+the base case. Every row runs for each variant (N-U, N-R, E) unless it says
+otherwise.
+
+| id | description | change from the base case | expected |
+|---|---|---|---|
+| T1–T6 | target count sweep | 1k, 5k, 10k, 25k, 50k, 65k targets | 0 % failed for all three: with no delay, few probes are open at once. The difference is CPU and memory per probe |
+| I1 | slow scrape | 60 s interval, 65k targets | same success as T6 at a quarter of the CPU |
+| R1 | short RTT | 20 ms delay | reported RTT within 1 ms of 20 ms |
+| R2 | long RTT with jitter | 200 ms ± 50 ms, target sweep | up to about 900 probes open at once; N-R starts to fail, N-U and E do not |
+| L1 | light loss | 1 % loss | about 1 % of probes fail, each after the full timeout |
+| L2 | heavy loss | 10 % loss | about 10 % fail; live probes unaffected |
+| D1 | some dead targets | 10 % dead, 65k targets | about 4,400 probes open at once; N-U near 4,400 sockets, E unchanged |
+| D2 | half dead | 50 % dead, 65k targets | about 21,000 open at once; this is where N-U and E should differ most |
+| D3 | all dead | 100 % dead, 10k targets | every probe fails at the timeout, none earlier or later |
+| V6 | IPv6 | base case on `fd20:20::/64` | same as the base case |
+| P1 | large payload | 1,400 bytes | higher CPU per probe, same success |
+| P2 | jumbo with don't fragment | 9,000 bytes, `dont_fragment: true` | succeeds (link MTU is 9,700) |
+| P3 | too big with don't fragment | 9,800 bytes, `dont_fragment: true` | every probe fails at once with a local error, not at the timeout |
+| C1 | few CPUs | `GOMAXPROCS=2`, target sweep | where each backend runs out of CPU |
+| X1 | duplicate target | each target probed twice in the same second | native: both succeed. E: both succeed, the second waits for the first |
+| X2 | file descriptor limit | hard `LimitNOFILE=1024`, D1 load | native fails with "too many open files"; E unaffected |
+| X3 | burst start | all 65k targets in the first second, then normal | recovers within one interval, no crash |
+| X4 | responder gone | remove the `local` route for 30 s mid-run | failures only in that window, memory returns to the earlier level |
+| X5 | no ping sockets | `ping_group_range = "1 0"`, no `CAP_NET_RAW` | both backends fail every probe with a clear log line |
+| S1 | soak | real Prometheus, 65k targets, 10 % dead, 20 ms RTT, 1 hour | no growth in memory, goroutines or file descriptors after the first 5 minutes |
+
+Per run: 30 s warm-up, 120 s measured, 5 runs per row and variant. About 20
+rows × 3 variants × 5 runs × 2.5 minutes is roughly 12 hours, plus the soak.
+The first pass can use 2 runs per row to find the rows worth repeating.
+
+## What is measured
+
+| where | what | how |
+|---|---|---|
+| driver | success rate; HTTP latency p50, p99, p99.9, max; errors by kind | driver log |
+| exporter | `probe_duration_seconds`, `probe_icmp_duration_seconds` by phase | `/probe` response |
+| exporter | CPU seconds per probe (user and system) | `/proc/<pid>/stat` before and after |
+| exporter | RSS, heap in use, goroutines, GC pause, open file descriptors | `/metrics`, sampled each second |
+| kernel, hp1 | ICMP in/out and error counters, socket receive buffer drops | `nstat`, `/proc/net/snmp` |
+| kernel, hp1 | packets dropped before the socket, interrupts per CPU | `/proc/net/softnet_stat`, `/proc/interrupts` |
+| responder | echo requests received against replies sent | `nstat` on hp2 |
+| accuracy | reported RTT minus the `netem` delay | driver log |
+
+A run is only valid if hp2 answered every request it received and hp3's
+driver kept to its schedule. Otherwise the test bed, not the exporter, was the
+limit, and the run is marked as such.
+
+## Profiling
+
+Taken during the measured part of a run, on a separate repeat so that
+profiling does not change the numbers that are compared.
+
+| question | tool |
+|---|---|
+| Where is CPU time spent in Go? | `/debug/pprof/profile?seconds=30` |
+| What allocates? | `/debug/pprof/allocs`, `/debug/pprof/heap` |
+| What blocks or contends? | `/debug/pprof/mutex`, `/debug/pprof/block` (need the runtime rates set) |
+| What is the scheduler doing at the point of failure? | `/debug/pprof/trace?seconds=5` |
+| Where is kernel time spent? | `perf record -g -p <pid>`, and `perf record -a -g` for interrupt time |
+| Which socket drops packets, and why? | `bpftrace` on `skb:kfree_skb` |
+
+Each profile is saved with the row id, the variant and the git commits of
+blackbox_exporter and icmpengine.
+
+## Tuning candidates
+
+Each is tested as one change against the baseline of the same row. None is
+assumed to help until a profile points at it.
+
+blackbox_exporter, any backend:
+
+- A new metrics registry, gauges and logger for every probe.
+- The whole response is gathered and encoded per probe.
+- Native: `make([]byte, 65536)` for the read buffer of every probe.
+- Native: a new socket, and its options, for every probe.
+- Native on raw sockets: every socket receives every ICMP packet.
+
+icmpengine:
+
+- Receive path: one `recvmsg` per packet against batched `recvmmsg`.
+- Send path: one `sendmsg` per packet against batching, when many pings start
+  in the same instant.
+- Socket receive buffer size, and what happens when it overflows.
+- Expiry backend under this load (see [backends.md](./backends.md)).
+- One mutex around the tracker: contention at 8 CPUs.
+- In the blackbox glue: the per-address lock, and one engine per
+  (TTL, source, don't fragment).
+
+Host:
+
+- `rmem`, `netdev_max_backlog`, interrupt spread and receive queue count.
+- Not tested here: the neighbour table. Every target is behind one next hop, so
+  hp1 holds one neighbour entry. A fleet on the local subnet would be different.
+
+## Run procedure
+
+1. Record the state of all three hosts: addresses, routes, qdiscs, sysctls.
+2. hp1: `kexec` without isolation. Check `cat /sys/devices/system/cpu/isolated`
+   is empty and the links are up.
+3. Apply routes on hp2 and hp1. Smoke test: one probe of a live target, one of a
+   dead target, for each family and variant.
+4. For each row: set `netem` and sysctls, start the exporter, warm up, measure,
+   collect, stop the exporter, reset.
+5. Teardown: remove routes and `netem`, restore sysctls, reboot hp1 normally.
+6. Compare the state of all three hosts with step 1. Any difference is fixed
+   before the hosts are handed back.
+
+Harness, to be written after this plan is agreed, in `bench/blackbox/`:
+`setup.sh`, `teardown.sh`, the driver (Go), `run.sh` for one row, and a
+collector for the kernel and process counters.
+
+## Results
+
+One CSV line per run:
+
+```
+row,variant,run,targets,interval_s,rtt_ms,loss_pct,dead_pct,family,payload,cpus,
+requests,probe_success_pct,http_p50_ms,http_p99_ms,http_p999_ms,
+cpu_user_s,cpu_sys_s,cpu_us_per_probe,rss_mb,heap_mb,goroutines_max,fds_max,
+icmp_in_errors,rcvbuf_drops,softnet_drops,valid,blackbox_commit,icmpengine_commit
+```
+
+Raw driver logs and profiles are kept beside it.
+
+| row | N-U | N-R | E | finding |
+|---|---|---|---|---|
+| *(none yet)* | | | | |
+
+## Limits
+
+- One responder host. 65,536 targets per family is the top of this design;
+  more needs a wider `local` route, which is a one-line change.
+- All targets share one next hop and, in each row, one RTT setting. A real
+  fleet has a spread of RTTs. R2 adds jitter but not a spread of means.
+- The kernel on hp2 answers the echo requests, so there are no slow or
+  rate-limited responders, and no ICMP errors from routers, in these tests.
+- `netem` uses CPU on hp2 and may become the limit at high rates. The validity
+  check in [What is measured](#what-is-measured) catches that.
+- Results are for this kernel and these 4-core hosts.
