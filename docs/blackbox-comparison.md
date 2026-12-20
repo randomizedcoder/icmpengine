@@ -6,8 +6,6 @@ in this document has run yet, and the results tables are empty.
 
 Commands marked *(not yet run)* have not been tried on the hosts. Everything
 under [Testbed](#testbed) was read from the hosts on 2026-12-19.
-hp2 went off the network part way through, so its sysctl, limit and NIC values
-are assumed equal to hp1 and hp3, which agree with each other. To re-check.
 
 ## Why
 
@@ -61,6 +59,8 @@ Three identical hosts, hp1, hp2 and hp3:
   | hp1–hp3 | `10.10.13.1` – `10.10.13.3` | `fd10:10:13::1` – `::3` | hp1 `enp1s0f0np0`, hp3 `enp1s0f1np1` |
   | hp2–hp3 | `10.10.23.2` – `10.10.23.3` | `fd10:10:23::2` – `::3` | hp2 `enp1s0f1np1`, hp3 `enp1s0f0np0` |
 
+- Link RTT is about 0.15 ms with the hosts idle. A 9,672-byte ping with don't
+  fragment set passes on hp2's links to hp1 and to hp3.
 - Management network on `eno1` (1 GbE). Passwordless `ssh root@hpN`.
 - Boot options: `isolcpus=2-7 nohz_full=2-7 rcu_nocbs=2-7 mitigations=off`,
   performance governor. A normal process only runs on CPUs 0–1. The NIC's
