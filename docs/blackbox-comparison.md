@@ -291,9 +291,9 @@ Host:
 6. Compare the state of all three hosts with step 1. Any difference is fixed
    before the hosts are handed back.
 
-Harness, to be written after this plan is agreed, in `bench/blackbox/`:
-`setup.sh`, `teardown.sh`, the driver (Go), `run.sh` for one row, and a
-collector for the kernel and process counters.
+The harness is in [`bench/blackbox/`](../bench/blackbox/README.md): `setup.sh`,
+`run.sh` for one row, `pass.sh` for a list of rows, `teardown.sh`, and `bbcmp`
+(driver, collector, matrix, report).
 
 ## Results
 
@@ -301,10 +301,15 @@ One CSV line per run:
 
 ```
 row,variant,run,targets,interval_s,rtt_ms,loss_pct,dead_pct,family,payload,cpus,
-requests,probe_success_pct,http_p50_ms,http_p99_ms,http_p999_ms,
+requests,live_success_pct,dead_success_pct,http_errors,
+live_http_p50_ms,live_http_p99_ms,live_http_p999_ms,rtt_p50_ms,rtt_p99_ms,
 cpu_user_s,cpu_sys_s,cpu_us_per_probe,rss_mb,heap_mb,goroutines_max,fds_max,
-icmp_in_errors,rcvbuf_drops,softnet_drops,valid,blackbox_commit,icmpengine_commit
+softnet_drops,late_pct,valid,reason,blackbox_commit,icmpengine_commit
 ```
+
+A run is not valid, with the cause in `reason`, if the driver started more than
+1 % of requests late, if hp2 answered fewer echo requests than it received, or
+if the exporter was not sampled.
 
 Raw driver logs and profiles are kept beside it.
 
