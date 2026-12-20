@@ -93,22 +93,26 @@ is a runtime change and is undone at the end. Nothing in `~/nixos/hp` changes.
 With `isolcpus`, the exporter would get 2 CPUs, and the scheduler does not
 spread threads over isolated CPUs. For these tests hp1 runs without isolation.
 
-Plan: start the same kernel again with `kexec` and a command line without
-`isolcpus`, `nohz_full` and `rcu_nocbs` *(not yet run)*. Nothing is written to
-disk, and the next normal reboot restores isolation.
+The driver on hp3 needs the same: with 2 CPUs it starts requests late as soon
+as the exporter falls behind.
 
-```sh
-# on hp1, as root
-cmd=$(sed -E 's/ (isolcpus|nohz_full|rcu_nocbs)=[^ ]*//g' /proc/cmdline)
-kexec -l /run/current-system/kernel --initrd=/run/current-system/initrd --command-line="$cmd"
-systemctl kexec
-```
+The plan was to start the same kernel again with `kexec` and a command line
+without `isolcpus`, `nohz_full` and `rcu_nocbs`
+(`bench/blackbox/kexec-noisol.sh`). **This does not work on these hosts yet:**
 
-If `kexec` does not work on these hosts, the fallback is a NixOS
-specialisation without isolation. That is a change in `~/nixos/hp/hp1` and
-needs agreement first.
+- First `kexec`, plain command line: the host came back with 8 CPUs, but the
+  `amdgpu` probe span in register reads for ever. One CPU was held, and the
+  whole host stalled for 80 ms at a time (`clocksource: Watchdog hpet read
+  timed out. Readout sequence took: 80798886ns`). Latency numbers from that
+  state are not usable.
+- Second `kexec` from that state, with `module_blacklist=amdgpu`: hp1 and hp3
+  did not come back and needed a power cycle.
+- Not tried: a first `kexec` with `module_blacklist=amdgpu`.
 
-hp2 and hp3 stay as they are. The kernel answers echo requests in the receive
+The other way is a NixOS specialisation without isolation. That is a change in
+`~/nixos/hp` and needs agreement first.
+
+hp2 stays as it is. The kernel answers echo requests in the receive
 interrupt, which runs on hp2's CPUs 2–7. The driver on hp3 uses CPUs 0–1; the
 smoke test checks that it has spare CPU at the highest rate.
 

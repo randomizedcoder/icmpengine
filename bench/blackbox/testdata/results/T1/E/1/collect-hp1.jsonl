@@ -1,0 +1,4 @@
+{"t":1000,"proc.utime_s":10,"proc.stime_s":5,"proc.rss_bytes":104857600,"proc.fds":50,"exp.go_memstats_heap_inuse_bytes":41943040,"exp.go_goroutines":300,"softnet.dropped":2}
+{"t":1060,"proc.utime_s":11,"proc.stime_s":5.5,"proc.rss_bytes":209715200,"proc.fds":70,"exp.go_memstats_heap_inuse_bytes":83886080,"exp.go_goroutines":500,"softnet.dropped":2}
+{"t":1120,"proc.utime_s":12,"proc.stime_s":6,"proc.rss_bytes":157286400,"proc.fds":60,"exp.go_memstats_heap_inuse_bytes":62914560,"exp.go_goroutines":400,"softnet.dropped":2}
+{"t":1121,"proc.utime_s":12,"proc.st
