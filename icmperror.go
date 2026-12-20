@@ -21,7 +21,7 @@ const (
 	// ParameterProblem: a router rejected a header field.
 	ParameterProblem
 	// LocalError: the local kernel refused to send the packet (Errno says why;
-	// for EMSGSIZE, MTU holds the cached path MTU).
+	// for EMSGSIZE, MTU holds the MTU the packet exceeded).
 	LocalError
 )
 

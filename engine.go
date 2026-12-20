@@ -181,14 +181,16 @@ func WithTTL(n int) Option { return func(c *config) { c.ttl = n } }
 func WithSource(addr netip.Addr) Option { return func(c *config) { c.source = addr } }
 
 // WithDontFragment sets the IPv4 Don't-Fragment bit (and the IPv6 equivalent) on
-// outgoing echo requests by enabling path-MTU discovery on the socket
-// (IP_MTU_DISCOVER / IPV6_MTU_DISCOVER = DO). Combined with WithPayloadSize it
-// lets a caller probe the path MTU without privileged raw sockets: a probe too
-// big for the path fails with a PacketTooBig ICMPError from the router that
-// dropped it, and later probes larger than the kernel's cached path MTU fail
-// at once with a LocalError (EMSGSIZE); both carry the MTU, and the smallest
-// is reported as Result.PathMTU. It is applied at Start; on platforms other
-// than Linux, Start returns ErrDontFragmentUnsupported. Defaults to false.
+// outgoing echo requests with a socket option
+// (IP_MTU_DISCOVER / IPV6_MTU_DISCOVER = PROBE). Combined with WithPayloadSize
+// it lets a caller probe the path MTU without privileged raw sockets: a probe
+// too big for the path fails with a PacketTooBig ICMPError from the router
+// that dropped it, and a probe too big for the outgoing interface fails at
+// once with a LocalError (EMSGSIZE); both carry the MTU, and the smallest is
+// reported as Result.PathMTU. The kernel's cached path MTU is ignored, so
+// every probe tests the path as it is now. It is applied at Start; on
+// platforms other than Linux, Start returns ErrDontFragmentUnsupported.
+// Defaults to false.
 func WithDontFragment(b bool) Option { return func(c *config) { c.dontFragment = b } }
 
 // WithIPv4 enables or disables the IPv4 socket and its receivers. Defaults to

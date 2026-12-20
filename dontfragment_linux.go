@@ -4,8 +4,14 @@ package icmpengine
 
 // Don't-Fragment support for non-privileged ICMP sockets on Linux. The DF bit
 // is a socket option, not a raw IP-header field, so it can be set without
-// CAP_NET_RAW by enabling path-MTU discovery (IP_MTU_DISCOVER = IP_PMTUDISC_DO),
-// the same mechanism `ping -M do` uses on datagram sockets.
+// CAP_NET_RAW (IP_MTU_DISCOVER = IP_PMTUDISC_PROBE), the same mechanism
+// `ping -M probe` uses on datagram sockets.
+//
+// PROBE rather than DO: both set the DF bit, but DO also refuses to send a
+// packet larger than the path MTU the kernel has cached for the destination.
+// That entry lives for about ten minutes, so after one "packet too big" reply
+// every larger probe would fail locally for that long, even once the path has
+// recovered. PROBE ignores the cache, so each probe tests the path itself.
 
 import (
 	"fmt"
@@ -16,8 +22,8 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// applyDontFragment enables path-MTU discovery (setting the DF bit) on the
-// socket when on is true. It is a no-op when on is false.
+// applyDontFragment sets the DF bit on the socket's packets when on is true. It
+// is a no-op when on is false.
 func applyDontFragment(sock *icmp.PacketConn, p protocol, on bool) error {
 	if !on {
 		return nil
@@ -29,9 +35,9 @@ func applyDontFragment(sock *icmp.PacketConn, p protocol, on bool) error {
 	var opErr error
 	if cerr := rc.Control(func(fd uintptr) {
 		if p == proto4 {
-			opErr = unix.SetsockoptInt(int(fd), unix.IPPROTO_IP, unix.IP_MTU_DISCOVER, unix.IP_PMTUDISC_DO)
+			opErr = unix.SetsockoptInt(int(fd), unix.IPPROTO_IP, unix.IP_MTU_DISCOVER, unix.IP_PMTUDISC_PROBE)
 		} else {
-			opErr = unix.SetsockoptInt(int(fd), unix.IPPROTO_IPV6, unix.IPV6_MTU_DISCOVER, unix.IPV6_PMTUDISC_DO)
+			opErr = unix.SetsockoptInt(int(fd), unix.IPPROTO_IPV6, unix.IPV6_MTU_DISCOVER, unix.IPV6_PMTUDISC_PROBE)
 		}
 	}); cerr != nil {
 		return fmt.Errorf("icmpengine: accessing socket for dont-fragment: %w", cerr)

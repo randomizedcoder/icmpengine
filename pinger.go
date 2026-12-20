@@ -406,7 +406,7 @@ func (e *Engine) sendPacket(ps *pingSend, i int, drop bool) (sendStatus, *ICMPEr
 }
 
 // localSendError describes a packet the kernel refused to send. It drains the
-// error queue: for EMSGSIZE the kernel left the cached path MTU there, and any
+// error queue: for EMSGSIZE the kernel left the MTU the packet exceeded there, and any
 // ICMP errors for other probes are dispatched as usual (the failed send
 // consumed the sk_err that would have made the receiver drain them).
 func (e *Engine) localSendError(proto protocol, socket *icmp.PacketConn, addr netip.Addr, werr error) *ICMPError {
