@@ -1,11 +1,11 @@
 # blackbox_exporter ICMP: native prober against icmpengine
 
 A test plan for comparing the two ICMP backends of blackbox_exporter on real
-hardware, and for finding what to tune in each. **Status: plan only.** No test
-in this document has run yet, and the results tables are empty.
+hardware, and for finding what to tune in each. **Status: first pass done**
+(2026-12-20): the core rows, without tuning. See [Results](#results). The
+other rows and the tuning work have not run.
 
-Commands marked *(not yet run)* have not been tried on the hosts. Everything
-under [Testbed](#testbed) was read from the hosts on 2026-12-19.
+Everything under [Testbed](#testbed) was read from the hosts on 2026-12-19.
 
 ## Why
 
@@ -96,21 +96,22 @@ spread threads over isolated CPUs. For these tests hp1 runs without isolation.
 The driver on hp3 needs the same: with 2 CPUs it starts requests late as soon
 as the exporter falls behind.
 
-The plan was to start the same kernel again with `kexec` and a command line
-without `isolcpus`, `nohz_full` and `rcu_nocbs`
-(`bench/blackbox/kexec-noisol.sh`). **This does not work on these hosts yet:**
+hp1 is restarted on the same kernel with `kexec`, with a command line without
+`isolcpus`, `nohz_full` and `rcu_nocbs` and with `module_blacklist=amdgpu`
+(`bench/blackbox/kexec-noisol.sh`). Nothing is written to disk: a normal reboot
+restores isolation. What was seen on these hosts (Ryzen 2400G):
 
-- First `kexec`, plain command line: the host came back with 8 CPUs, but the
-  `amdgpu` probe span in register reads for ever. One CPU was held, and the
-  whole host stalled for 80 ms at a time (`clocksource: Watchdog hpet read
-  timed out. Readout sequence took: 80798886ns`). Latency numbers from that
-  state are not usable.
-- Second `kexec` from that state, with `module_blacklist=amdgpu`: hp1 and hp3
-  did not come back and needed a power cycle.
-- Not tried: a first `kexec` with `module_blacklist=amdgpu`.
+- One `kexec` from a normally booted host, with `module_blacklist=amdgpu`:
+  works. hp1 was back in under 30 s with 8 CPUs and no stalls.
+- `kexec` without the blacklist: the host comes back, but the `amdgpu` probe
+  spins in register reads for ever and stalls the whole host for 80 ms at a
+  time. Latency numbers from that state are not usable.
+- A second `kexec` from that state: hp1 and hp3 did not come back and needed
+  a power cycle.
 
-The other way is a NixOS specialisation without isolation. That is a change in
-`~/nixos/hp` and needs agreement first.
+hp3 kept its isolation, so the driver has 2 CPUs. That is enough if its
+garbage collector is kept out of the way (see the
+[harness notes](../bench/blackbox/README.md#driver-settings)).
 
 hp2 stays as it is. The kernel answers echo requests in the receive
 interrupt, which runs on hp2's CPUs 2–7. The driver on hp3 uses CPUs 0–1; the
@@ -121,11 +122,11 @@ smoke test checks that it has spare CPU at the highest rate.
 A `local` route makes a host accept packets for a whole range as its own.
 
 ```sh
-# hp2 (responder), as root                                   (not yet run)
+# hp2 (responder), as root
 ip route add local 10.20.0.0/16 dev lo
 ip -6 route add local fd20:20::/64 dev lo
 
-# hp1 (exporter), as root                                    (not yet run)
+# hp1 (exporter), as root
 ip route add 10.20.0.0/16 via 10.10.12.2      # live targets
 ip route add 10.21.0.0/16 via 10.10.12.2      # dead targets
 ip -6 route add fd20:20::/64 via fd10:10:12::2
@@ -140,8 +141,8 @@ ip -6 route add fd21:21::/64 via fd10:10:12::2
   hp2, on the replies. This replaces the `mq`/`fq_codel` qdisc there; teardown
   puts it back.
 
-To confirm in the smoke test: that a `local` route answers echo for every
-address in the range, for both families.
+The smoke test confirmed that a `local` route answers echo for the range, for
+both families.
 
 ## Variants
 
@@ -281,7 +282,7 @@ Host:
 ## Run procedure
 
 1. Record the state of all three hosts: addresses, routes, qdiscs, sysctls.
-2. hp1: `kexec` without isolation. Check `cat /sys/devices/system/cpu/isolated`
+2. hp1: `kexec` without isolation (`kexec-noisol.sh`). Check `cat /sys/devices/system/cpu/isolated`
    is empty and the links are up.
 3. Apply routes on hp2 and hp1. Smoke test: one probe of a live target, one of a
    dead target, for each family and variant.
@@ -313,9 +314,98 @@ if the exporter was not sampled.
 
 Raw driver logs and profiles are kept beside it.
 
-| row | N-U | N-R | E | finding |
-|---|---|---|---|---|
-| *(none yet)* | | | | |
+### First pass, 2026-12-20
+
+blackbox_exporter `d0b6e55` (branch `icmp-engine-backend`), icmpengine v1.3.0,
+Go 1.27.3. hp1 with 8 CPUs, except the C1 rows. 15 s interval, 30 s warm-up,
+120 s measured, 2 runs per cell; the numbers are medians. No tuning was done.
+All runs: [`results/2026-12-20/results.csv`](../bench/blackbox/results/2026-12-20/results.csv).
+
+CPU is exporter CPU time, user plus system, per probe. "Failed" means the
+exporter stopped answering; the cause is in the findings below.
+
+| row | what | N-U µs | N-R µs | E µs | other |
+|---|---|---|---|---|---|
+| T1 | 1k targets | 1279 | 1281 | 1038 | all 100 % success |
+| T2 | 5k | 1057 | 1071 | 880 | |
+| T3 | 10k | 1084 | 1089 | 885 | |
+| T4 | 25k | 982 | 990 | 778 | |
+| T5 | 50k | 875 | 882 | 740 | |
+| T6 | 65k | 788 | 791 | 674 | scrape p50 0.67 / 0.68 / 0.57 ms |
+| R2-1k | 200 ms RTT, 1k | 1072 | 1030 | 991 | |
+| R2-10k | 200 ms RTT, 10k | 755 | 1735 | 786 | |
+| R2-65k | 200 ms RTT, 65k | 647 | failed | 649 | RSS 257 / – / 156 MB |
+| D1 | 10 % of 65k dead | 687 | failed | 705 | RSS 1056 / – / 559 MB; fds 8574 / – / 4384 |
+| D2 | 50 % of 65k dead | 787 | failed | 761 | RSS 5068 / – / 2444 MB; fds 42870 / – / 21652 |
+| D3 | 10k, all dead | 784 | 762 | 784 | RSS 1428 / 1402 / 659 MB; fds 12691 / 12694 / 6358 |
+| C1-1k | 2 CPUs, 1k | 801 | 800 | 684 | |
+| C1-10k | 2 CPUs, 10k | 681 | 689 | 578 | |
+| C1-65k | 2 CPUs, 65k | failed | failed | 416 | E: 100 % success, scrape p50 0.79 ms |
+| X2 | 1,024 fds, 10 % of 65k dead | 3–10 % ok | 6–7 % ok | 41 % ok | no variant works |
+
+Findings:
+
+- **Success and latency are the same** for all three wherever the exporter has
+  spare CPU and memory: 100 % success in T1–T6, R2 (N-U, E), D1–D3 (N-U, E).
+- **CPU: E uses 12–19 % less per probe at LAN RTT** (T1–T6, C1). At 200 ms RTT
+  and with dead targets there is no difference between N-U and E.
+- **The probe is a small part of the exporter's CPU.** In the T6 CPU profile
+  `ProbeICMP` is 13 % (N-U), 14 % (N-R), 8 % (E). The rest is the same for
+  every variant: building the result history entry (`prober.DebugOutput`:
+  a second `Gather`, text encoding, `yaml.Marshal` of the module) 16–19 %,
+  gzip of the response 14–15 %, garbage collection 11–14 %. This runs for
+  every probe at the default log level; it is not a debug path. It bounds what
+  any ICMP backend can save.
+- **Memory and file descriptors with dead targets: E needs half.** A probe
+  that waits holds a goroutine, an HTTP connection and, in the native prober,
+  a socket and a 64 KiB buffer. D2: 5.1 GB and 42,870 fds against 2.4 GB and
+  21,652. In the D2 heap profile the native `ProbeICMP` holds 1.4 GB of
+  the 2.1 GB live heap: the read buffers of 21,000 waiting probes. With E the
+  live heap is 0.7 GB.
+- **Allocation in the probe path** (T6, bytes allocated per probe):
+  `ProbeICMP` about 32 KiB native, 2.5 KiB with E. Whole exporter: 160 KiB
+  against 117 KiB.
+- **Two CPUs, 65k targets** (C1-65k): E carries the load at 100 % success and
+  uses 1.8 of the 2 CPUs. N-U does not: 50–66 % success, scrapes run into
+  the timeout, RSS 6 GB. E is at 91 % of the limit itself, so the margin is
+  the 15 % CPU difference, not more.
+- **Raw sockets (N-R) fail at scale.** The kernel gives every ICMP packet to
+  every raw socket. With many probes open at once (R2-65k, D1, D2, C1-65k)
+  the prober falls behind and the copies pile up in the kernel: 92 million
+  `skbuff_head_cache` objects, 22 GiB, on a 31 GiB host. That is outside the
+  process and its cgroup, so no memory limit on the exporter stops it. The
+  first time, hp1 ran out of memory (NVMe read errors, NIC transmit
+  timeouts). The harness now kills the exporter when the host's available
+  memory falls below 8 GiB and marks the run. Already at R2-10k, N-R costs
+  2.3 times the CPU of the others. Hosts without `ping_group_range` for the
+  exporter's group run this way today.
+- **File descriptor limit** (X2): the row does not show what was expected.
+  With 10 % dead targets the open scrapes alone need about 4,400 descriptors,
+  so 1,024 is too few for any variant. E gets further because it needs half.
+
+Notes on validity:
+
+- C1-65k N-U and D2 N-R are marked "driver late" in the CSV. The exporter
+  failed first; the driver on 2 CPUs then fell behind with over 40,000
+  requests in flight. The success and CPU numbers of those runs are not
+  exact.
+- Profiled runs are in the CSV (`run` = `profile`) but not in the medians.
+
+### What the profiles suggest, in order
+
+Not measured yet; each is one change against the same row.
+
+1. blackbox: build the result history entry only when it is kept or asked
+   for, or at least cache the YAML of the module (it changes only on reload)
+   and do not gather twice.
+2. blackbox: response compression per `/probe` request: a new gzip writer per
+   response is 30 % of all bytes allocated. Turn it off in the handler
+   options, or pool the writers in `client_golang`.
+3. blackbox, native: pool the 64 KiB read buffer (`sync.Pool`), and reuse
+   sockets.
+4. blackbox: one registry, three gauges and a logger per probe.
+5. icmpengine: only after the above. `Engine.Ping` is 3.3 % of CPU in T6, so
+   batching (`recvmmsg`, `sendmmsg`) cannot gain much here yet.
 
 ## Limits
 
@@ -328,3 +418,5 @@ Raw driver logs and profiles are kept beside it.
 - `netem` uses CPU on hp2 and may become the limit at high rates. The validity
   check in [What is measured](#what-is-measured) catches that.
 - Results are for this kernel and these 4-core hosts.
+- First pass: 2 runs per row and variant. Differences of a few percent are
+  inside the noise.

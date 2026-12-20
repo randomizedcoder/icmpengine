@@ -89,11 +89,12 @@ shellcheck -x *.sh
 ## CPU isolation
 
 The lab hosts boot with `isolcpus=2-7`, which leaves two CPUs for ordinary
-processes. Two CPUs are not enough for the exporter at 65,536 targets, or for
-the driver when the exporter falls behind. `kexec-noisol.sh` was meant to lift
-that without touching the host configuration; it is not usable yet (see its
-header). Until it is, either test up to what two CPUs can carry, or boot the
-hosts without isolation by other means.
+processes. Two CPUs are not enough for the exporter at 65,536 targets.
+`KEXEC_UNPROVEN=1 ./kexec-noisol.sh hp1` restarts the host on the same kernel
+without isolation and without changing the host configuration. It worked on
+hp1 from a normal boot; read its header for the two ways it goes wrong.
+`./setup.sh --routes-only` puts the routes back afterwards, and
+`./teardown.sh --reboot` reboots the host normally at the end.
 
 ## Driver settings
 
@@ -101,4 +102,15 @@ hosts without isolation by other means.
   Without it the table grows as connections open; each growth waits for an RCU
   grace period, and Go holds a scheduler slot in `socket()`, so the whole
   driver stalls (seen: requests up to 1.2 s late at start-up).
-- `DRIVER_GOGC`, `DRIVER_GOMEMLIMIT` set the driver's garbage collector.
+- `DRIVER_GOGC=off DRIVER_GOMEMLIMIT=48GiB` for rows with many dead or slow
+  targets, when the driver has 2 CPUs. With over 20,000 requests in flight
+  the default collector made 22 % of requests late; with these settings
+  under 1 %. Set the limit below the driver host's free memory.
+
+## Memory guard
+
+`GUARD_AVAIL_MB` (default 8192): the collector kills the exporter when the
+exporter host's available memory falls below this, and writes `aborted.txt`.
+The report marks the run invalid with that reason. The native prober on raw
+sockets can fill kernel memory with queued packets, which no limit on the
+process sees; without the guard that took the host down.

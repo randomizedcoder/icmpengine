@@ -221,3 +221,29 @@ func TestWithAbort(t *testing.T) {
 		})
 	}
 }
+
+func TestWriteSummaryLeavesOutProfiledRuns(t *testing.T) {
+	run := func(profiled string, cpu float64) RunResult {
+		return RunResult{Params: map[string]string{"ROW": "T6", "VARIANT": "E", "PROFILED": profiled}, Valid: true, CPUUSPerProbe: cpu}
+	}
+	tests := []struct {
+		description string
+		runs        []RunResult
+		expected    string
+		absent      string
+	}{
+		{description: "positive: plain runs are counted", runs: []RunResult{run("0", 100), run("0", 300)}, expected: "| T6 | E | 2 of 2 |"},
+		{description: "negative: a profiled run is not counted", runs: []RunResult{run("0", 100), run("1", 900)}, expected: "| T6 | E | 1 of 1 |"},
+		{description: "boundary: only profiled runs gives no line", runs: []RunResult{run("1", 900)}, expected: "| row |", absent: "T6"},
+		{description: "corner: a run with no PROFILED value is counted", runs: []RunResult{run("", 100)}, expected: "| T6 | E | 1 of 1 |"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.description, func(t *testing.T) {
+			var md bytes.Buffer
+			WriteSummary(&md, tt.runs)
+			if !strings.Contains(md.String(), tt.expected) || (tt.absent != "" && strings.Contains(md.String(), tt.absent)) {
+				t.Errorf("expected %q and not %q in:\n%s", tt.expected, tt.absent, md.String())
+			}
+		})
+	}
+}

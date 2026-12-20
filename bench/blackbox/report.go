@@ -283,12 +283,16 @@ func WriteCSV(w io.Writer, runs []RunResult) {
 }
 
 // WriteSummary writes a Markdown table of medians over the valid runs of
-// each row and variant, in the order the runs were given.
+// each row and variant, in the order the runs were given. Profiled runs are
+// left out.
 func WriteSummary(w io.Writer, runs []RunResult) {
 	type key struct{ row, variant string }
 	var order []key
 	groups := map[key][]RunResult{}
 	for _, r := range runs {
+		if r.Params["PROFILED"] == "1" {
+			continue // profiling costs CPU: such a run is for its profiles only
+		}
 		k := key{r.Params["ROW"], r.Params["VARIANT"]}
 		if _, ok := groups[k]; !ok {
 			order = append(order, k)

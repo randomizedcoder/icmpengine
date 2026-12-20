@@ -6,16 +6,17 @@
 #
 #   KEXEC_APPEND    extra kernel parameters
 #
-# NOT PROVEN ON THE LAB HOSTS. What happened on hp1 and hp3 (Ryzen 2400G, amdgpu):
-#   1. kexec with the plain command line: the host came back with all CPUs, but
-#      the amdgpu probe span in register reads for ever. That held one CPU and
+# What happened on hp1 and hp3 (Ryzen 2400G, amdgpu):
+#   1. One kexec from a normally booted host, with module_blacklist=amdgpu
+#      (the default here): works. Seen once, on hp1.
+#   2. kexec without the blacklist: the host came back with all CPUs, but the
+#      amdgpu probe span in register reads for ever. That held one CPU and
 #      stalled the whole host for 80 ms at a time, which spoils every latency
 #      number. `udevadm settle` below catches this.
-#   2. A second kexec from that state, with module_blacklist=amdgpu: the host
-#      never came back and needed a power cycle.
-# A first kexec with module_blacklist=amdgpu has not been tried. The script
-# refuses to run without KEXEC_UNPROVEN=1, and refuses a host that already
-# runs without isolation.
+#   3. A second kexec from that state: the host never came back and needed a
+#      power cycle.
+# So the script refuses to run without KEXEC_UNPROVEN=1, and refuses a host
+# that already runs without isolation.
 
 source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
 
