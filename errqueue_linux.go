@@ -11,7 +11,7 @@ package icmpengine
 // header (so the sequence number), and a sock_extended_err control message
 // with the ICMP type/code, the reported MTU and the offending router.
 //
-// A local EMSGSIZE (packet larger than the cached path MTU with DF set) is
+// A local EMSGSIZE (packet larger than the interface MTU with DF set) is
 // queued too, with the MTU but without the packet, and without waking readers;
 // sendPacket drains the queue itself in that case.
 

@@ -157,16 +157,18 @@ eng, _ := icmpengine.New(icmpengine.WithSource(netip.MustParseAddr("10.0.0.5")))
 ```
 
 **Don't-Fragment** is engine-level and Linux-only. `WithDontFragment(true)` sets
-the IPv4 DF bit (and the IPv6 equivalent) by enabling path-MTU discovery on the
-socket (`IP_MTU_DISCOVER = IP_PMTUDISC_DO`) — the same trick `ping -M do` uses,
+the IPv4 DF bit (and the IPv6 equivalent) with a socket option
+(`IP_MTU_DISCOVER = IP_PMTUDISC_PROBE`) — the same trick `ping -M probe` uses,
 so **no raw socket / `CAP_NET_RAW` is required**. Combined with `PayloadSize` it
-probes the path MTU. On non-Linux platforms `Start` returns
+probes the path MTU. The kernel's cached path MTU is ignored, so a probe is
+judged by the path as it is now, not by a "packet too big" reply from up to ten
+minutes ago. On non-Linux platforms `Start` returns
 `ErrDontFragmentUnsupported`:
 
 ```go
 eng, _ := icmpengine.New(icmpengine.WithDontFragment(true))
 res, _ := eng.Ping(ctx, addr, 1, 0, icmpengine.PayloadSize(1472)) // fails if the path MTU is smaller
-fmt.Println(res.PathMTU) // e.g. 1400, reported by the router (or 1500 from the local route)
+fmt.Println(res.PathMTU) // e.g. 1400, reported by the router (or the interface MTU if the probe exceeds that)
 ```
 
 ### ICMP errors and reply hop limits
@@ -282,14 +284,16 @@ The **library** needs only `golang.org/x/net`, `golang.org/x/sys` and
 `github.com/google/btree` (the latter tiny, with zero transitive dependencies),
 and never executes external commands. The CLI lives in its own module
 (`cmd/icmpengine/go.mod`), so its profiling and Prometheus dependencies never
-appear in the library's module graph. The `go 1.27.5` floor is the current
-stable release, for its security fixes.
+appear in the library's module graph. The `go 1.26.0` floor is the oldest
+release the code builds with, so that a program on Go 1.26 can import the
+library without raising its own `go` line. Build with the current stable
+release for its security fixes.
 
 ```
 $ cat go.mod
 module github.com/randomizedcoder/icmpengine
 
-go 1.27.5
+go 1.26.0
 
 require (
 	github.com/google/btree v1.1.3

@@ -9,7 +9,6 @@
 # are where it shows.
 #
 {
-  lib,
   runCommand,
   go,
   gnugrep,

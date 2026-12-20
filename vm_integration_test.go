@@ -143,10 +143,7 @@ func repeat(k icmpengine.ICMPErrorKind, n int) []icmpengine.ICMPErrorKind {
 // replies, hop limits and the ICMP errors the router sends back.
 func TestVMTopology(t *testing.T) {
 	requireVMMode(t, "topology")
-	const (
-		tooBig = icmpengine.PacketTooBig
-		local  = icmpengine.LocalError
-	)
+	const tooBig = icmpengine.PacketTooBig
 	// Largest payloads that fit the 1280-byte router–server link.
 	const fit4, fit6 = 1280 - 20 - 8, 1280 - 40 - 8
 
@@ -180,18 +177,18 @@ func TestVMTopology(t *testing.T) {
 			expected:    vmWant{failures: 3, kinds: repeat(icmpengine.TimeExceeded, 3), from: router6, code: 0},
 		},
 		{
-			description: "positive: DF probe larger than the link gets frag-needed, then local EMSGSIZE (v4)",
+			description: "positive: DF probe larger than the link gets frag-needed every time (v4)",
 			target:      server4,
 			opts:        []icmpengine.Option{icmpengine.WithDontFragment(true)},
 			payload:     1400,
-			expected:    vmWant{failures: 3, kinds: []icmpengine.ICMPErrorKind{tooBig, local, local}, code: -1, pathMTU: 1280},
+			expected:    vmWant{failures: 3, kinds: repeat(tooBig, 3), code: -1, pathMTU: 1280},
 		},
 		{
-			description: "positive: DF probe larger than the link gets packet-too-big, then local EMSGSIZE (v6)",
+			description: "positive: DF probe larger than the link gets packet-too-big every time (v6)",
 			target:      server6,
 			opts:        []icmpengine.Option{icmpengine.WithDontFragment(true)},
 			payload:     1400,
-			expected:    vmWant{failures: 3, kinds: []icmpengine.ICMPErrorKind{tooBig, local, local}, code: -1, pathMTU: 1280},
+			expected:    vmWant{failures: 3, kinds: repeat(tooBig, 3), code: -1, pathMTU: 1280},
 		},
 		{
 			description: "positive: unreachable route (v4) is host-unreachable from the router",
@@ -236,7 +233,7 @@ func TestVMTopology(t *testing.T) {
 			target:      server4,
 			opts:        []icmpengine.Option{icmpengine.WithDontFragment(true)},
 			payload:     fit4 + 1,
-			expected:    vmWant{failures: 3, kinds: []icmpengine.ICMPErrorKind{tooBig, local, local}, code: -1, pathMTU: 1280},
+			expected:    vmWant{failures: 3, kinds: repeat(tooBig, 3), code: -1, pathMTU: 1280},
 		},
 		{
 			description: "boundary: DF payload exactly fills the 1280 MTU (v6)",
