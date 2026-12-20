@@ -1,6 +1,6 @@
 module github.com/randomizedcoder/icmpengine/cmd/icmpengine
 
-go 1.27.5
+go 1.26.0
 
 require (
 	github.com/pkg/profile v1.7.0

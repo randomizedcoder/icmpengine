@@ -51,7 +51,7 @@ nixos-unstable is behind it. The flake exports `x86_64-linux` and
 | `govulncheck` | reachable vulnerabilities, both modules, against the `vulndb` flake input |
 | `go-mod-hygiene` | the library's dependency graph has none of the CLI-only modules (prometheus, pkg/profile, go-cmd) |
 | `cross-build` | both modules build for linux, darwin, windows and freebsd with `CGO_ENABLED=0` |
-| `go-floor` | `go vet` and the tests pass under the Go release named in `go.mod` (1.27.5) |
+| `go-floor` | `go vet` and the tests pass under the Go release series named in `go.mod` (1.26) |
 | `cli-smoke` | the binary starts and reports its build information |
 | `test-go-unit`, `test-go-race` | `go test ./...`, plain and under the race detector |
 | `test-fuzz` | every `Fuzz*` target for 10s |

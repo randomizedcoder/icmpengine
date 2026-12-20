@@ -1,6 +1,6 @@
 module github.com/randomizedcoder/icmpengine
 
-go 1.27.5
+go 1.26.0
 
 require (
 	github.com/google/btree v1.1.3

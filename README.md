@@ -284,14 +284,16 @@ The **library** needs only `golang.org/x/net`, `golang.org/x/sys` and
 `github.com/google/btree` (the latter tiny, with zero transitive dependencies),
 and never executes external commands. The CLI lives in its own module
 (`cmd/icmpengine/go.mod`), so its profiling and Prometheus dependencies never
-appear in the library's module graph. The `go 1.27.5` floor is the current
-stable release, for its security fixes.
+appear in the library's module graph. The `go 1.26.0` floor is the oldest
+release the code builds with, so that a program on Go 1.26 can import the
+library without raising its own `go` line. Build with the current stable
+release for its security fixes.
 
 ```
 $ cat go.mod
 module github.com/randomizedcoder/icmpengine
 
-go 1.27.5
+go 1.26.0
 
 require (
 	github.com/google/btree v1.1.3
