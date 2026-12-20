@@ -167,7 +167,7 @@ func TestCollectorSample(t *testing.T) {
 			collector:   Collector{Root: "testdata/proc", Pid: 4242, MetricsURL: srv.URL},
 			expected: Sample{
 				"Icmp.InEchos": 5, "Icmp.OutEchoReps": 5, "Icmp6InEchos": 3, "Icmp6OutEchoReplies": 3,
-				"softnet.dropped": 0, "proc.utime_s": 12.34, "proc.fds": 3, "exp.go_goroutines": 42, "exp.process_open_fds": 9,
+				"softnet.dropped": 0, "mem.available_bytes": 28200644 * 1024, "proc.utime_s": 12.34, "proc.fds": 3, "exp.go_goroutines": 42, "exp.process_open_fds": 9,
 			},
 			absent: []string{"exp.other_metric", "Tcp.ActiveOpens"},
 		},
@@ -243,4 +243,64 @@ func TestCollectorRun(t *testing.T) {
 	if errs.Len() != 0 {
 		t.Errorf("unexpected errors: %s", errs.String())
 	}
+}
+
+func TestParseMeminfo(t *testing.T) {
+	tests := []struct {
+		description string
+		input       string
+		expected    float64 // bytes; -1 for an error
+	}{
+		{description: "positive: a normal file", input: "MemTotal:       31735604 kB\nMemFree:        27500000 kB\nMemAvailable:   27742000 kB\n", expected: 27742000 * 1024},
+		{description: "boundary: zero available", input: "MemAvailable: 0 kB\n", expected: 0},
+		{description: "negative: no MemAvailable line", input: "MemTotal: 1 kB\n", expected: -1},
+		{description: "negative: empty file", input: "", expected: -1},
+		{description: "negative: value is not a number", input: "MemAvailable: lots kB\n", expected: -1},
+		{description: "corner: a longer name with the same start is not taken", input: "MemAvailableX: 5 kB\nMemAvailable: 7 kB\n", expected: 7 * 1024},
+	}
+	for _, tt := range tests {
+		t.Run(tt.description, func(t *testing.T) {
+			s := Sample{}
+			err := parseMeminfo(strings.NewReader(tt.input), s)
+			if tt.expected < 0 {
+				if err == nil {
+					t.Fatalf("no error, got %v", s)
+				}
+				return
+			}
+			if err != nil || s[keyMemAvailable] != tt.expected {
+				t.Errorf("got %v, %v; expected %g", s[keyMemAvailable], err, tt.expected)
+			}
+		})
+	}
+}
+
+func TestGuard(t *testing.T) {
+	tests := []struct {
+		description string
+		samples     []Sample
+		expected    []float64 // values Trip was called with
+	}{
+		{description: "positive: trips below the limit", samples: []Sample{{keyMemAvailable: 99}}, expected: []float64{99}},
+		{description: "negative: plenty of memory", samples: []Sample{{keyMemAvailable: 500}}},
+		{description: "boundary: exactly the limit does not trip", samples: []Sample{{keyMemAvailable: 100}}},
+		{description: "negative: a sample without the value does not trip", samples: []Sample{{"t": 1}}},
+		{description: "corner: trips once only", samples: []Sample{{keyMemAvailable: 50}, {keyMemAvailable: 40}}, expected: []float64{50}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.description, func(t *testing.T) {
+			var got []float64
+			g := &Guard{MinAvailBytes: 100, Trip: func(v float64) { got = append(got, v) }}
+			for _, s := range tt.samples {
+				g.check(s)
+			}
+			if len(got) != len(tt.expected) || (len(got) > 0 && got[0] != tt.expected[0]) {
+				t.Errorf("got %v, expected %v", got, tt.expected)
+			}
+		})
+	}
+	t.Run("corner: a nil guard is a no-op", func(t *testing.T) {
+		var g *Guard
+		g.check(Sample{keyMemAvailable: 0})
+	})
 }

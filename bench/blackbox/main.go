@@ -119,6 +119,8 @@ func cmdCollect(ctx context.Context, args []string) error {
 		metrics = fs.String("metrics", "", "exporter /metrics address; empty for none")
 		period  = fs.Duration("period", time.Second, "time between samples")
 		out     = fs.String("out", "", "output file, one JSON sample per line; empty for standard output")
+		killMB  = fs.Int("kill-below-mb", 0, "kill -pid when available memory falls below this; 0 for never")
+		abort   = fs.String("abort-file", "", "file that records why -pid was killed")
 	)
 	_ = fs.Parse(args)
 	w := os.Stdout
@@ -131,6 +133,18 @@ func cmdCollect(ctx context.Context, args []string) error {
 		w = f
 	}
 	c := &Collector{Pid: *pid, MetricsURL: *metrics}
+	if *killMB > 0 && *pid > 0 {
+		c.Guard = &Guard{MinAvailBytes: float64(*killMB) * (1 << 20), Trip: func(avail float64) {
+			msg := fmt.Sprintf("exporter killed: host memory available fell to %.0f MB", avail/(1<<20))
+			fmt.Fprintln(os.Stderr, "collect:", msg)
+			if err := syscall.Kill(*pid, syscall.SIGKILL); err != nil {
+				msg += " (kill failed: " + err.Error() + ")"
+			}
+			if *abort != "" {
+				_ = os.WriteFile(*abort, []byte(msg+"\n"), 0o600)
+			}
+		}}
+	}
 	return c.Run(ctx, *period, w, os.Stderr)
 }
 

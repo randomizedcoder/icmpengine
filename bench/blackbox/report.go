@@ -20,6 +20,7 @@ const (
 	fileSummary  = "drive-summary.json"
 	fileExporter = "collect-hp1.jsonl"
 	fileResponse = "collect-hp2.jsonl"
+	fileAborted  = "aborted.txt" // present only if the memory guard stopped the run
 )
 
 // maxLatePct is the share of late requests above which a run is invalid.
@@ -192,7 +193,17 @@ func loadRun(dir string) (RunResult, error) {
 		s, _ := readSamples(f)
 		return s
 	}
-	return analyse(params, sum, read(fileExporter), read(fileResponse)), nil
+	aborted, _ := root.ReadFile(fileAborted)
+	return withAbort(analyse(params, sum, read(fileExporter), read(fileResponse)), string(aborted)), nil
+}
+
+// withAbort marks a run that the memory guard stopped. That reason comes
+// before any other: the rest follow from it.
+func withAbort(r RunResult, note string) RunResult {
+	if note = strings.TrimSpace(note); note != "" {
+		r.Valid, r.Reason = false, note
+	}
+	return r
 }
 
 // loadRuns finds every run directory under root, in path order.

@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"io/fs"
@@ -126,6 +127,48 @@ func parseSoftnet(r io.Reader, into Sample) error {
 	return sc.Err()
 }
 
+// parseMeminfo reads /proc/meminfo and stores MemAvailable in bytes.
+func parseMeminfo(r io.Reader, into Sample) error {
+	sc := bufio.NewScanner(r)
+	for sc.Scan() {
+		f := strings.Fields(sc.Text())
+		if len(f) < 2 || f[0] != "MemAvailable:" {
+			continue
+		}
+		v, err := strconv.ParseFloat(f[1], 64)
+		if err != nil {
+			return fmt.Errorf("meminfo: MemAvailable: %w", err)
+		}
+		into[keyMemAvailable] = v * 1024
+		return sc.Err()
+	}
+	if err := sc.Err(); err != nil {
+		return err
+	}
+	return errors.New("meminfo: no MemAvailable line")
+}
+
+const keyMemAvailable = "mem.available_bytes"
+
+// Guard stops a test that is about to run the host out of memory. A prober
+// that falls behind on raw sockets can fill the kernel with queued packets
+// faster than any limit on the process notices.
+type Guard struct {
+	MinAvailBytes float64
+	Trip          func(availBytes float64) // called once
+	tripped       bool
+}
+
+func (g *Guard) check(s Sample) {
+	if g == nil || g.tripped {
+		return
+	}
+	if v, ok := s[keyMemAvailable]; ok && v < g.MinAvailBytes {
+		g.tripped = true
+		g.Trip(v)
+	}
+}
+
 var (
 	snmpKeep     = map[string]bool{"Ip": true, "Icmp": true, "IcmpMsg": true}
 	snmp6Keep    = []string{"Icmp6", "Ip6InDiscards", "Ip6InAddrErrors", "Ip6InNoRoutes", "Ip6InDelivers"}
@@ -141,6 +184,7 @@ type Collector struct {
 	Pid        int
 	MetricsURL string
 	Root       string // "/proc" unless under test
+	Guard      *Guard // optional
 	client     *http.Client
 }
 
@@ -176,6 +220,7 @@ func (c *Collector) Sample(ctx context.Context) (Sample, error) {
 	withFile("net/snmp", func(r io.Reader) error { return parseSNMP(r, snmpKeep, s) })
 	withFile("net/snmp6", func(r io.Reader) error { return parseSNMP6(r, snmp6Keep, s) })
 	withFile("net/softnet_stat", func(r io.Reader) error { return parseSoftnet(r, s) })
+	withFile("meminfo", func(r io.Reader) error { return parseMeminfo(r, s) })
 	if c.Pid > 0 {
 		pid := strconv.Itoa(c.Pid)
 		if b, err := root.ReadFile(pid + "/stat"); err != nil {
@@ -221,6 +266,7 @@ func (c *Collector) Run(ctx context.Context, period time.Duration, w io.Writer, 
 		if err := enc.Encode(s); err != nil {
 			return err
 		}
+		c.Guard.check(s)
 		select {
 		case <-ctx.Done():
 			return nil

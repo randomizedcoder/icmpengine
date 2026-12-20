@@ -194,3 +194,30 @@ func TestLoadRunsNegative(t *testing.T) {
 		t.Error("negative: a missing root gave no error")
 	}
 }
+
+func TestWithAbort(t *testing.T) {
+	type expected struct {
+		valid  bool
+		reason string
+	}
+	tests := []struct {
+		description string
+		in          RunResult
+		note        string
+		expected    expected
+	}{
+		{description: "positive: no note leaves a valid run alone", in: RunResult{Valid: true}, expected: expected{valid: true}},
+		{description: "negative: a note makes the run invalid", in: RunResult{Valid: true}, note: "exporter killed\n", expected: expected{reason: "exporter killed"}},
+		{description: "boundary: a note of white space only is no note", in: RunResult{Valid: true}, note: " \n", expected: expected{valid: true}},
+		{description: "corner: the note replaces another reason", in: RunResult{Reason: "driver late"}, note: "exporter killed", expected: expected{reason: "exporter killed"}},
+		{description: "corner: no note keeps another reason", in: RunResult{Reason: "driver late"}, expected: expected{reason: "driver late"}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.description, func(t *testing.T) {
+			got := withAbort(tt.in, tt.note)
+			if got.Valid != tt.expected.valid || got.Reason != tt.expected.reason {
+				t.Errorf("valid, reason = %t, %q; expected %t, %q", got.Valid, got.Reason, tt.expected.valid, tt.expected.reason)
+			}
+		})
+	}
+}

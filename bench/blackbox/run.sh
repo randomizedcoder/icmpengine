@@ -15,6 +15,8 @@ ROW_ID="$1"; VARIANT="$2"; RUN="$3"; PROFILE=0
 
 WARMUP_S="${WARMUP_S:-30}"
 MEASURE_S="${MEASURE_S:-120}"
+# The exporter is killed if the available memory of its host falls below this.
+GUARD_AVAIL_MB="${GUARD_AVAIL_MB:-8192}"
 OUT_ROOT="${OUT_ROOT:-$HERE/results/$(date +%F)}"
 
 # Sets ROW, TARGETS, INTERVAL_S, FAMILY, DELAY_MS, JITTER_MS, LOSS_PCT,
@@ -57,6 +59,10 @@ rm -f "$out/done"
   true
 } > "$out/blackbox.yml"
 
+# Mutex and block profiling cost CPU, so only the profiled run has them.
+prof_env=""
+(( PROFILE )) && prof_env="-E BBCMP_MUTEX_FRACTION=100 -E BBCMP_BLOCK_RATE_NS=1000000"
+
 trap reset_run EXIT
 reset_run
 log "run $ROW_ID $VARIANT $RUN: $TARGETS targets every $INTERVAL_S s, $DEAD_PCT % dead, delay $DELAY_MS ms, $CPUS CPUs"
@@ -75,16 +81,18 @@ on "$RESPONDER" "systemd-run -q --unit=bbcmp-collect --collect \
 # Exporter.
 rsync -a -e "ssh -o BatchMode=yes" "$out/blackbox.yml" "root@$EXPORTER:$REMOTE_DIR/run.yml"
 on "$EXPORTER" "
+  rm -f $REMOTE_DIR/aborted.txt
   sysctl -q -w net.ipv4.ping_group_range='$ping_range'
   systemd-run -q --unit=bbcmp-exporter --collect \
     -p DynamicUser=yes -p LimitNOFILE=$NOFILE ${caps[*]} \
-    -E GOMAXPROCS=$CPUS -E BBCMP_MUTEX_FRACTION=100 -E BBCMP_BLOCK_RATE_NS=1000000 \
+    -E GOMAXPROCS=$CPUS $prof_env \
     $REMOTE_DIR/blackbox_exporter --config.file=$REMOTE_DIR/run.yml --web.listen-address=:9115 --log.level=warn
   for _ in \$(seq 50); do curl -sf -o /dev/null http://127.0.0.1:9115/-/healthy && break; sleep 0.1; done
   curl -sf -o /dev/null http://127.0.0.1:9115/-/healthy || { echo 'exporter did not start'; journalctl -u bbcmp-exporter --no-pager | tail -20; exit 1; }
   pid=\$(systemctl show -p MainPID --value bbcmp-exporter)
   systemd-run -q --unit=bbcmp-collect --collect \
-    $REMOTE_DIR/bbcmp collect -pid \$pid -metrics http://127.0.0.1:9115/metrics -out $REMOTE_DIR/collect.jsonl
+    $REMOTE_DIR/bbcmp collect -pid \$pid -metrics http://127.0.0.1:9115/metrics -out $REMOTE_DIR/collect.jsonl \
+      -kill-below-mb $GUARD_AVAIL_MB -abort-file $REMOTE_DIR/aborted.txt
 "
 
 # Profiles, from the middle of the measured time, on a run of their own.
@@ -133,6 +141,7 @@ fetch "$EXPORTER" exporter.log exporter.log
 fetch "$EXPORTER" exporter-unit.txt exporter-unit.txt
 fetch "$EXPORTER" exporter-active.txt exporter-active.txt
 fetch "$EXPORTER" exporter-log-lines.txt exporter-log-lines.txt
+fetch "$EXPORTER" aborted.txt aborted.txt 2> /dev/null || true   # only there if the memory guard fired
 fetch "$DRIVER" drive-summary.json drive-summary.json || true
 fetch "$DRIVER" drive-log.csv.gz drive-log.csv.gz || true
 if (( PROFILE )); then
