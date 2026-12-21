@@ -378,7 +378,8 @@ Findings:
   timeouts). The harness now kills the exporter when the host's available
   memory falls below 8 GiB and marks the run. Already at R2-10k, N-R costs
   2.3 times the CPU of the others. Hosts without `ping_group_range` for the
-  exporter's group run this way today.
+  exporter's group run this way today. Connecting the sockets fixes most
+  of this: see below.
 - **File descriptor limit** (X2): the row does not show what was expected.
   With 10 % dead targets the open scrapes alone need about 4,400 descriptors,
   so 1,024 is too few for any variant. E gets further because it needs half.
@@ -390,6 +391,36 @@ Notes on validity:
   requests in flight. The success and CPU numbers of those runs are not
   exact.
 - Profiled runs are in the CSV (`run` = `profile`) but not in the medians.
+
+### Raw sockets connected to the target, 2026-12-20
+
+The native prober does not connect its raw sockets, which is why every
+socket gets every packet. A change to blackbox connects each raw socket to
+its target on Linux (fork branch `icmp-raw-connect`, commit `ebcd17d`). The
+kernel then delivers only packets from that address. Same hosts and
+settings as the first pass, N-R only, medians of 2 runs. The build is
+`icmp-engine-backend` plus that commit (`7e5550f`, a local branch).
+CSV: [`results.csv`](../bench/blackbox/results/2026-12-20-raw-connect/results.csv).
+
+| row | N-R before | N-R connected | N-U |
+|---|---|---|---|
+| R2-10k | 1735 µs | 771 µs | 755 µs |
+| T6 | 791 µs | 796 µs | 788 µs |
+| R2-65k | failed: host memory | 675 µs, RSS 271 MB | 647 µs, RSS 257 MB |
+| D1 | failed: host memory | 806 µs, RSS 1237 MB | 687 µs, RSS 1056 MB |
+| D3 | 762 µs | 779 µs | 784 µs |
+| D2 | failed: falls behind | failed: falls behind | 787 µs |
+| C1-65k | failed: host memory | failed: falls behind, as N-U does | failed |
+
+- The memory failure is gone: no run came near the memory guard.
+- D2 still fails. About 19,500 raw sockets are open at once, and the kernel
+  walks the list of all raw ICMP sockets for each incoming packet. A
+  system-wide `perf record` on hp1 during D2 shows 52 % of all CPU in
+  `raw_local_deliver`, about 4.7 CPUs of softirq time. Connecting removes
+  the copies, not the walk. Only fewer sockets remove the walk: unprivileged
+  sockets (the kernel finds those by ICMP id) or one shared socket, as
+  icmpengine has.
+- D1 costs 17 % more CPU than N-U for the same reason, at 4,400 open sockets.
 
 ### What the profiles suggest, in order
 
