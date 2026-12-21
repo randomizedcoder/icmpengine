@@ -26,6 +26,33 @@ const (
 // maxLatePct is the share of late requests above which a run is invalid.
 const maxLatePct = 1.0
 
+// maxBandRTTErrPct is how far the median RTT of a band may be from the
+// band's netem delay. Further off means the delay was not applied as planned.
+const maxBandRTTErrPct = 10.0
+
+// checkMix reports why the per-band results do not fit the mix, or "".
+// A band without a successful probe is not judged: that is a result of the
+// exporter, not a fault of the test.
+func checkMix(name string, got []BandSummary) string {
+	bands, ok := FindMix(name)
+	if !ok {
+		return fmt.Sprintf("no mix %q", name)
+	}
+	if len(got) != len(bands) {
+		return fmt.Sprintf("%d bands in the driver summary, mix %s has %d", len(got), name, len(bands))
+	}
+	for i, b := range got {
+		if b.Success == 0 {
+			continue
+		}
+		want := float64(bands[i].DelayMS)
+		if diff := b.RTTP50MS - want; diff > want*maxBandRTTErrPct/100 || -diff > want*maxBandRTTErrPct/100 {
+			return fmt.Sprintf("band %d: RTT p50 %.1f ms, netem delay %.0f ms", i, b.RTTP50MS, want)
+		}
+	}
+	return ""
+}
+
 // RunResult is one line of the results CSV.
 type RunResult struct {
 	Params  map[string]string
@@ -145,6 +172,11 @@ func analyse(params map[string]string, sum Summary, exporter, responder []Sample
 	if sum.LatePct() > maxLatePct {
 		fail(fmt.Sprintf("driver late on %.1f %% of requests", sum.LatePct()))
 	}
+	if mix := params["MIX"]; mix != "" {
+		if reason := checkMix(mix, sum.Bands); reason != "" {
+			fail(reason)
+		}
+	}
 	if len(responder) < 2 {
 		fail("responder not sampled")
 	} else {
@@ -241,7 +273,7 @@ var csvHeader = []string{
 	"requests", "live_success_pct", "dead_success_pct", "http_errors",
 	"live_http_p50_ms", "live_http_p99_ms", "live_http_p999_ms", "rtt_p50_ms", "rtt_p99_ms",
 	"cpu_user_s", "cpu_sys_s", "cpu_us_per_probe", "rss_mb", "heap_mb", "goroutines_max", "fds_max",
-	"softnet_drops", "late_pct", "valid", "reason", "blackbox_commit", "icmpengine_commit",
+	"softnet_drops", "late_pct", "valid", "reason", "blackbox_commit", "icmpengine_commit", "mix",
 }
 
 func ff(v float64, prec int) string { return strconv.FormatFloat(v, 'f', prec, 64) }
@@ -270,7 +302,7 @@ func (r RunResult) csvLine() []string {
 		ff(s.LiveP50MS, 3), ff(s.LiveP99MS, 3), ff(s.LiveP999MS, 3), ff(s.RTTP50MS, 3), ff(s.RTTP99MS, 3),
 		ff(r.CPUUserS, 2), ff(r.CPUSysS, 2), ff(r.CPUUSPerProbe, 1), ff(r.RSSMB, 1), ff(r.HeapMB, 1),
 		ff(r.GoroutinesMax, 0), ff(r.FDsMax, 0), ff(r.SoftnetDrops, 0), ff(s.LatePct(), 2),
-		strconv.FormatBool(r.Valid), strings.ReplaceAll(r.Reason, ",", ";"), p["BLACKBOX_COMMIT"], p["ICMPENGINE_COMMIT"],
+		strconv.FormatBool(r.Valid), strings.ReplaceAll(r.Reason, ",", ";"), p["BLACKBOX_COMMIT"], p["ICMPENGINE_COMMIT"], p["MIX"],
 	}
 }
 

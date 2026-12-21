@@ -37,6 +37,17 @@ func isDead(i, deadPct int) bool {
 type Target struct {
 	Addr string
 	Dead bool
+	Band int // band of a mix, see bandOf
+}
+
+// bandOf returns the band of an address in a mix: its last three bits. The
+// responder sorts replies into bands by the same rule.
+func bandOf(a netip.Addr) int {
+	b := a.AsSlice()
+	if len(b) == 0 {
+		return 0
+	}
+	return int(b[len(b)-1]) & (mixBands - 1)
 }
 
 // buildTargets returns n targets, deadPct percent of them from the dead
@@ -62,7 +73,7 @@ func buildTargets(live, dead netip.Prefix, n, deadPct int) ([]Target, error) {
 			return nil, err
 		}
 		*idx++
-		out = append(out, Target{Addr: a.String(), Dead: isD})
+		out = append(out, Target{Addr: a.String(), Dead: isD, Band: bandOf(a)})
 	}
 	return out, nil
 }

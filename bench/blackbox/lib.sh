@@ -43,6 +43,46 @@ on() {
   ssh -o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=15 "root@$host" "$@"
 }
 
+# Packets a netem qdisc may hold. Far more than any row queues, so that
+# netem never drops for lack of room.
+NETEM_LIMIT="${NETEM_LIMIT:-100000}"
+
+# A mix gives each target one of several RTT bands (bbcmp matrix -mix NAME).
+# nft sorts the echo replies into bands by the last three bits of their
+# source address; a prio qdisc sends each band through its own netem.
+# Band 1:1 has no netem and takes everything else (ARP, neighbour discovery).
+
+# mix_nft MIX IF: print the nft rules. Feed them to "nft -f -".
+mix_nft() {
+  local mix="$1" dev="$2" map4="" map6="" band _rest
+  while read -r band _rest; do
+    map4+="${map4:+, }0.0.0.$band : 1:$((band + 2))"
+    map6+="${map6:+, }::$band : 1:$((band + 2))"
+  done < <("$BIN/bbcmp" matrix -mix "$mix")
+  [[ -n "$map4" ]] || die "no mix $mix"
+  cat <<EOF
+table inet bbcmp
+delete table inet bbcmp
+table inet bbcmp {
+  chain replies {
+    type filter hook postrouting priority filter; policy accept;
+    oifname "$dev" icmp type echo-reply meta priority set ip saddr & 0.0.0.7 map { $map4 }
+    oifname "$dev" icmpv6 type echo-reply meta priority set ip6 saddr & ::7 map { $map6 }
+  }
+}
+EOF
+}
+
+# mix_tc MIX IF: print the tc commands. Feed them to a shell.
+mix_tc() {
+  local mix="$1" dev="$2" band delay jitter loss
+  echo "tc qdisc replace dev $dev root handle 1: prio bands 9 priomap 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0"
+  while read -r band delay jitter loss; do
+    echo "tc qdisc add dev $dev parent 1:$((band + 2)) handle $((band + 2))0: netem limit $NETEM_LIMIT" \
+      "delay ${delay}ms ${jitter}ms distribution normal loss ${loss}%"
+  done < <("$BIN/bbcmp" matrix -mix "$mix")
+}
+
 # snapshot HOST: print the state the tests may change, in a stable form.
 # Only the test links and lo: the management interface has DHCP and router
 # advertisement state that changes by itself.
@@ -56,6 +96,7 @@ snapshot() {
     echo "## local";       ip route show table local | grep -v eno1 | sort || true
     echo "## local6";      ip -6 route show table local | grep -v eno1 | sort || true
     echo "## qdisc";       tc qdisc show | grep enp1
+    echo "## nft";         nft list tables | sort
     echo "## sysctl";      sysctl net.ipv4.ping_group_range net.core.rmem_max net.core.rmem_default net.core.netdev_max_backlog
     echo "## isolated";    cat /sys/devices/system/cpu/isolated
     echo "## units";       systemctl list-units --no-legend "bbcmp-*" | awk "{print \$1}"
@@ -100,6 +141,7 @@ reset_run() {
     systemctl stop bbcmp-collect 2>/dev/null || true
     systemctl reset-failed 'bbcmp-*' 2>/dev/null || true
     tc qdisc del dev $RESPONDER_IF root 2>/dev/null || true
+    nft delete table inet bbcmp 2>/dev/null || true
   " || true
   on "$DRIVER" "pkill -x bbcmp 2>/dev/null || true" || true
 }

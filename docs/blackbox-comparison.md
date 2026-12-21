@@ -139,7 +139,25 @@ ip -6 route add fd21:21::/64 via fd10:10:12::2
   the whole timeout.
 - **Delay, jitter and loss:** `tc qdisc add dev enp1s0f0np0 root netem …` on
   hp2, on the replies. This replaces the `mq`/`fq_codel` qdisc there; teardown
-  puts it back.
+  puts it back. Every `netem` has `limit 100000` packets, far more than any
+  row queues, so `netem` never drops for lack of room.
+- **Internet mix:** targets on the internet are 20–200 ms away, with jitter
+  and some loss, and not all at one distance. The mix gives each target one of
+  8 bands by the last three bits of its address, so every row size has all
+  bands in equal shares:
+
+  | band | 0 | 1 | 2 | 3 | 4 | 5 | 6 | 7 |
+  |---|---|---|---|---|---|---|---|---|
+  | delay, ms | 20 | 40 | 60 | 80 | 100 | 130 | 160 | 200 |
+  | jitter, ms (15 %, normal distribution, one standard deviation) | 3 | 6 | 9 | 12 | 15 | 19 | 24 | 30 |
+  | loss, % | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 |
+
+  On hp2, an `nft` rule in table `inet bbcmp` (hook `postrouting`) sets the
+  priority of each echo reply from its source address, `ip saddr & 0.0.0.7`
+  and `ip6 saddr & ::7`. A `prio` qdisc with 9 bands reads that priority and
+  has one `netem` per band; its first band has no `netem` and takes
+  everything else (ARP, neighbour discovery). `prio` has no rate limit. Loss
+  is on the replies only, so 2 % of probes fail, each after the full timeout.
 
 The smoke test confirmed that a `local` route answers echo for the range, for
 both families.
@@ -194,6 +212,9 @@ otherwise.
 | I1 | slow scrape | 60 s interval, 65k targets | same success as T6 at a quarter of the CPU |
 | R1 | short RTT | 20 ms delay | reported RTT within 1 ms of 20 ms |
 | R2 | long RTT with jitter | 200 ms ± 50 ms, target sweep | up to about 900 probes open at once; N-R starts to fail, N-U and E do not |
+| N1 | internet mix | 8 bands of 20–200 ms, 15 % jitter, 2 % loss; 1k, 10k, 65k targets | 98 % success; at 65k about 900 probes open from loss and 440 from RTT |
+| N2 | internet mix with dead targets | as N1, 10 % dead, 65k targets | 98 % success of the live targets; about 5,700 probes open at once |
+| N3 | internet mix, IPv6 | as N1, 10k targets | same as N1-10k |
 | L1 | light loss | 1 % loss | about 1 % of probes fail, each after the full timeout |
 | L2 | heavy loss | 10 % loss | about 10 % fail; live probes unaffected |
 | D1 | some dead targets | 10 % dead, 65k targets | about 4,400 probes open at once; N-U near 4,400 sockets, E unchanged |

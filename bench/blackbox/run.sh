@@ -19,7 +19,7 @@ MEASURE_S="${MEASURE_S:-120}"
 GUARD_AVAIL_MB="${GUARD_AVAIL_MB:-8192}"
 OUT_ROOT="${OUT_ROOT:-$HERE/results/$(date +%F)}"
 
-# Sets ROW, TARGETS, INTERVAL_S, FAMILY, DELAY_MS, JITTER_MS, LOSS_PCT,
+# Sets ROW, TARGETS, INTERVAL_S, FAMILY, MIX, DELAY_MS, JITTER_MS, LOSS_PCT,
 # DEAD_PCT, PAYLOAD, DONT_FRAGMENT, CPUS, NOFILE, TIMEOUT_S.
 row_env="$("$BIN/bbcmp" matrix -row "$ROW_ID")"
 eval "$row_env"
@@ -65,11 +65,14 @@ prof_env=""
 
 trap reset_run EXIT
 reset_run
-log "run $ROW_ID $VARIANT $RUN: $TARGETS targets every $INTERVAL_S s, $DEAD_PCT % dead, delay $DELAY_MS ms, $CPUS CPUs"
+log "run $ROW_ID $VARIANT $RUN: $TARGETS targets every $INTERVAL_S s, $DEAD_PCT % dead, delay $DELAY_MS ms${MIX:+, mix $MIX}, $CPUS CPUs"
 
 # Responder: delay, jitter and loss on the replies.
-if (( DELAY_MS > 0 )) || [[ "$LOSS_PCT" != 0 ]]; then
-  netem="limit 200000"
+if [[ -n "$MIX" ]]; then
+  mix_nft "$MIX" "$RESPONDER_IF" | on "$RESPONDER" "nft -f -"
+  mix_tc "$MIX" "$RESPONDER_IF" | on "$RESPONDER" "sh -e"
+elif (( DELAY_MS > 0 )) || [[ "$LOSS_PCT" != 0 ]]; then
+  netem="limit $NETEM_LIMIT"
   (( DELAY_MS > 0 ))        && netem+=" delay ${DELAY_MS}ms"
   (( JITTER_MS > 0 ))       && netem+=" ${JITTER_MS}ms"
   [[ "$LOSS_PCT" != 0 ]]    && netem+=" loss ${LOSS_PCT}%"
@@ -134,6 +137,8 @@ on "$EXPORTER" "
   systemctl stop bbcmp-collect
 "
 on "$RESPONDER" "systemctl stop bbcmp-collect"
+# Queue counters of the responder: shows netem drops and that no queue filled.
+on "$RESPONDER" "tc -s qdisc show dev $RESPONDER_IF" > "$out/qdisc-hp2.txt" || true
 fetch() { rsync -a -e "ssh -o BatchMode=yes" "root@$1:$REMOTE_DIR/$2" "$out/$3"; }
 fetch "$EXPORTER" collect.jsonl collect-hp1.jsonl
 fetch "$RESPONDER" collect.jsonl collect-hp2.jsonl

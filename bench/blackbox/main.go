@@ -153,8 +153,17 @@ func cmdMatrix(args []string) error {
 	var (
 		row = fs.String("row", "", "print this row as shell assignments; empty for the whole matrix")
 		ids = fs.Bool("ids", false, "print only the row ids")
+		mix = fs.String("mix", "", "print the bands of this mix: band, delay ms, jitter ms, loss %")
 	)
 	_ = fs.Parse(args)
+	if *mix != "" {
+		bands, ok := FindMix(*mix)
+		if !ok {
+			return fmt.Errorf("no mix %q", *mix)
+		}
+		WriteMix(os.Stdout, bands)
+		return nil
+	}
 	if *row != "" {
 		r, ok := FindRow(*row)
 		if !ok {

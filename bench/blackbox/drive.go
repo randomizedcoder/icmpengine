@@ -84,6 +84,25 @@ type Summary struct {
 	RTTP99MS float64 `json:"rtt_p99_ms"`
 
 	DeadDurP50S float64 `json:"dead_probe_duration_p50_s"` // probe_duration_seconds of dead targets
+
+	Bands []BandSummary `json:"bands"` // live targets by band of a mix, see bandOf
+}
+
+// BandSummary is the outcome for the live targets of one band.
+type BandSummary struct {
+	Band     int     `json:"band"`
+	Requests int     `json:"requests"`
+	Success  int     `json:"success"`
+	RTTP50MS float64 `json:"rtt_p50_ms"`
+	RTTP99MS float64 `json:"rtt_p99_ms"`
+}
+
+// SuccessPct is the share of the band's probes that succeeded.
+func (b BandSummary) SuccessPct() float64 {
+	if b.Requests == 0 {
+		return 0
+	}
+	return 100 * float64(b.Success) / float64(b.Requests)
 }
 
 // LiveSuccessPct is the share of live-target probes that succeeded.
@@ -233,8 +252,15 @@ type aggregator struct {
 	live     []float64
 	rtt      []float64 // ms
 	deadDur  []float64 // s
+	bands    [mixBands]bandAgg
 	maxLate  time.Duration
 	wroteHdr bool
+}
+
+// bandAgg collects the results of the live targets of one band.
+type bandAgg struct {
+	requests, success int
+	rtt               []float64 // ms
 }
 
 func (a *aggregator) add(r result) {
@@ -256,10 +282,12 @@ func (a *aggregator) add(r result) {
 	}
 	s.Requests++
 	dead := a.cfg.Targets[r.target].Dead
+	band := &a.bands[a.cfg.Targets[r.target].Band&(mixBands-1)]
 	if dead {
 		s.DeadRequests++
 	} else {
 		s.LiveRequests++
+		band.requests++
 	}
 	if r.late > lateThreshold {
 		s.Late++
@@ -289,8 +317,10 @@ func (a *aggregator) add(r result) {
 	}
 	if r.success {
 		s.LiveSuccess++
+		band.success++
 		if r.hasRTT {
 			a.rtt = append(a.rtt, r.rtt*1000)
+			band.rtt = append(band.rtt, r.rtt*1000)
 		}
 	}
 }
@@ -309,5 +339,14 @@ func (a *aggregator) summary() Summary {
 	s.LiveP50MS, s.LiveP99MS, s.LiveP999MS = pctOrNone(a.live, 50), pctOrNone(a.live, 99), pctOrNone(a.live, 99.9)
 	s.RTTP50MS, s.RTTP99MS = pctOrNone(a.rtt, 50), pctOrNone(a.rtt, 99)
 	s.DeadDurP50S = pctOrNone(a.deadDur, 50)
+	s.Bands = make([]BandSummary, 0, mixBands)
+	for i := range a.bands {
+		b := &a.bands[i]
+		sort.Float64s(b.rtt)
+		s.Bands = append(s.Bands, BandSummary{
+			Band: i, Requests: b.requests, Success: b.success,
+			RTTP50MS: pctOrNone(b.rtt, 50), RTTP99MS: pctOrNone(b.rtt, 99),
+		})
+	}
 	return s
 }

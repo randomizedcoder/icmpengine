@@ -77,7 +77,20 @@ than the exporter was the limit:
 
 - more than 1 % of requests started over 10 ms behind schedule (driver too slow);
 - the responder received more echo requests than it answered;
-- the exporter or the responder was not sampled.
+- the exporter or the responder was not sampled;
+- in a mix row, the median RTT of a band is more than 10 % from its delay.
+
+## The internet mix
+
+Rows N1 to N3 give each target one of 8 RTT bands (20 to 200 ms, 15 % jitter,
+2 % loss) instead of one delay for all. `bbcmp matrix -mix internet` prints
+the bands. `mix_nft` and `mix_tc` in `lib.sh` turn them into the `nft` rules
+and the `prio` + `netem` qdiscs for the responder; `run.sh` applies them and
+`reset_run` removes them. The driver reports success and RTT per band, and
+the report marks a run invalid if the median RTT of a band is more than 10 %
+from its delay. `qdisc-hp2.txt` in the run directory has the queue counters
+after the run: drops by `netem` loss, and the backlog against the limit of
+100,000 packets (`NETEM_LIMIT`).
 
 ## Tests
 
