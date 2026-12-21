@@ -2,8 +2,8 @@
 
 A test plan for comparing the two ICMP backends of blackbox_exporter on real
 hardware, and for finding what to tune in each. **Status: first pass done**
-(2026-12-20): the core rows, without tuning. See [Results](#results). The
-other rows and the tuning work have not run.
+(2026-12-20): the core rows and the internet mix, without tuning. See
+[Results](#results). The other rows and the tuning work have not run.
 
 Everything under [Testbed](#testbed) was read from the hosts on 2026-12-19.
 
@@ -442,6 +442,43 @@ CSV: [`results.csv`](../bench/blackbox/results/2026-12-20-raw-connect/results.cs
   sockets (the kernel finds those by ICMP id) or one shared socket, as
   icmpengine has.
 - D1 costs 17 % more CPU than N-U for the same reason, at 4,400 open sockets.
+
+### Internet mix, 2026-12-20
+
+Rows N1 to N3: 8 RTT bands of 20–200 ms, 15 % jitter, 2 % loss. One build
+for all variants: `icmp-engine-backend` plus the two commits of the
+raw-socket change (`bfa58cb`, a local branch), so N-R here has connected
+sockets. Medians of 2 runs; all 34 runs valid.
+CSV: [`results.csv`](../bench/blackbox/results/2026-12-20-mix/results.csv).
+
+| row | what | N-U µs | N-R µs | E µs | RSS MB (N-U / N-R / E) | fds (N-U / N-R / E) |
+|---|---|---|---|---|---|---|
+| N1-1k | mix, 1k targets | 1039 | 994 | 988 | 42 / 42 / 38 | 68 / 65 / 37 |
+| N1-10k | mix, 10k | 757 | 773 | 769 | 90 / 88 / 65 | 438 / 443 / 233 |
+| N1-65k | mix, 65k | 678 | 713 | 683 | 359 / 360 / 202 | 2691 / 2616 / 1363 |
+| N2-65k | mix, 65k, 10 % dead | 739 | 877 | 740 | 1323 / 1719 / 670 | 10889 / 11062 / 5662 |
+| N3-10k | mix, 10k, IPv6 | 768 | 790 | 783 | 86 / 90 / 65 | 426 / 453 / 241 |
+
+- **Success is the loss rate and nothing else:** 97.9–98.1 % for every
+  variant and row, and the same in each band. No variant loses a probe of
+  its own with replies out of order and about 5,700 probes open.
+- **RTT is right in every band:** the median is within 0.5 ms of the band's
+  delay for N-U and E, for IPv4 and IPv6.
+- **CPU per probe is the same for N-U and E** (within 2 %). The longer RTT
+  costs little: N1-65k is at the level of T6.
+- **Memory and descriptors:** E needs about half of both, as in the first
+  pass. In N2-65k that is 670 MB against 1,323 MB.
+- **Raw sockets pay for the kernel's walk** over all raw sockets once many
+  are open: in N2-65k (about 5,500 sockets) N-R costs 19 % more CPU than N-U,
+  and every band's RTT reads 1.5–2.8 ms too long. Below about 1,500 open
+  sockets the difference is small (N1-65k: 5 %).
+- **The queue never filled:** `netem` dropped 2.0 % of the replies, which is
+  its loss setting, with no overlimits, and the backlog after each run was 0
+  of 100,000 packets.
+- R2-65k and D1 on N-R with the second commit (socket opened with
+  `net.Dialer`): 681 and 862 µs, against 675 and 806 µs with the first
+  commit. Same behaviour; D1 is 7 % higher, which two runs cannot tell from
+  run-to-run difference.
 
 ### What the profiles suggest, in order
 
