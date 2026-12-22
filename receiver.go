@@ -193,20 +193,17 @@ func (e *Engine) handleReply(buf []byte, hopLimit int, peer net.Addr, receiveTim
 		}
 		return
 	}
-	ch := e.successChs[ip]
 	e.mu.Unlock()
 
-	if ch != nil {
-		// ch is buffered to the ping's packet count and each sequence resolves
-		// at most once, so this never blocks. If the Ping already returned the
-		// channel is orphaned and the send is simply discarded by the GC.
-		ch <- pingSuccess{
-			Seq:      seq,
-			Send:     p.send,
-			Received: receiveTime,
-			RTT:      receiveTime.Sub(p.send),
-			HopLimit: hopLimit,
-		}
+	// The channel is buffered to the Ping's packet count and each packet
+	// resolves at most once, so this never blocks. If the Ping already
+	// returned, nobody reads it and the garbage collector takes it.
+	p.sink.success <- pingSuccess{
+		Pkt:      p.pkt,
+		Send:     p.send,
+		Received: receiveTime,
+		RTT:      receiveTime.Sub(p.send),
+		HopLimit: hopLimit,
 	}
 }
 

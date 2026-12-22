@@ -27,6 +27,14 @@ func newListExpiry() *listExpiry {
 	}
 }
 
+func (t *listExpiry) get(addr netip.Addr, seq sequence) (*pending, bool) {
+	el, ok := t.index[addr][seq]
+	if !ok {
+		return nil, false
+	}
+	return el.Value.(*pending), true
+}
+
 func (t *listExpiry) push(p *pending) {
 	if m, ok := t.index[p.addr]; ok {
 		if old, ok := m[p.seq]; ok {

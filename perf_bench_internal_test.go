@@ -3,6 +3,7 @@ package icmpengine
 import (
 	"context"
 	"fmt"
+	"net"
 	"net/netip"
 	"testing"
 	"time"
@@ -60,6 +61,28 @@ func BenchmarkSendRegister(b *testing.B) {
 				e.mu.Lock()
 				e.queue.remove(addr, sequence(i&0xff)) //nolint:gosec // masked to 8 bits
 				e.mu.Unlock()
+			}
+		})
+	}
+}
+
+// BenchmarkHandleReply measures what one echo reply costs the receiver: the
+// lookup of its ping and the hand-over to the waiting Ping. The setup (a queue
+// push and a channel receive) is measured too.
+func BenchmarkHandleReply(b *testing.B) {
+	var (
+		addr = netip.MustParseAddr("192.0.2.1")
+		peer = &net.UDPAddr{IP: net.IP{192, 0, 2, 1}}
+		now  = time.Unix(1_700_000_000, 500)
+	)
+	for _, payload := range []int{0, 56, 192} {
+		b.Run(fmt.Sprintf("payload=%d", payload), func(b *testing.B) {
+			reply := makeEchoReplyBytes(0, 0, 0, 0xabcd, 7, payload)
+			e, arm := replyEngine(b, addr, 7, true)
+			b.ReportAllocs()
+			for b.Loop() {
+				arm()
+				e.handleReply(reply, 64, peer, now, proto4, 0)
 			}
 		})
 	}

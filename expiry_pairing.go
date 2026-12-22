@@ -126,6 +126,14 @@ func (q *pairingExpiry) peek() (*pending, bool) {
 	return q.root.p, true
 }
 
+func (q *pairingExpiry) get(addr netip.Addr, seq sequence) (*pending, bool) {
+	node, ok := q.index[addr][seq]
+	if !ok {
+		return nil, false
+	}
+	return node.p, true
+}
+
 func (q *pairingExpiry) remove(addr netip.Addr, seq sequence) (*pending, bool) {
 	m, ok := q.index[addr]
 	if !ok {

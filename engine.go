@@ -43,8 +43,11 @@ var (
 	// ErrCountRange is returned by Ping when count is outside [0, 65535]
 	// (ICMP sequence numbers are 16 bits).
 	ErrCountRange = errors.New("icmpengine: count out of range [0,65535]")
-	// ErrDuplicatePing is returned by Ping when another Ping to the same
-	// address is already in flight on this engine.
+	// ErrDuplicatePing was returned by Ping when another Ping to the same
+	// address was already in flight on this engine.
+	//
+	// Deprecated: Pings to one address may now run at the same time, so
+	// this error is no longer returned.
 	ErrDuplicatePing = errors.New("icmpengine: address already being pinged")
 	// ErrInvalidAddr is returned by Ping when the destination address is not
 	// a valid IPv4 or IPv6 address.
@@ -253,8 +256,9 @@ type Engine struct {
 	expirerRun  bool
 	sockets     map[protocol]*icmp.PacketConn
 	queue       expiryTracker
-	successChs  map[netip.Addr]chan pingSuccess
-	failedChs   map[netip.Addr]chan pingFailed
+	// active counts the Pings in flight per address. The tracker forgets an
+	// address when its last Ping ends.
+	active map[netip.Addr]int
 	// available holds the families usable by Ping: those whose socket opened
 	// at Start (or every enabled family in fake-success mode).
 	available map[protocol]bool
@@ -334,8 +338,7 @@ func New(opts ...Option) (*Engine, error) {
 		pid:          os.Getpid() & 0xffff,
 		sockets:      make(map[protocol]*icmp.PacketConn),
 		queue:        newExpiryTracker(c.backend),
-		successChs:   make(map[netip.Addr]chan pingSuccess),
-		failedChs:    make(map[netip.Addr]chan pingFailed),
+		active:       make(map[netip.Addr]int),
 		available:    make(map[protocol]bool),
 	}
 	return e, nil

@@ -15,10 +15,13 @@ import (
 // The index field is used only by the container/heap backend (heapExpiry); the
 // other backends ignore it.
 type pending struct {
-	addr     netip.Addr
-	send     time.Time
-	expiry   time.Time
+	addr   netip.Addr
+	send   time.Time
+	expiry time.Time
+	// sink is where the Ping that sent this packet takes its result.
+	sink     *pingSink
 	index    int // heap-only: position in the heap, -1 once removed
+	pkt      int // index of the packet within its Ping
 	seq      sequence
 	fakeDrop bool
 }
@@ -31,6 +34,8 @@ type expiryTracker interface {
 	push(p *pending)
 	// peek returns the entry with the soonest expiry without removing it.
 	peek() (*pending, bool)
+	// get returns the entry for (addr, seq) without removing it.
+	get(addr netip.Addr, seq sequence) (*pending, bool)
 	// remove deletes and returns the entry for (addr, seq) if present. The
 	// address stays known to the tracker, so that the next push for it reuses
 	// its bookkeeping instead of allocating it again.

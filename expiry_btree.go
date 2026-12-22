@@ -57,6 +57,14 @@ func (t *btreeExpiry) peek() (*pending, bool) {
 	return t.tree.Min()
 }
 
+func (t *btreeExpiry) get(addr netip.Addr, seq sequence) (*pending, bool) {
+	p, ok := t.index[addr][seq]
+	if !ok {
+		return nil, false
+	}
+	return p, true
+}
+
 func (t *btreeExpiry) remove(addr netip.Addr, seq sequence) (*pending, bool) {
 	m, ok := t.index[addr]
 	if !ok {

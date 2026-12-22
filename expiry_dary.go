@@ -100,6 +100,14 @@ func (q *daryExpiry) peek() (*pending, bool) {
 	return q.h[0], true
 }
 
+func (q *daryExpiry) get(addr netip.Addr, seq sequence) (*pending, bool) {
+	p, ok := q.index[addr][seq]
+	if !ok {
+		return nil, false
+	}
+	return p, true
+}
+
 func (q *daryExpiry) remove(addr netip.Addr, seq sequence) (*pending, bool) {
 	m, ok := q.index[addr]
 	if !ok {

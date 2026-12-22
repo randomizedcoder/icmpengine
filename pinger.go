@@ -56,9 +56,19 @@ type Result struct {
 	Duration time.Duration
 }
 
+// pingSink is where one Ping takes the results of its packets. Each pending
+// entry points at the sink of the Ping that sent it, so that several Pings to
+// one address can be in flight at once. Both channels are buffered to the
+// Ping's packet count and a packet resolves at most once, so a send to them
+// never blocks.
+type pingSink struct {
+	success chan pingSuccess
+	failed  chan pingFailed
+}
+
 // pingSuccess is passed from a receiver (or the fake-success expirer) to a Ping.
 type pingSuccess struct {
-	Seq      sequence
+	Pkt      int // index of the packet within the Ping
 	Send     time.Time
 	Received time.Time
 	RTT      time.Duration
@@ -68,7 +78,7 @@ type pingSuccess struct {
 // pingFailed is passed to a Ping when a packet fails: from the expirer on
 // timeout (Err nil), or from the receiver on an ICMP error (Err set).
 type pingFailed struct {
-	Seq  sequence
+	Pkt  int // index of the packet within the Ping
 	Send time.Time
 	Err  *ICMPError
 }
@@ -149,28 +159,31 @@ func (e *Engine) Ping(ctx context.Context, addr netip.Addr, count int, interval 
 	// not create a context, so contextcheck's warning does not apply here.
 	defer context.AfterFunc(e.ctx, cancel)() //nolint:contextcheck
 
-	socket, successCh, failedCh, cleanup, err := e.registerPing(addr, proto, count)
-	if err != nil {
-		return Result{}, err
-	}
-	defer cleanup()
-
 	// Everything the packets share is built once, so that sending one
 	// allocates nothing: the destination, the wire bytes (patched per sequence)
 	// and the expiry-queue entries.
 	ps := pingSend{
 		addr:    addr,
 		proto:   proto,
-		socket:  socket,
-		base:    e.reserveSeqBlock(count),
 		timeout: timeout,
 		pending: make([]pending, count),
+		sink: pingSink{
+			// Buffered to count so receiver/expirer never block sending results.
+			success: make(chan pingSuccess, count),
+			failed:  make(chan pingFailed, count),
+		},
 	}
+	socket, err := e.registerPing(addr, proto)
+	if err != nil {
+		return Result{}, err
+	}
+	defer e.finishPing(&ps)
+	ps.socket = socket
+	ps.base = e.reserveSeqBlock(count)
 	if !e.fakeSuccess {
 		ps.dst = &net.UDPAddr{IP: net.IP(addr.AsSlice())}
 		ps.pkt = newEchoPacket(e.pid, proto, pc.payloadSize)
 	}
-	base := ps.base
 	var pace sleepTimer // one timer for all of this Ping's intervals
 	defer pace.stop()
 	result := Result{IP: addr, RTTs: make([]time.Duration, 0, count), HopLimits: make([]int, 0, count)}
@@ -196,10 +209,10 @@ func (e *Engine) Ping(ctx context.Context, addr netip.Addr, count int, interval 
 		case sendOK:
 			// Wait for this packet to resolve (reply, timeout, or cancellation).
 			select {
-			case ps := <-successCh:
-				recordSuccess(&result, &st, ps.RTT, ps.HopLimit, seqIndex(base, ps.Seq) != i)
-			case pf := <-failedCh:
-				recordFailure(&result, pf.Err, seqIndex(base, pf.Seq))
+			case ok := <-ps.sink.success:
+				recordSuccess(&result, &st, ok.RTT, ok.HopLimit, ok.Pkt != i)
+			case pf := <-ps.sink.failed:
+				recordFailure(&result, pf.Err, pf.Pkt)
 			case <-pctx.Done():
 				canceled = true
 			}
@@ -224,41 +237,49 @@ func (e *Engine) Ping(ctx context.Context, addr netip.Addr, count int, interval 
 	return result, nil
 }
 
-// registerPing wires up the per-address result channels and marks the ping
-// active. The returned cleanup must be deferred by the caller.
-func (e *Engine) registerPing(addr netip.Addr, proto protocol, count int) (socket *icmp.PacketConn, successCh chan pingSuccess, failedCh chan pingFailed, cleanup func(), err error) {
-	// Buffered to count so receiver/expirer never block sending results.
-	successCh = make(chan pingSuccess, count)
-	failedCh = make(chan pingFailed, count)
-
+// registerPing checks that addr can be pinged and counts the Ping as active.
+// A Ping that registered must end with finishPing.
+func (e *Engine) registerPing(addr netip.Addr, proto protocol) (*icmp.PacketConn, error) {
 	e.mu.Lock()
+	defer e.mu.Unlock()
 	if e.ctx.Err() != nil {
-		e.mu.Unlock()
-		return nil, nil, nil, nil, ErrNotStarted
+		return nil, ErrNotStarted
 	}
 	if !e.available[proto] {
-		e.mu.Unlock()
-		return nil, nil, nil, nil, fmt.Errorf("%w: %s", ErrFamilyUnavailable, addr)
+		return nil, fmt.Errorf("%w: %s", ErrFamilyUnavailable, addr)
 	}
-	if _, dup := e.successChs[addr]; dup {
-		e.mu.Unlock()
-		return nil, nil, nil, nil, fmt.Errorf("%w: %s", ErrDuplicatePing, addr)
-	}
-	socket = e.sockets[proto]
-	e.successChs[addr] = successCh
-	e.failedChs[addr] = failedCh
+	e.active[addr]++
 	e.pingersWG.Add(1)
-	e.mu.Unlock()
+	return e.sockets[proto], nil
+}
 
-	cleanup = func() {
-		e.mu.Lock()
-		delete(e.successChs, addr)
-		delete(e.failedChs, addr)
-		e.queue.deleteAddr(addr)
-		e.mu.Unlock()
-		e.pingersWG.Done()
+// finishPing removes what is left of a Ping from the tracker: the packets it
+// sent that are still outstanding, and the address itself if no other Ping to
+// it is in flight.
+func (e *Engine) finishPing(ps *pingSend) {
+	e.mu.Lock()
+	for i := range ps.pending[:ps.sent] {
+		e.removeOwned(&ps.pending[i])
 	}
-	return socket, successCh, failedCh, cleanup, nil
+	if e.active[ps.addr]--; e.active[ps.addr] <= 0 {
+		delete(e.active, ps.addr)
+		e.queue.deleteAddr(ps.addr)
+	}
+	e.mu.Unlock()
+	e.pingersWG.Done()
+}
+
+// removeOwned removes p from the tracker if p itself is the entry there for
+// its (addr, seq), and reports whether it did. Sequence numbers wrap, so the
+// entry found by key can belong to another Ping to the same address; a caller
+// that holds a *pending from earlier must not remove that one. Callers hold
+// e.mu.
+func (e *Engine) removeOwned(p *pending) bool {
+	if q, ok := e.queue.get(p.addr, p.seq); !ok || q != p {
+		return false
+	}
+	e.queue.remove(p.addr, p.seq)
+	return true
 }
 
 // reserveSeqBlock reserves count consecutive ICMP sequence numbers (wrapping at
@@ -270,9 +291,26 @@ func (e *Engine) reserveSeqBlock(count int) sequence {
 	return sequence(e.seqNext.Add(n) - n)
 }
 
-// seqIndex returns the packet index within a Ping for wire sequence seq, given
-// the Ping's first sequence number base (wrap-around safe).
-func seqIndex(base, seq sequence) int { return int(seq - base) }
+// seqRetries is how many other sequence numbers sendPacket tries when the one
+// it would use is still outstanding for the same address. That takes 65,536
+// sequence numbers handed out while one packet waits, so it is rare, and the
+// next number is almost always free.
+const seqRetries = 8
+
+// freeSeq returns seq, or another sequence number if another Ping has a packet
+// with seq outstanding for addr: the tracker holds one entry per (addr, seq),
+// and a second one would replace the first. It reports false if every try was
+// taken. Callers hold e.mu.
+func (e *Engine) freeSeq(addr netip.Addr, seq sequence) (sequence, bool) {
+	for range seqRetries {
+		if _, taken := e.queue.get(addr, seq); !taken {
+			return seq, true
+		}
+		seq = e.reserveSeqBlock(1)
+	}
+	_, taken := e.queue.get(addr, seq)
+	return seq, !taken
+}
 
 // sendStatus is the outcome of sendPacket.
 type sendStatus uint8
@@ -338,8 +376,10 @@ type pingSend struct {
 	dst     *net.UDPAddr  // nil in fake-success mode
 	pkt     echoPacket    // unset in fake-success mode
 	pending []pending     // one expiry-queue entry per packet, indexed like the packets
+	sink    pingSink      // where this Ping's results arrive
 	timeout time.Duration // per packet
-	base    sequence      // wire sequence of packet 0
+	sent    int           // packets registered so far: pending[:sent] are in use
+	base    sequence      // wire sequence of packet 0, unless that one was taken
 	proto   protocol
 }
 
@@ -370,17 +410,23 @@ func (e *Engine) sendPacket(ps *pingSend, i int, drop bool) (sendStatus, *ICMPEr
 		e.mu.Unlock()
 		return sendStopped, nil, nil
 	}
+	seq, free := e.freeSeq(addr, seq)
+	if !free {
+		e.mu.Unlock()
+		return sendFailed, &ICMPError{Kind: LocalError, Errno: syscall.EADDRINUSE}, nil
+	}
 	send := time.Now()
 	// Each packet has its own entry, and a sequence is sent once, so the entry
 	// is not in the queue (or in the expirer's hands) from an earlier packet.
 	p := &ps.pending[i]
-	*p = pending{addr: addr, seq: seq, send: send, expiry: send.Add(timeout), fakeDrop: drop}
+	*p = pending{addr: addr, seq: seq, send: send, expiry: send.Add(timeout), fakeDrop: drop, sink: &ps.sink, pkt: i}
+	ps.sent = i + 1
 	e.queue.push(p)
 	e.ensureExpirer()
 	e.mu.Unlock()
 
 	if simulateSuccess {
-		e.scheduleFakeSuccess(addr, seq, send, simRTT)
+		e.scheduleFakeSuccess(p, simRTT)
 	}
 
 	if !e.fakeSuccess && !drop {
@@ -391,8 +437,13 @@ func (e *Engine) sendPacket(ps *pingSend, i int, drop bool) (sendStatus, *ICMPEr
 		}
 		if werr != nil {
 			e.mu.Lock()
-			e.queue.remove(addr, seq)
+			owned := e.removeOwned(p)
 			e.mu.Unlock()
+			if !owned {
+				// Already resolved (an ICMP error about it, or its timeout):
+				// the Ping takes that result.
+				return sendOK, nil, nil
+			}
 			if isPacketSendErr(werr) {
 				if e.debugOn() {
 					e.logger.Debug("echo request rejected by kernel", "addr", addr, "seq", seq, "err", werr)
@@ -432,18 +483,17 @@ func (e *Engine) localSendError(proto protocol, socket *icmp.PacketConn, addr ne
 }
 
 // scheduleFakeSuccess (test-only, responder path) delivers a simulated success
-// after rtt of fake time, removing the pending so the expirer will not also
-// time it out. If the ping has already finished the send is dropped.
-func (e *Engine) scheduleFakeSuccess(addr netip.Addr, seq sequence, send time.Time, rtt time.Duration) {
+// for p after rtt of fake time, removing it so the expirer will not also time
+// it out. If p has resolved by then, nothing is delivered.
+func (e *Engine) scheduleFakeSuccess(p *pending, rtt time.Duration) {
 	time.AfterFunc(rtt, func() {
 		e.mu.Lock()
-		_, ok := e.queue.remove(addr, seq)
-		ch := e.successChs[addr]
+		ok := e.removeOwned(p)
 		e.mu.Unlock()
-		if !ok || ch == nil {
+		if !ok {
 			return
 		}
-		ch <- pingSuccess{Seq: seq, Send: send, Received: send.Add(rtt), RTT: rtt, HopLimit: -1}
+		p.sink.success <- pingSuccess{Pkt: p.pkt, Send: p.send, Received: p.send.Add(rtt), RTT: rtt, HopLimit: -1}
 	})
 }
 
