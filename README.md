@@ -8,6 +8,7 @@ Key features:
 - One IPv4 socket and one IPv6 socket shared by every target; replies are matched to requests across many destinations concurrently.
 - Concurrency is across `Ping` calls: each `Ping` is sequential (send, wait for the reply or its timeout, sleep the interval, send the next), while many `Ping`s run at once (see `PingAll`), to different hosts or to the same one. Outstanding packets from all of them are tracked centrally.
 - Sequence numbers are reserved engine-wide per `Ping`, so a late reply to an earlier, timed-out `Ping` is never counted as a reply to a later one.
+- A reply is accepted only if it matches its echo request: type, length, payload, and a random 64-bit nonce in the payload (see [Reply verification](#reply-verification)).
 - `Result` reports min/mean/max/stddev and the RTT of every received reply (lost packets are counted in `Failures`, not as zero RTTs).
 - A single expiry timer tracks the soonest-expiring outstanding ping using [container/heap](https://pkg.go.dev/container/heap) (a typed priority queue). Timeouts are per-ping, so one engine can mix a 10ms LAN host and an hours-away link (see `PingTimeout`).
 - Built to embed: `context.Context` cancellation, functional-options construction, errors returned instead of `log.Fatal`, and standard-library [log/slog](https://pkg.go.dev/log/slog) logging (pass `nil` for none — no logging dependency).
@@ -124,6 +125,31 @@ identically for IPv4 and IPv6:
 ```go
 res, _ := eng.Ping(ctx, addr, 5, time.Second, icmpengine.PayloadSize(56))
 ```
+
+#### Reply verification
+
+A datagram from the pinged address with an outstanding sequence number is only
+taken as the reply if it also is an echo reply with code 0, has the length of
+the request, and returns its payload. Anything else is ignored, counted in
+`Engine.RejectedReplies()`, and leaves the request waiting for the real reply
+or its timeout.
+
+With a payload of 8 bytes or more, the first 8 bytes are a random nonce, new
+for every packet; the rest is the `0x00..0xff` pattern `ping` uses. Someone who
+cannot see the request cannot answer it, so a forged reply cannot make a dead
+host look alive. **Use `PayloadSize(8)` or more where that matters.** With a
+smaller payload (the default is 0) there is no room for the nonce, and a forged
+reply needs only the address, the sequence number (which starts at a random
+value) and, on Linux, the socket's ICMP identifier.
+
+Notes:
+
+- Replies are read up to 200 bytes, so a longer payload is compared that far.
+- A host that changes or shortens the echo payload now counts as not answering.
+- An ICMP error (unreachable, time exceeded, ...) that quotes the request's
+  nonce must quote the right one. Routers may quote only the header; such an
+  error is accepted on address and sequence number, so a forged error can fail
+  a probe early but never pass one.
 
 **DSCP** is an engine-level option. `WithDSCP(v)` marks every echo request with
 the 6-bit DiffServ code point `v` (`0..63`), written into the IPv4 ToS / IPv6

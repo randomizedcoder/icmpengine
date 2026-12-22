@@ -82,7 +82,12 @@ type icmpErrorEvent struct {
 	dst    netip.Addr // original destination of the echo request
 	seq    sequence   // wire sequence of the echo request (valid if hasSeq)
 	hasSeq bool       // local errors carry no packet, hence no sequence
-	err    ICMPError  // Seq is filled in by the Ping that owns the packet
+	// nonce is the first nonceLen payload bytes of the echo request, if the
+	// error quoted that much of it (hasNonce). A router may quote only the
+	// header.
+	nonce    uint64
+	hasNonce bool
+	err      ICMPError // Seq is filled in by the Ping that owns the packet
 }
 
 // handleICMPError resolves the outstanding echo request an ICMP error refers
@@ -97,7 +102,7 @@ func (e *Engine) handleICMPError(ev icmpErrorEvent) {
 		return
 	}
 	e.mu.Lock()
-	p, ok := e.queue.remove(ev.dst, ev.seq)
+	p, ok := e.queue.get(ev.dst, ev.seq)
 	if !ok {
 		e.mu.Unlock()
 		if e.debugOn() {
@@ -105,6 +110,18 @@ func (e *Engine) handleICMPError(ev icmpErrorEvent) {
 		}
 		return
 	}
+	// An error that quotes the nonce must quote the right one. One that
+	// quotes less is taken on its address and sequence, as it cannot be
+	// checked further.
+	if ev.hasNonce && p.hasNonce && ev.nonce != p.nonce {
+		e.mu.Unlock()
+		e.rejected.Add(1)
+		if e.debugOn() {
+			e.logger.Debug("icmp error does not match its echo request", "dst", ev.dst, "seq", ev.seq, "kind", ev.err.Kind)
+		}
+		return
+	}
+	e.queue.remove(ev.dst, ev.seq)
 	e.mu.Unlock()
 
 	ie := ev.err

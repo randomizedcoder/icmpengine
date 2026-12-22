@@ -2,29 +2,49 @@ package icmpengine
 
 import "encoding/binary"
 
-// ICMP echo request types (RFC 792, RFC 4443).
+// ICMP echo types (RFC 792, RFC 4443).
 const (
 	icmpTypeEchoRequest4 = 8
 	icmpTypeEchoRequest6 = 128
+	icmpTypeEchoReply4   = 0
+	icmpTypeEchoReply6   = 129
 )
 
+// nonceLen is the length of the random value that starts the payload of an
+// echo request whose payload has room for it. The reply must return it, which
+// someone who does not see the request cannot do.
+const nonceLen = 8
+
+// echoPattern is the payload of an echo request, as far as a reply is read:
+// the repeating 0x00..0xff pattern iputils ping uses. With a nonce, the first
+// nonceLen bytes carry that instead.
+var echoPattern = func() (p [receiveBufferMax]byte) {
+	for i := range p {
+		p[i] = byte(i)
+	}
+	return p
+}()
+
 // echoPacket is the wire form of one Ping's echo requests. Its packets differ
-// only in their sequence number, so the buffer is built once and each packet
-// patches the sequence (and, for IPv4, the checksum) in place: sending
-// allocates nothing. The buffer is reused by every withSeq call, so it belongs
+// only in their sequence number and nonce, so the buffer is built once and each
+// packet patches those (and, for IPv4, the checksum) in place: sending
+// allocates nothing. The buffer is reused by every call of wire, so it belongs
 // to one goroutine and each packet must be written before the next is built.
 type echoPacket struct {
 	buf []byte
 	// sum is the folded ones' complement sum of the IPv4 packet with the
-	// sequence and checksum fields zero. Unused for IPv6, whose checksum the
-	// kernel fills in (it covers a pseudo-header only the kernel knows).
+	// sequence, checksum and nonce fields zero. Unused for IPv6, whose
+	// checksum the kernel fills in (it covers a pseudo-header only the kernel
+	// knows).
 	sum uint32
 	v4  bool
+	// nonce reports that the payload starts with a nonce: it has room for one.
+	nonce bool
 }
 
 // newEchoPacket builds the echo request for proto with the given identifier
 // and payloadSize data bytes: the repeating 0x00..0xff pattern iputils ping
-// uses.
+// uses, after nonceLen bytes left for the nonce if the payload has room.
 func newEchoPacket(id int, proto protocol, payloadSize int) echoPacket {
 	buf := make([]byte, echoHeaderLen+payloadSize)
 	if len(buf) < echoHeaderLen {
@@ -39,15 +59,19 @@ func newEchoPacket(id int, proto protocol, payloadSize int) echoPacket {
 	for i := range data {
 		data[i] = byte(i)
 	}
-	p := echoPacket{buf: buf, v4: proto == proto4}
+	p := echoPacket{buf: buf, v4: proto == proto4, nonce: len(data) >= nonceLen}
+	if p.nonce {
+		clear(data[:nonceLen])
+	}
 	if p.v4 {
 		p.sum = foldSum(onesSum(buf))
 	}
 	return p
 }
 
-// withSeq returns the packet for wire sequence seq. The slice is the packet's
-// own buffer: it is valid until the next withSeq call.
+// withSeq returns the packet for wire sequence seq, for a packet without a
+// nonce. The slice is the packet's own buffer: it is valid until the next
+// withSeq or withNonce call.
 func (p *echoPacket) withSeq(seq sequence) []byte {
 	b := p.buf
 	if len(b) < echoHeaderLen {
@@ -58,6 +82,32 @@ func (p *echoPacket) withSeq(seq sequence) []byte {
 		binary.BigEndian.PutUint16(b[2:4], ^uint16(foldSum(p.sum+uint32(seq)))) //nolint:gosec // foldSum's result fits 16 bits
 	}
 	return b
+}
+
+// withNonce is withSeq for a packet whose payload starts with a nonce
+// (p.nonce): it sets that too.
+func (p *echoPacket) withNonce(seq sequence, nonce uint64) []byte {
+	b := p.buf
+	if len(b) < echoHeaderLen+nonceLen {
+		return b // unreachable: p.nonce says the payload has room
+	}
+	binary.BigEndian.PutUint16(b[6:8], uint16(seq))
+	binary.BigEndian.PutUint64(b[echoHeaderLen:], nonce)
+	if p.v4 {
+		// The nonce starts at an even offset: four 16-bit words.
+		sum := p.sum + uint32(seq) +
+			uint32(nonce>>48) + uint32(nonce>>32&0xffff) + uint32(nonce>>16&0xffff) + uint32(nonce&0xffff)
+		binary.BigEndian.PutUint16(b[2:4], ^uint16(foldSum(sum))) //nolint:gosec // foldSum's result fits 16 bits
+	}
+	return b
+}
+
+// wire returns the packet for wire sequence seq, with nonce if it carries one.
+func (p *echoPacket) wire(seq sequence, nonce uint64) []byte {
+	if p.nonce {
+		return p.withNonce(seq, nonce)
+	}
+	return p.withSeq(seq)
 }
 
 // onesSum adds b as big-endian 16-bit words, an odd last byte padded with a

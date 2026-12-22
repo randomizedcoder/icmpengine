@@ -238,6 +238,9 @@ func parseExtendedErr(data, payload []byte, dst netip.Addr, v6 bool) (icmpErrorE
 		return icmpErrorEvent{}, err
 	}
 	ev.seq, ev.hasSeq = seq, true
+	if len(payload) >= echoHeaderLen+nonceLen {
+		ev.nonce, ev.hasNonce = binary.BigEndian.Uint64(payload[echoHeaderLen:]), true
+	}
 	return ev, nil
 }
 

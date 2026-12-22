@@ -19,11 +19,16 @@ type pending struct {
 	send   time.Time
 	expiry time.Time
 	// sink is where the Ping that sent this packet takes its result.
-	sink     *pingSink
-	index    int // heap-only: position in the heap, -1 once removed
-	pkt      int // index of the packet within its Ping
+	sink *pingSink
+	// nonce is the random value in the first 8 payload bytes of the echo
+	// request, which its reply must carry (valid if hasNonce).
+	nonce    uint64
+	index    int    // heap-only: position in the heap, -1 once removed
+	pkt      int    // index of the packet within its Ping
+	wire     uint16 // length of the echo request: header and payload
 	seq      sequence
 	fakeDrop bool
+	hasNonce bool
 }
 
 // expiryTracker stores outstanding pings ordered by expiry time. Implementations
