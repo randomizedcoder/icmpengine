@@ -38,28 +38,6 @@ func TestSequenceBlocks(t *testing.T) {
 	}
 }
 
-// TestSeqIndex maps wire sequence numbers back to packet indexes.
-func TestSeqIndex(t *testing.T) {
-	tests := []struct {
-		description string
-		base, seq   sequence
-		expected    int
-	}{
-		{"positive: first packet", 10, 10, 0},
-		{"positive: third packet", 10, 12, 2},
-		{"boundary: base 0, seq 65535", 0, 65535, 65535},
-		{"corner: wrapped sequence", 65535, 1, 2},
-		{"negative: seq before base reads as a large index (not in this ping)", 10, 9, 65535},
-	}
-	for _, tc := range tests {
-		t.Run(tc.description, func(t *testing.T) {
-			if got := seqIndex(tc.base, tc.seq); got != tc.expected {
-				t.Errorf("seqIndex(%d, %d) = %d, want %d", tc.base, tc.seq, got, tc.expected)
-			}
-		})
-	}
-}
-
 // TestSequenceBlocksConcurrent checks concurrent Pings never share sequences.
 func TestSequenceBlocksConcurrent(t *testing.T) {
 	const (

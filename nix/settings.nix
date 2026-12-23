@@ -89,7 +89,6 @@
       "ParseICMPEchoReply"
       "timeoutsInARowCalculator"
       "readErrBackoff"
-      "seqIndex"
       "sockaddrAddr"
       "(*echoPacket).withSeq"
       "foldSum"

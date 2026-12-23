@@ -105,12 +105,9 @@ func (e *Engine) handleICMPError(ev icmpErrorEvent) {
 		}
 		return
 	}
-	ch := e.failedChs[ev.dst]
 	e.mu.Unlock()
 
-	if ch != nil {
-		ie := ev.err
-		// Buffered to the ping's count and each sequence resolves once.
-		ch <- pingFailed{Seq: ev.seq, Send: p.send, Err: &ie}
-	}
+	ie := ev.err
+	// Buffered to the Ping's count and each packet resolves once.
+	p.sink.failed <- pingFailed{Pkt: p.pkt, Send: p.send, Err: &ie}
 }

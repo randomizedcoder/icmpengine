@@ -69,6 +69,14 @@ func (q *heapExpiry) peek() (*pending, bool) {
 	return q.h[0], true
 }
 
+func (q *heapExpiry) get(addr netip.Addr, seq sequence) (*pending, bool) {
+	p, ok := q.index[addr][seq]
+	if !ok {
+		return nil, false
+	}
+	return p, true
+}
+
 func (q *heapExpiry) remove(addr netip.Addr, seq sequence) (*pending, bool) {
 	m, ok := q.index[addr]
 	if !ok {

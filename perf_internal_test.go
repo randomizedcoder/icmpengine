@@ -65,22 +65,21 @@ func TestPeerAddr(t *testing.T) {
 // outstanding ping to addr (and drains the previous reply), so that every
 // handleReply call finds its ping. With resident, the address also keeps a
 // second outstanding ping, as it does in the middle of a multi-packet Ping.
-func replyEngine(t *testing.T, addr netip.Addr, seq sequence, resident bool, opts ...Option) (e *Engine, arm func()) {
+func replyEngine(t testing.TB, addr netip.Addr, seq sequence, resident bool, opts ...Option) (e *Engine, arm func()) {
 	t.Helper()
 	e, err := New(opts...)
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
-	ch := make(chan pingSuccess, 1)
-	e.successChs[addr] = ch
+	sink := &pingSink{success: make(chan pingSuccess, 1), failed: make(chan pingFailed, 1)}
 	send, expiry := time.Unix(1_700_000_000, 0), time.Unix(1_700_000_001, 0)
 	if resident {
-		e.queue.push(&pending{addr: addr, seq: seq + 1, send: send, expiry: expiry})
+		e.queue.push(&pending{addr: addr, seq: seq + 1, send: send, expiry: expiry, sink: sink})
 	}
-	p := &pending{addr: addr, seq: seq, send: send, expiry: expiry}
+	p := &pending{addr: addr, seq: seq, send: send, expiry: expiry, sink: sink}
 	return e, func() {
 		select {
-		case <-ch:
+		case <-sink.success:
 		default:
 		}
 		e.queue.push(p)

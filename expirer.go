@@ -51,17 +51,14 @@ func (e *Engine) expirer() {
 
 		if e.fakeSuccess && !p.fakeDrop {
 			e.queue.remove(p.addr, p.seq)
-			ch := e.successChs[p.addr]
 			e.mu.Unlock()
 
 			now := time.Now()
-			if ch != nil {
-				ch <- pingSuccess{Seq: p.seq, Send: p.send, Received: now, RTT: now.Sub(p.send), HopLimit: -1}
-			}
+			p.sink.success <- pingSuccess{Pkt: p.pkt, Send: p.send, Received: now, RTT: now.Sub(p.send), HopLimit: -1}
 			continue
 		}
 
-		addr, seq, expiry := p.addr, p.seq, p.expiry
+		expiry := p.expiry
 		e.mu.Unlock()
 
 		if !e.expiryTimer.sleep(e.ctx, time.Until(expiry)) {
@@ -69,17 +66,14 @@ func (e *Engine) expirer() {
 		}
 
 		e.mu.Lock()
-		expired, ok := e.queue.remove(addr, seq)
+		// By pointer: a reply may have removed p during the sleep, and another
+		// Ping may since have pushed an entry with the same address and
+		// sequence, which has not expired.
+		ok = e.removeOwned(p)
+		e.mu.Unlock()
 		if !ok {
-			// A reply already removed it: not a timeout.
-			e.mu.Unlock()
 			continue
 		}
-		ch := e.failedChs[addr]
-		e.mu.Unlock()
-
-		if ch != nil {
-			ch <- pingFailed{Seq: expired.seq, Send: expired.send}
-		}
+		p.sink.failed <- pingFailed{Pkt: p.pkt, Send: p.send}
 	}
 }

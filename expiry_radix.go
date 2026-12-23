@@ -169,6 +169,14 @@ func (q *radixExpiry) peek() (*pending, bool) {
 	return node.head.p, true
 }
 
+func (q *radixExpiry) get(addr netip.Addr, seq sequence) (*pending, bool) {
+	e, ok := q.index[addr][seq]
+	if !ok {
+		return nil, false
+	}
+	return e.p, true
+}
+
 func (q *radixExpiry) remove(addr netip.Addr, seq sequence) (*pending, bool) {
 	m, ok := q.index[addr]
 	if !ok {
