@@ -103,7 +103,7 @@ func TestStaleReplyMatching(t *testing.T) {
 				defer func() { _ = e.Close() }()
 
 				aSeq := sequence(e.seqNext.Load())
-				ra, err := e.Ping(ctx, target, 1, 0)
+				ra, err := e.Ping(ctx, target, 1, 0, PayloadSize(0))
 				if err != nil || ra.Failures != 1 {
 					t.Fatalf("Ping A: failures=%d err=%v, want 1/nil", ra.Failures, err)
 				}
@@ -116,7 +116,7 @@ func TestStaleReplyMatching(t *testing.T) {
 				bSeq := sequence(e.seqNext.Load())
 				done := make(chan Result, 1)
 				go func() {
-					r, err := e.Ping(ctx, target, tc.bCount, 0)
+					r, err := e.Ping(ctx, target, tc.bCount, 0, PayloadSize(0))
 					if err != nil {
 						t.Errorf("Ping B: %v", err)
 					}

@@ -70,10 +70,11 @@ func (e *Engine) expirer() {
 		// Ping may since have pushed an entry with the same address and
 		// sequence, which has not expired.
 		ok = e.removeOwned(p)
+		hint := p.hint // written under mu, and by nobody once p is removed
 		e.mu.Unlock()
 		if !ok {
 			continue
 		}
-		p.sink.failed <- pingFailed{Pkt: p.pkt, Send: p.send}
+		p.sink.failed <- pingFailed{Pkt: p.pkt, Send: p.send, Err: hint}
 	}
 }

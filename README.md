@@ -119,11 +119,12 @@ exercise the full range (LAN microseconds → Mars-rover hours) in fake time, so
 **Payload size** is a per-ping option. `PayloadSize(n)` appends `n` data bytes
 after the 8-byte ICMP header — the same semantics as `ping -s n` (so
 `PayloadSize(56)` yields a 64-byte ICMP message; the kernel adds the IP header).
-It defaults to 0 (a bare echo request) and accepts `0..65500`. It works
-identically for IPv4 and IPv6:
+It defaults to 56 (`DefaultPayloadSize`), as `ping` does, and accepts
+`0..65500`; 0 sends a bare echo request. It works identically for IPv4 and
+IPv6:
 
 ```go
-res, _ := eng.Ping(ctx, addr, 5, time.Second, icmpengine.PayloadSize(56))
+res, _ := eng.Ping(ctx, addr, 5, time.Second, icmpengine.PayloadSize(1400))
 ```
 
 #### Reply verification
@@ -137,65 +138,27 @@ or its timeout.
 With a payload of 8 bytes or more, the first 8 bytes are a random nonce, new
 for every packet; the rest is the `0x00..0xff` pattern `ping` uses. Someone who
 cannot see the request cannot answer it, so a forged reply cannot make a dead
-host look alive. **Use `PayloadSize(8)` or more where that matters.** With a
-smaller payload (the default is 0) there is no room for the nonce, and a forged
-reply needs only the address, the sequence number (which starts at a random
-value) and, on Linux, the socket's ICMP identifier.
+host look alive.
+
+**Keep the payload at 8 bytes or more where that matters**; the default, 56,
+is. A smaller payload has no room for the nonce. A forged reply then needs only the
+address, the sequence number and, on Linux, the socket's ICMP identifier. Any
+host the engine pings sees the identifier and the running sequence number in
+the requests it gets, so it can forge replies for another address.
 
 Notes:
 
 - Replies are read up to 200 bytes, so a longer payload is compared that far.
 - A host that changes or shortens the echo payload now counts as not answering.
-- An ICMP error (unreachable, time exceeded, ...) that quotes the request's
-  nonce must quote the right one. Routers may quote only the header; such an
-  error is accepted on address and sequence number, so a forged error can fail
-  a probe early but never pass one.
-
-**DSCP** is an engine-level option. `WithDSCP(v)` marks every echo request with
-the 6-bit DiffServ code point `v` (`0..63`), written into the IPv4 ToS / IPv6
-Traffic Class byte as `v<<2` (the low two ECN bits stay zero). It is applied
-once, at `Start`, to both the IPv4 and IPv6 socket. It is engine-wide rather
-than per-ping because the engine shares one socket per family across all
-concurrent pings, and IPv4 only exposes ToS as a persistent socket option:
-
-```go
-eng, _ := icmpengine.New(icmpengine.WithDSCP(46)) // 46 = EF (Expedited Forwarding)
-```
-
-**TTL / hop limit** is also engine-level. `WithTTL(n)` sets the outgoing IPv4
-TTL (and the equivalent IPv6 hop limit) for every echo request, applied once at
-`Start` to both sockets via `SetTTL` / `SetHopLimit`. It defaults to **64** (the
-Linux `ping` / kernel default); a value of 0 keeps the kernel default without
-setting the option, and the accepted range is `0..255`:
-
-```go
-eng, _ := icmpengine.New(icmpengine.WithTTL(1)) // e.g. TTL 1 to only reach the first hop
-```
-
-**Source address** is engine-level. `WithSource(addr)` binds the sockets so echo
-requests leave from a specific local address (useful on multi-homed hosts). The
-address applies to its own family only (an IPv4 source binds the IPv4 socket and
-leaves IPv6 on the wildcard, and vice versa); binding a non-local address makes
-`Start` fail:
-
-```go
-eng, _ := icmpengine.New(icmpengine.WithSource(netip.MustParseAddr("10.0.0.5")))
-```
-
-**Don't-Fragment** is engine-level and Linux-only. `WithDontFragment(true)` sets
-the IPv4 DF bit (and the IPv6 equivalent) with a socket option
-(`IP_MTU_DISCOVER = IP_PMTUDISC_PROBE`) — the same trick `ping -M probe` uses,
-so **no raw socket / `CAP_NET_RAW` is required**. Combined with `PayloadSize` it
-probes the path MTU. The kernel's cached path MTU is ignored, so a probe is
-judged by the path as it is now, not by a "packet too big" reply from up to ten
-minutes ago. On non-Linux platforms `Start` returns
-`ErrDontFragmentUnsupported`:
-
-```go
-eng, _ := icmpengine.New(icmpengine.WithDontFragment(true))
-res, _ := eng.Ping(ctx, addr, 1, 0, icmpengine.PayloadSize(1472)) // fails if the path MTU is smaller
-fmt.Println(res.PathMTU) // e.g. 1400, reported by the router (or the interface MTU if the probe exceeds that)
-```
+- ICMP errors (unreachable, time exceeded, ...) are checked the same way when
+  the request has a nonce:
+  - An error that quotes the nonce fails the packet at once, as before.
+  - An IPv4 error that quotes only the header, which RFC 792 allows a router,
+    cannot be checked. The packet stays outstanding, a reply still counts, and
+    the error is reported in `Result.ICMPErrors` only if the packet times out.
+    Such a packet fails at its timeout, not at once.
+  - An error that quotes another nonce, or an ICMPv6 error that quotes none,
+    is ignored and counted.
 
 ### ICMP errors and reply hop limits
 

@@ -87,6 +87,11 @@ const maxDSCP = 63
 // - 8 ICMP header = 65507); real paths fragment long before this.
 const maxPayloadSize = 65500
 
+// DefaultPayloadSize is the number of ICMP data bytes a Ping sends unless
+// PayloadSize says otherwise: 56, as ping does, which leaves room for the
+// nonce that replies are checked against.
+const DefaultPayloadSize = 56
+
 // maxTTL is the largest IPv4 TTL / IPv6 hop limit (both are 8-bit fields).
 const maxTTL = 255
 

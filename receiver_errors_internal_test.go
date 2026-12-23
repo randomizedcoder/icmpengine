@@ -201,7 +201,7 @@ func TestReceiverReadErrors(t *testing.T) {
 				done := make(chan Result, 1)
 				if tc.pingB {
 					go func() {
-						r, _ := e.Ping(ctx, target, 1, 0)
+						r, _ := e.Ping(ctx, target, 1, 0, PayloadSize(0))
 						done <- r
 					}()
 					synctest.Wait()

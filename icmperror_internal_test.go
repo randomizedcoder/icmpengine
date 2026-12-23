@@ -124,7 +124,7 @@ func TestHandleICMPError(t *testing.T) {
 				defer func() { _ = e.Close() }()
 
 				if tc.stalePing {
-					if _, err := e.Ping(ctx, target, 1, 0); err != nil {
+					if _, err := e.Ping(ctx, target, 1, 0, PayloadSize(0)); err != nil {
 						t.Fatalf("stale Ping: %v", err)
 					}
 				}
@@ -133,7 +133,7 @@ func TestHandleICMPError(t *testing.T) {
 				done := make(chan Result, 1)
 				start := time.Now()
 				go func() {
-					r, err := e.Ping(ctx, target, tc.count, 0)
+					r, err := e.Ping(ctx, target, tc.count, 0, PayloadSize(0))
 					if err != nil {
 						t.Errorf("Ping: %v", err)
 					}

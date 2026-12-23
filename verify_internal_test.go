@@ -1,6 +1,7 @@
 package icmpengine
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"net"
@@ -118,41 +119,176 @@ func TestHandleReplyRejects(t *testing.T) {
 }
 
 // TestHandleICMPErrorNonce checks an ICMP error against the nonce of the echo
-// request it quotes, when it quotes that much.
+// request it quotes. An error that quotes less than the nonce is kept as a
+// hint and the request stays outstanding.
 func TestHandleICMPErrorNonce(t *testing.T) {
-	addr := netip.MustParseAddr("192.0.2.1")
+	var (
+		v4 = netip.MustParseAddr("192.0.2.1")
+		v6 = netip.MustParseAddr("2001:db8::1")
+	)
 	type result struct {
 		failed   int
 		rejected uint64
 		left     int
+		hint     bool
 	}
 	tests := []struct {
 		description string
+		addr        netip.Addr
 		payload     int // of the echo request: a nonce from 8 bytes up
 		quoted      bool
 		nonce       uint64
 		expected    result
 	}{
-		{"positive: the quoted nonce is right", 56, true, replyNonce, result{1, 0, 0}},
-		{"negative: the quoted nonce is wrong", 56, true, replyNonce ^ 1, result{0, 1, 1}},
-		{"negative: the quoted nonce is zero", 56, true, 0, result{0, 1, 1}},
-		{"boundary: only the header is quoted", 56, false, 0, result{1, 0, 0}},
-		{"corner: the request had no nonce, whatever is quoted", 0, true, 12345, result{1, 0, 0}},
-		{"corner: the request had no nonce, header quoted", 7, false, 0, result{1, 0, 0}},
+		{"positive: the quoted nonce is right", v4, 56, true, replyNonce, result{1, 0, 0, false}},
+		{"positive: ipv6, the quoted nonce is right", v6, 56, true, replyNonce, result{1, 0, 0, false}},
+		{"negative: the quoted nonce is wrong", v4, 56, true, replyNonce ^ 1, result{0, 1, 1, false}},
+		{"negative: the quoted nonce is zero", v4, 56, true, 0, result{0, 1, 1, false}},
+		{"negative: ipv6, the quoted nonce is wrong", v6, 56, true, replyNonce ^ 1, result{0, 1, 1, false}},
+		{"boundary: ipv4, only the header is quoted: kept as a hint", v4, 56, false, 0, result{0, 0, 1, true}},
+		{"negative: ipv6, only the header is quoted", v6, 56, false, 0, result{0, 1, 1, false}},
+		{"boundary: 8-byte payload, only the header is quoted", v4, 8, false, 0, result{0, 0, 1, true}},
+		{"corner: the request had no nonce, whatever is quoted", v4, 0, true, 12345, result{1, 0, 0, false}},
+		{"corner: the request had no nonce, header quoted", v4, 7, false, 0, result{1, 0, 0, false}},
+		{"corner: ipv6, the request had no nonce, header quoted", v6, 7, false, 0, result{1, 0, 0, false}},
 	}
 	for _, tc := range tests {
 		t.Run(tc.description, func(t *testing.T) {
-			e, arm := replyEngine(t, addr, 7, tc.payload, false)
+			e, arm := replyEngine(t, tc.addr, 7, tc.payload, false)
 			arm()
-			p, _ := e.queue.get(addr, 7)
+			p, _ := e.queue.get(tc.addr, 7)
 			e.handleICMPError(icmpErrorEvent{
-				dst: addr, seq: 7, hasSeq: true, nonce: tc.nonce, hasNonce: tc.quoted,
+				dst: tc.addr, seq: 7, hasSeq: true, nonce: tc.nonce, hasNonce: tc.quoted,
 				err: ICMPError{Kind: Unreachable},
 			})
-			got := result{failed: len(p.sink.failed), rejected: e.RejectedReplies(), left: e.queue.len()}
+			got := result{failed: len(p.sink.failed), rejected: e.RejectedReplies(), left: e.queue.len(), hint: p.hint != nil}
 			if got != tc.expected {
 				t.Errorf("%+v, want %+v", got, tc.expected)
 			}
+		})
+	}
+}
+
+// TestPingUnverifiedICMPError runs a Ping with a nonce and feeds it ICMP errors
+// 100 ms in. One that quotes the nonce fails the packet at once. One that
+// quotes only the header cannot be checked: the Ping waits on, a reply still
+// counts, and the error is reported only if the packet times out.
+func TestPingUnverifiedICMPError(t *testing.T) {
+	const (
+		timeout = time.Second
+		at      = 100 * time.Millisecond
+	)
+	type result struct {
+		successes, failures, errors int
+		kind                        ICMPErrorKind
+		took                        time.Duration
+	}
+	type packet struct {
+		addr  netip.Addr
+		seq   sequence
+		nonce uint64
+	}
+	icmpErr := func(e *Engine, p packet, quoted bool, kind ICMPErrorKind) {
+		e.handleICMPError(icmpErrorEvent{dst: p.addr, seq: p.seq, hasSeq: true, nonce: p.nonce, hasNonce: quoted, err: ICMPError{Kind: kind}})
+	}
+	reply := func(e *Engine, p packet) {
+		b := matchingReply(proto4, p.seq, 56)
+		binary.BigEndian.PutUint64(b[echoHeaderLen:], p.nonce)
+		e.handleReply(b, -1, &net.UDPAddr{IP: net.IP(p.addr.AsSlice())}, time.Now(), proto4, 0)
+	}
+	tests := []struct {
+		description string
+		addr        string
+		inject      func(e *Engine, p packet)
+		expected    result
+	}{
+		{
+			description: "positive: an error with the nonce fails the packet at once",
+			addr:        "192.0.2.1",
+			inject:      func(e *Engine, p packet) { icmpErr(e, p, true, Unreachable) },
+			expected:    result{0, 1, 1, Unreachable, at},
+		},
+		{
+			description: "boundary: an error with the header only is reported at the timeout",
+			addr:        "192.0.2.1",
+			inject:      func(e *Engine, p packet) { icmpErr(e, p, false, Unreachable) },
+			expected:    result{0, 1, 1, Unreachable, timeout},
+		},
+		{
+			description: "negative: a reply after an error with the header only still counts",
+			addr:        "192.0.2.1",
+			inject:      func(e *Engine, p packet) { icmpErr(e, p, false, Unreachable); reply(e, p) },
+			expected:    result{1, 0, 0, 0, at},
+		},
+		{
+			description: "corner: of two errors with the header only, the first is reported",
+			addr:        "192.0.2.1",
+			inject:      func(e *Engine, p packet) { icmpErr(e, p, false, TimeExceeded); icmpErr(e, p, false, Unreachable) },
+			expected:    result{0, 1, 1, TimeExceeded, timeout},
+		},
+		{
+			description: "corner: an error with the nonce after one without fails the packet at once",
+			addr:        "192.0.2.1",
+			inject:      func(e *Engine, p packet) { icmpErr(e, p, false, TimeExceeded); icmpErr(e, p, true, Unreachable) },
+			expected:    result{0, 1, 1, Unreachable, at},
+		},
+		{
+			description: "negative: an error with a wrong nonce is ignored: plain timeout",
+			addr:        "192.0.2.1",
+			inject:      func(e *Engine, p packet) { p.nonce ^= 1; icmpErr(e, p, true, Unreachable) },
+			expected:    result{0, 1, 0, 0, timeout},
+		},
+		{
+			description: "negative: ipv6 error with the header only is ignored: plain timeout",
+			addr:        "2001:db8::1",
+			inject:      func(e *Engine, p packet) { icmpErr(e, p, false, Unreachable) },
+			expected:    result{0, 1, 0, 0, timeout},
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.description, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				e, err := New(WithFakeSuccess(true), WithTimeout(timeout))
+				if err != nil {
+					t.Fatalf("New: %v", err)
+				}
+				// Never respond: the packet times out unless something is injected.
+				e.responder = func(netip.Addr, int) (time.Duration, bool) { return 0, false }
+				ctx := context.Background()
+				if err := e.Start(ctx); err != nil {
+					t.Fatalf("Start: %v", err)
+				}
+				defer func() { _ = e.Close() }()
+
+				target := netip.MustParseAddr(tc.addr)
+				seq := sequence(e.seqNext.Load()) //nolint:gosec // wrap is intended
+				done := make(chan Result, 1)
+				go func() {
+					r, err := e.Ping(ctx, target, 1, 0, PayloadSize(56))
+					if err != nil {
+						t.Errorf("Ping: %v", err)
+					}
+					done <- r
+				}()
+				time.Sleep(at)
+				synctest.Wait() // the Ping waits for its packet
+				e.mu.Lock()
+				p, ok := e.queue.get(target, seq)
+				e.mu.Unlock()
+				if !ok || !p.hasNonce {
+					t.Fatalf("no outstanding packet with a nonce (found: %t)", ok)
+				}
+				tc.inject(e, packet{target, seq, p.nonce})
+
+				r := <-done
+				got := result{successes: r.Successes, failures: r.Failures, errors: len(r.ICMPErrors), took: r.Duration}
+				if len(r.ICMPErrors) > 0 {
+					got.kind = r.ICMPErrors[0].Kind
+				}
+				if got != tc.expected {
+					t.Errorf("%+v, want %+v", got, tc.expected)
+				}
+			})
 		})
 	}
 }
@@ -164,42 +300,58 @@ func TestPingIgnoresForgedReply(t *testing.T) {
 	peer := &net.UDPAddr{IP: net.IP(target.AsSlice())}
 	const timeout = time.Second
 
-	reply := func(seq sequence, typ, code byte, n int) []byte {
-		b := make([]byte, n)
-		b[0], b[1] = typ, code
-		binary.BigEndian.PutUint16(b[6:8], uint16(seq))
-		return b
-	}
+	// edit returns a copy of the real reply after f changed it.
+	edit := func(good []byte, f func(b []byte) []byte) []byte { return f(bytes.Clone(good)) }
 	type result struct {
 		successes, failures int
 		rejected            uint64
 	}
 	tests := []struct {
 		description string
-		inject      func(seq sequence) [][]byte
+		inject      func(good []byte) [][]byte
 		expected    result
 	}{
 		{
 			description: "positive: the real reply",
-			inject:      func(seq sequence) [][]byte { return [][]byte{reply(seq, icmpTypeEchoReply4, 0, 8)} },
+			inject:      func(good []byte) [][]byte { return [][]byte{good} },
 			expected:    result{1, 0, 0},
 		},
 		{
-			description: "negative: an echo request with the sequence, then nothing",
-			inject:      func(seq sequence) [][]byte { return [][]byte{reply(seq, icmpTypeEchoRequest4, 0, 8)} },
+			description: "negative: an echo request with the sequence and nonce, then nothing",
+			inject: func(good []byte) [][]byte {
+				return [][]byte{edit(good, func(b []byte) []byte { b[0] = icmpTypeEchoRequest4; return b })}
+			},
+			expected: result{0, 1, 1},
+		},
+		{
+			description: "negative: a forged reply with the sequence but not the nonce, then the real reply",
+			inject: func(good []byte) [][]byte {
+				return [][]byte{edit(good, func(b []byte) []byte { b[echoHeaderLen] ^= 1; return b }), good}
+			},
+			expected: result{1, 0, 1},
+		},
+		{
+			description: "negative: a bare reply with the sequence, then nothing",
+			inject:      func(good []byte) [][]byte { return [][]byte{good[:echoHeaderLen]} },
 			expected:    result{0, 1, 1},
 		},
 		{
 			description: "negative: wrong code, then wrong length, then the real reply",
-			inject: func(seq sequence) [][]byte {
-				return [][]byte{reply(seq, icmpTypeEchoReply4, 3, 8), reply(seq, icmpTypeEchoReply4, 0, 64), reply(seq, icmpTypeEchoReply4, 0, 8)}
+			inject: func(good []byte) [][]byte {
+				return [][]byte{
+					edit(good, func(b []byte) []byte { b[1] = 3; return b }),
+					edit(good, func(b []byte) []byte { return append(b, 0) }),
+					good,
+				}
 			},
 			expected: result{1, 0, 2},
 		},
 		{
 			description: "corner: another sequence is not this ping's, and is not counted",
-			inject:      func(seq sequence) [][]byte { return [][]byte{reply(seq+1, icmpTypeEchoReply4, 0, 8)} },
-			expected:    result{0, 1, 0},
+			inject: func(good []byte) [][]byte {
+				return [][]byte{edit(good, func(b []byte) []byte { b[7]++; return b })}
+			},
+			expected: result{0, 1, 0},
 		},
 	}
 	for _, tc := range tests {
@@ -227,7 +379,15 @@ func TestPingIgnoresForgedReply(t *testing.T) {
 					done <- r
 				}()
 				synctest.Wait() // the Ping waits for its packet
-				for _, b := range tc.inject(seq) {
+				e.mu.Lock()
+				p, ok := e.queue.get(target, seq)
+				e.mu.Unlock()
+				if !ok || !p.hasNonce {
+					t.Fatalf("pending = %v with nonce %v, want a ping with a nonce by default", ok, ok && p.hasNonce)
+				}
+				good := matchingReply(proto4, seq, DefaultPayloadSize)
+				binary.BigEndian.PutUint64(good[echoHeaderLen:], p.nonce)
+				for _, b := range tc.inject(good) {
 					e.handleReply(b, -1, peer, time.Now(), proto4, 0)
 				}
 				r := <-done

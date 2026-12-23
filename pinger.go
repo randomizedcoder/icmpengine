@@ -109,8 +109,11 @@ func PingTimeout(d time.Duration) PingOption { return func(c *pingConfig) { c.ti
 
 // PayloadSize sets the number of ICMP data bytes appended after the 8-byte ICMP
 // header, like ping's -s option (so PayloadSize(56) yields a 64-byte ICMP
-// message). The kernel adds the IP header on top. A value of 0 (the default)
-// sends a bare echo request. Values outside [0, 65500] are rejected by Ping.
+// message). The kernel adds the IP header on top. The default is
+// DefaultPayloadSize. A payload under 8 bytes has no room for the nonce that
+// replies are checked against, so use one only where forged replies are not a
+// concern; 0 sends a bare echo request. Values outside [0, 65500] are rejected
+// by Ping.
 func PayloadSize(n int) PingOption { return func(c *pingConfig) { c.payloadSize = n } }
 
 // Target describes one destination for PingAll.
@@ -137,7 +140,7 @@ func (e *Engine) Ping(ctx context.Context, addr netip.Addr, count int, interval 
 		return Result{}, fmt.Errorf("%w: %s", ErrInvalidAddr, addr)
 	}
 
-	var pc pingConfig
+	pc := pingConfig{payloadSize: DefaultPayloadSize}
 	for _, o := range opts {
 		o(&pc)
 	}
@@ -422,7 +425,8 @@ func (e *Engine) sendPacket(ps *pingSend, i int, drop bool) (sendStatus, *ICMPEr
 	// is not in the queue (or in the expirer's hands) from an earlier packet.
 	p := &ps.pending[i]
 	*p = pending{addr: addr, seq: seq, send: send, expiry: send.Add(timeout), fakeDrop: drop, sink: &ps.sink, pkt: i, wire: ps.wire}
-	if ps.pkt.nonce {
+	// Also when faking, where no packet carries it: the tests reply with it.
+	if int(ps.wire) >= echoHeaderLen+nonceLen {
 		p.nonce, p.hasNonce = e.nonces.Uint64(), true
 	}
 	ps.sent = i + 1

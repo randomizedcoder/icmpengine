@@ -39,7 +39,7 @@ func main() {
 	splayReceivers := flag.Bool("splay", false, "Splay the receiver start times")
 	concurrency := flag.Int("concurrency", 0, "Max concurrent pingers (0 = one per destination)")
 	backend := flag.String("backend", "dary", "Expiry-tracking backend: heap, btree, dary, radix, pairing or wheel")
-	size := flag.Int("size", 0, "ICMP payload size in bytes appended after the 8-byte header (like ping -s)")
+	size := flag.Int("size", icmpengine.DefaultPayloadSize, "ICMP payload size in bytes appended after the 8-byte header (like ping -s)")
 	dscp := flag.Int("dscp", 0, "DSCP class 0-63 to mark echo requests (IPv4 ToS / IPv6 Traffic Class)")
 	ttl := flag.Int("ttl", 64, "IPv4 TTL / IPv6 hop limit for echo requests (1-255; 0 = kernel default)")
 	source := flag.String("source", "", "Source IP address to bind (multi-homed hosts); empty = wildcard")

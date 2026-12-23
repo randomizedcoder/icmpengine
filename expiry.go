@@ -20,6 +20,9 @@ type pending struct {
 	expiry time.Time
 	// sink is where the Ping that sent this packet takes its result.
 	sink *pingSink
+	// hint is an ICMP error about this packet that could not be checked
+	// against the nonce. It is reported only if the packet times out.
+	hint *ICMPError
 	// nonce is the random value in the first 8 payload bytes of the echo
 	// request, which its reply must carry (valid if hasNonce).
 	nonce    uint64
