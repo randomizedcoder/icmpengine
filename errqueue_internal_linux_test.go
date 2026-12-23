@@ -91,6 +91,17 @@ func TestParseErrQueueMsg(t *testing.T) {
 		errno  syscall.Errno
 		seq    sequence
 		hasSeq bool
+		// nonce quoted with the echo request, if 8 payload bytes of it came back
+		nonce    uint64
+		hasNonce bool
+	}
+	// quoted is an echo request header followed by n payload bytes 1, 2, 3...
+	quoted := func(v6 bool, seq uint16, n int) []byte {
+		b := echoReq(v6, seq)
+		for i := range n {
+			b = append(b, byte(i+1))
+		}
+		return b
 	}
 	tests := []struct {
 		description string
@@ -99,6 +110,34 @@ func TestParseErrQueueMsg(t *testing.T) {
 		dst         netip.Addr
 		expected    want
 	}{
+		{
+			description: "boundary: 7 payload bytes quoted, one short of the nonce",
+			payload:     quoted(false, 7, 7),
+			oob:         v4err(extErr(syscall.EHOSTUNREACH, eeOriginICMP, 3, 1, 0, sin(rtr4))),
+			dst:         dst4,
+			expected:    want{kind: Unreachable, typ: 3, code: 1, from: rtr4, errno: syscall.EHOSTUNREACH, seq: 7, hasSeq: true},
+		},
+		{
+			description: "boundary: 8 payload bytes quoted, the nonce",
+			payload:     quoted(false, 7, 8),
+			oob:         v4err(extErr(syscall.EHOSTUNREACH, eeOriginICMP, 3, 1, 0, sin(rtr4))),
+			dst:         dst4,
+			expected:    want{kind: Unreachable, typ: 3, code: 1, from: rtr4, errno: syscall.EHOSTUNREACH, seq: 7, hasSeq: true, nonce: 0x0102030405060708, hasNonce: true},
+		},
+		{
+			description: "positive: more than the nonce quoted",
+			payload:     quoted(false, 7, 56),
+			oob:         v4err(extErr(syscall.EHOSTUNREACH, eeOriginICMP, 3, 1, 0, sin(rtr4))),
+			dst:         dst4,
+			expected:    want{kind: Unreachable, typ: 3, code: 1, from: rtr4, errno: syscall.EHOSTUNREACH, seq: 7, hasSeq: true, nonce: 0x0102030405060708, hasNonce: true},
+		},
+		{
+			description: "positive: IPv6 error quotes the nonce",
+			payload:     quoted(true, 7, 8),
+			oob:         v6err(extErr(syscall.EHOSTUNREACH, eeOriginICMP6, 1, 0, 0, sin6(rtr6))),
+			dst:         dst6,
+			expected:    want{kind: Unreachable, typ: 1, code: 0, from: rtr6, errno: syscall.EHOSTUNREACH, seq: 7, hasSeq: true, nonce: 0x0102030405060708, hasNonce: true},
+		},
 		{
 			description: "positive: IPv4 fragmentation needed carries the MTU",
 			payload:     echoReq(false, 7),
@@ -297,6 +336,9 @@ func TestParseErrQueueMsg(t *testing.T) {
 			}
 			if ev.seq != ex.seq || ev.hasSeq != ex.hasSeq {
 				t.Errorf("seq/hasSeq = %d/%v, want %d/%v", ev.seq, ev.hasSeq, ex.seq, ex.hasSeq)
+			}
+			if ev.nonce != ex.nonce || ev.hasNonce != ex.hasNonce {
+				t.Errorf("nonce/hasNonce = %#x/%v, want %#x/%v", ev.nonce, ev.hasNonce, ex.nonce, ex.hasNonce)
 			}
 			if ev.dst != tc.dst.Unmap() {
 				t.Errorf("dst = %v, want %v", ev.dst, tc.dst.Unmap())

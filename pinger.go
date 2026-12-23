@@ -109,8 +109,11 @@ func PingTimeout(d time.Duration) PingOption { return func(c *pingConfig) { c.ti
 
 // PayloadSize sets the number of ICMP data bytes appended after the 8-byte ICMP
 // header, like ping's -s option (so PayloadSize(56) yields a 64-byte ICMP
-// message). The kernel adds the IP header on top. A value of 0 (the default)
-// sends a bare echo request. Values outside [0, 65500] are rejected by Ping.
+// message). The kernel adds the IP header on top. The default is
+// DefaultPayloadSize. A payload under 8 bytes has no room for the nonce that
+// replies are checked against, so use one only where forged replies are not a
+// concern; 0 sends a bare echo request. Values outside [0, 65500] are rejected
+// by Ping.
 func PayloadSize(n int) PingOption { return func(c *pingConfig) { c.payloadSize = n } }
 
 // Target describes one destination for PingAll.
@@ -137,7 +140,7 @@ func (e *Engine) Ping(ctx context.Context, addr netip.Addr, count int, interval 
 		return Result{}, fmt.Errorf("%w: %s", ErrInvalidAddr, addr)
 	}
 
-	var pc pingConfig
+	pc := pingConfig{payloadSize: DefaultPayloadSize}
 	for _, o := range opts {
 		o(&pc)
 	}
@@ -167,6 +170,7 @@ func (e *Engine) Ping(ctx context.Context, addr netip.Addr, count int, interval 
 		proto:   proto,
 		timeout: timeout,
 		pending: make([]pending, count),
+		wire:    uint16(echoHeaderLen + pc.payloadSize), //nolint:gosec // payloadSize <= maxPayloadSize
 		sink: pingSink{
 			// Buffered to count so receiver/expirer never block sending results.
 			success: make(chan pingSuccess, count),
@@ -379,6 +383,7 @@ type pingSend struct {
 	sink    pingSink      // where this Ping's results arrive
 	timeout time.Duration // per packet
 	sent    int           // packets registered so far: pending[:sent] are in use
+	wire    uint16        // length of each echo request: header and payload
 	base    sequence      // wire sequence of packet 0, unless that one was taken
 	proto   protocol
 }
@@ -419,7 +424,11 @@ func (e *Engine) sendPacket(ps *pingSend, i int, drop bool) (sendStatus, *ICMPEr
 	// Each packet has its own entry, and a sequence is sent once, so the entry
 	// is not in the queue (or in the expirer's hands) from an earlier packet.
 	p := &ps.pending[i]
-	*p = pending{addr: addr, seq: seq, send: send, expiry: send.Add(timeout), fakeDrop: drop, sink: &ps.sink, pkt: i}
+	*p = pending{addr: addr, seq: seq, send: send, expiry: send.Add(timeout), fakeDrop: drop, sink: &ps.sink, pkt: i, wire: ps.wire}
+	// Also when faking, where no packet carries it: the tests reply with it.
+	if int(ps.wire) >= echoHeaderLen+nonceLen {
+		p.nonce, p.hasNonce = e.nonces.Uint64(), true
+	}
 	ps.sent = i + 1
 	e.queue.push(p)
 	e.ensureExpirer()
@@ -430,7 +439,7 @@ func (e *Engine) sendPacket(ps *pingSend, i int, drop bool) (sendStatus, *ICMPEr
 	}
 
 	if !e.fakeSuccess && !drop {
-		sawPacketErr, werr := writeWithRetry(ps.socket, ps.pkt.withSeq(seq), ps.dst)
+		sawPacketErr, werr := writeWithRetry(ps.socket, ps.pkt.wire(seq, p.nonce), ps.dst)
 		if werr == nil && sawPacketErr && ps.socket != nil {
 			// The error was another probe's: deliver what it left queued.
 			e.drainErrQueue(icmpSocket{p: ps.proto, c: ps.socket})

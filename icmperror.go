@@ -79,10 +79,47 @@ func (e ICMPError) Error() string {
 // icmpErrorEvent is one entry read from a socket's error queue: an ICMP error
 // (or local error) about an echo request we sent.
 type icmpErrorEvent struct {
-	dst    netip.Addr // original destination of the echo request
-	seq    sequence   // wire sequence of the echo request (valid if hasSeq)
-	hasSeq bool       // local errors carry no packet, hence no sequence
-	err    ICMPError  // Seq is filled in by the Ping that owns the packet
+	dst netip.Addr // original destination of the echo request
+	err ICMPError  // Seq is filled in by the Ping that owns the packet
+	// nonce is the first nonceLen payload bytes of the echo request, if the
+	// error quoted that much of it (hasNonce). A router may quote only the
+	// header.
+	nonce    uint64
+	seq      sequence // wire sequence of the echo request (valid if hasSeq)
+	hasSeq   bool     // local errors carry no packet, hence no sequence
+	hasNonce bool
+}
+
+// errorTrust is how far an ICMP error can be tied to an echo request.
+type errorTrust uint8
+
+const (
+	// errorVerified: the error quotes the request's nonce, or the request has
+	// none to quote (a payload under nonceLen bytes).
+	errorVerified errorTrust = iota
+	// errorUnverified: the error quotes less than the nonce, as RFC 792 lets
+	// an IPv4 router do (the header and 8 bytes). It may be genuine.
+	errorUnverified
+	// errorRejected: the error quotes another nonce, or is an ICMPv6 error
+	// that quotes none (RFC 4443 has it quote as much as fits).
+	errorRejected
+)
+
+// verifyICMPError checks the error event against the echo request p, which has
+// its address and sequence number.
+func verifyICMPError(p *pending, ev icmpErrorEvent) errorTrust {
+	switch {
+	case !p.hasNonce:
+		return errorVerified
+	case ev.hasNonce && ev.nonce == p.nonce:
+		return errorVerified
+	case ev.hasNonce:
+		return errorRejected
+	case ev.dst.Is6():
+		return errorRejected
+	default:
+		return errorUnverified
+	}
 }
 
 // handleICMPError resolves the outstanding echo request an ICMP error refers
@@ -97,7 +134,7 @@ func (e *Engine) handleICMPError(ev icmpErrorEvent) {
 		return
 	}
 	e.mu.Lock()
-	p, ok := e.queue.remove(ev.dst, ev.seq)
+	p, ok := e.queue.get(ev.dst, ev.seq)
 	if !ok {
 		e.mu.Unlock()
 		if e.debugOn() {
@@ -105,6 +142,30 @@ func (e *Engine) handleICMPError(ev icmpErrorEvent) {
 		}
 		return
 	}
+	switch verifyICMPError(p, ev) {
+	case errorRejected:
+		e.mu.Unlock()
+		e.rejected.Add(1)
+		if e.debugOn() {
+			e.logger.Debug("icmp error does not match its echo request", "dst", ev.dst, "seq", ev.seq, "kind", ev.err.Kind)
+		}
+		return
+	case errorUnverified:
+		// Kept for the timeout: the request stays outstanding, so the real
+		// reply still counts, and an error nobody could check never turns a
+		// reply into a failure.
+		if p.hint == nil {
+			hint := ev.err
+			p.hint = &hint
+		}
+		e.mu.Unlock()
+		if e.debugOn() {
+			e.logger.Debug("icmp error without the nonce kept for the timeout", "dst", ev.dst, "seq", ev.seq, "kind", ev.err.Kind)
+		}
+		return
+	case errorVerified:
+	}
+	e.queue.remove(ev.dst, ev.seq)
 	e.mu.Unlock()
 
 	ie := ev.err

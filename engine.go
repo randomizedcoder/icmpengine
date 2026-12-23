@@ -19,10 +19,12 @@ package icmpengine
 
 import (
 	"context"
+	crand "crypto/rand"
 	"errors"
 	"fmt"
 	"io"
 	"log/slog"
+	mrand "math/rand/v2"
 	"net/netip"
 	"os"
 	"slices"
@@ -84,6 +86,11 @@ const maxDSCP = 63
 // header). It sits just below the IPv4 ICMP data ceiling (65535 - 20 IP header
 // - 8 ICMP header = 65507); real paths fragment long before this.
 const maxPayloadSize = 65500
+
+// DefaultPayloadSize is the number of ICMP data bytes a Ping sends unless
+// PayloadSize says otherwise: 56, as ping does, which leaves room for the
+// nonce that replies are checked against.
+const DefaultPayloadSize = 56
 
 // maxTTL is the largest IPv4 TTL / IPv6 hop limit (both are 8-bit fields).
 const maxTTL = 255
@@ -256,6 +263,9 @@ type Engine struct {
 	expirerRun  bool
 	sockets     map[protocol]*icmp.PacketConn
 	queue       expiryTracker
+	// nonces makes the nonce of each echo request. ChaCha8 is
+	// cryptographically strong; the seed comes from crypto/rand in New.
+	nonces *mrand.ChaCha8
 	// active counts the Pings in flight per address. The tracker forgets an
 	// address when its last Ping ends.
 	active map[netip.Addr]int
@@ -269,6 +279,10 @@ type Engine struct {
 
 	errMu sync.Mutex
 	bgErr error // first fatal background (receiver) error
+
+	// rejected counts replies and ICMP errors that named an outstanding echo
+	// request but did not match it; see RejectedReplies.
+	rejected atomic.Uint64
 }
 
 var _ io.Closer = (*Engine)(nil)
@@ -320,7 +334,16 @@ func New(opts ...Option) (*Engine, error) {
 		protocols = append(protocols, proto6)
 	}
 
+	// The nonces, and the first sequence number, must not be guessable from
+	// outside: a reply is matched on them.
+	var seed [32]byte
+	if _, err := crand.Read(seed[:]); err != nil {
+		return nil, fmt.Errorf("icmpengine: seeding the nonce generator: %w", err)
+	}
+	nonces := mrand.NewChaCha8(seed)
+
 	e := &Engine{
+		nonces: nonces,
 		// Start replaces ctx with the engine's own; until then it only has to
 		// be usable.
 		ctx:          context.Background(),
@@ -341,6 +364,7 @@ func New(opts ...Option) (*Engine, error) {
 		active:       make(map[netip.Addr]int),
 		available:    make(map[protocol]bool),
 	}
+	e.seqNext.Store(uint32(nonces.Uint64())) //nolint:gosec // any 32 bits will do
 	return e, nil
 }
 

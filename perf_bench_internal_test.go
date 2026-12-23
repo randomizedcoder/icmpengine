@@ -36,7 +36,7 @@ func BenchmarkEchoPacket(b *testing.B) {
 				var n int
 				pkt := newEchoPacket(1234, proto, payload)
 				for i := 0; b.Loop(); i++ {
-					n += len(pkt.withSeq(sequence(i))) //nolint:gosec // wrap is intended
+					n += len(pkt.wire(sequence(i), uint64(i))) //nolint:gosec // wrap is intended
 				}
 				_ = n
 			})
@@ -77,8 +77,8 @@ func BenchmarkHandleReply(b *testing.B) {
 	)
 	for _, payload := range []int{0, 56, 192} {
 		b.Run(fmt.Sprintf("payload=%d", payload), func(b *testing.B) {
-			reply := makeEchoReplyBytes(0, 0, 0, 0xabcd, 7, payload)
-			e, arm := replyEngine(b, addr, 7, true)
+			reply := matchingReply(proto4, 7, payload)
+			e, arm := replyEngine(b, addr, 7, payload, true)
 			b.ReportAllocs()
 			for b.Loop() {
 				arm()

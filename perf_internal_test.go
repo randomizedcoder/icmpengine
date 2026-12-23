@@ -14,6 +14,8 @@ import (
 	"net/netip"
 	"testing"
 	"time"
+
+	"golang.org/x/net/icmp"
 )
 
 // TestPeerAddr converts the net.Addr a socket read returns into the
@@ -61,11 +63,33 @@ func TestPeerAddr(t *testing.T) {
 	}
 }
 
+// replyNonce is the nonce of the pings replyEngine queues.
+const replyNonce = 0x0102_0304_0506_0708
+
+// matchingReply builds the echo reply to a request with the given sequence and
+// payload size, carrying replyNonce if the payload has room.
+func matchingReply(proto protocol, seq sequence, payload int) []byte {
+	typ := uint8(icmpTypeEchoReply6)
+	if proto == proto4 {
+		typ = icmpTypeEchoReply4
+	}
+	b := makeEchoReplyBytes(typ, 0, 0, 0xabcd, uint16(seq), payload)
+	data := b[echoHeaderLen:]
+	for i := range data {
+		data[i] = byte(i)
+	}
+	if payload >= nonceLen {
+		binary.BigEndian.PutUint64(data, replyNonce)
+	}
+	return b
+}
+
 // replyEngine returns an engine set up for handleReply: arm queues one
-// outstanding ping to addr (and drains the previous reply), so that every
-// handleReply call finds its ping. With resident, the address also keeps a
-// second outstanding ping, as it does in the middle of a multi-packet Ping.
-func replyEngine(t testing.TB, addr netip.Addr, seq sequence, resident bool, opts ...Option) (e *Engine, arm func()) {
+// outstanding ping to addr with the given payload size (and takes the previous
+// reply, which must have been accepted), so that every handleReply call finds
+// its ping. With resident, the address also keeps a second outstanding ping,
+// as it does in the middle of a multi-packet Ping.
+func replyEngine(t testing.TB, addr netip.Addr, seq sequence, payload int, resident bool, opts ...Option) (e *Engine, arm func()) {
 	t.Helper()
 	e, err := New(opts...)
 	if err != nil {
@@ -73,15 +97,26 @@ func replyEngine(t testing.TB, addr netip.Addr, seq sequence, resident bool, opt
 	}
 	sink := &pingSink{success: make(chan pingSuccess, 1), failed: make(chan pingFailed, 1)}
 	send, expiry := time.Unix(1_700_000_000, 0), time.Unix(1_700_000_001, 0)
-	if resident {
-		e.queue.push(&pending{addr: addr, seq: seq + 1, send: send, expiry: expiry, sink: sink})
+	entry := func(seq sequence) *pending {
+		return &pending{
+			addr: addr, seq: seq, send: send, expiry: expiry, sink: sink,
+			wire: uint16(echoHeaderLen + payload), nonce: replyNonce, hasNonce: payload >= nonceLen, //nolint:gosec // small
+		}
 	}
-	p := &pending{addr: addr, seq: seq, send: send, expiry: expiry, sink: sink}
+	if resident {
+		e.queue.push(entry(seq + 1))
+	}
+	p := entry(seq)
+	armed := false
 	return e, func() {
 		select {
 		case <-sink.success:
 		default:
+			if armed {
+				t.Fatal("the reply to the previous ping was not accepted")
+			}
 		}
+		armed = true
 		e.queue.push(p)
 	}
 }
@@ -93,7 +128,7 @@ func TestHotPathAllocs(t *testing.T) {
 		t.Skip("allocation counts differ under the race detector")
 	}
 	var (
-		reply   = makeEchoReplyBytes(0, 0, 0xf7ff, 0xabcd, 7, 56)
+		reply   = matchingReply(proto4, 7, 56)
 		v4      = netip.MustParseAddr("192.0.2.1")
 		peer4   = &net.UDPAddr{IP: net.IP{192, 0, 2, 1}}
 		peer4in = &net.UDPAddr{IP: net.ParseIP("192.0.2.1")}
@@ -103,12 +138,12 @@ func TestHotPathAllocs(t *testing.T) {
 		sinkSeq sequence
 		sinkOK  bool
 	)
-	mid, armMid := replyEngine(t, v4, 7, true)
-	last, armLast := replyEngine(t, v4, 7, false)
+	mid, armMid := replyEngine(t, v4, 7, 56, true)
+	last, armLast := replyEngine(t, v4, 7, 56, false)
 	// Nothing is armed on these two, so every reply and error is unknown.
-	idle, _ := replyEngine(t, v4, 7, false)
+	idle, _ := replyEngine(t, v4, 7, 56, false)
 	debugLog := slog.New(slog.NewTextHandler(io.Discard, &slog.HandlerOptions{Level: slog.LevelDebug}))
-	idleDebug, _ := replyEngine(t, v4, 7, false, WithLogger(debugLog))
+	idleDebug, _ := replyEngine(t, v4, 7, 56, false, WithLogger(debugLog))
 	unknown := icmpErrorEvent{dst: v4, seq: 99, hasSeq: true, err: ICMPError{Kind: Unreachable}}
 
 	pkt4 := newEchoPacket(1234, proto4, 56)
@@ -198,12 +233,12 @@ func TestHotPathAllocs(t *testing.T) {
 			orMore:      true,
 		},
 		{
-			description: "positive: echoPacket.withSeq, IPv4 with a 56-byte payload",
-			fn:          func() { sinkLen = len(pkt4.withSeq(7)) },
+			description: "positive: echoPacket.wire, IPv4 with a 56-byte payload and nonce",
+			fn:          func() { sinkLen = len(pkt4.wire(7, 0x0102030405060708)) },
 		},
 		{
-			description: "positive: echoPacket.withSeq, IPv6",
-			fn:          func() { sinkLen = len(pkt6.withSeq(7)) },
+			description: "positive: echoPacket.wire, IPv6",
+			fn:          func() { sinkLen = len(pkt6.wire(7, 0x0102030405060708)) },
 		},
 		{
 			// drop: the entry is registered but nothing is written.
@@ -305,15 +340,23 @@ func TestTrackerSteadyStateAllocs(t *testing.T) {
 }
 
 // refEcho marshals an echo request with x/net, the way the send path did
-// before echoPacket.
-func refEcho(tb testing.TB, id int, seq sequence, proto protocol, payloadSize int) []byte {
+// before echoPacket. A payload with room for it starts with nonce.
+func refEcho(tb testing.TB, id int, seq sequence, proto protocol, payloadSize int, nonce uint64) []byte {
 	tb.Helper()
-	b, err := buildICMPMessage(id, seq, proto, payloadSize).Marshal(nil)
+	m := buildICMPMessage(id, seq, proto, payloadSize)
+	if payloadSize >= nonceLen {
+		binary.BigEndian.PutUint64(m.Body.(*icmp.Echo).Data, nonce)
+	}
+	b, err := m.Marshal(nil)
 	if err != nil {
 		tb.Fatalf("reference marshal: %v", err)
 	}
 	return b
 }
+
+// testNonce is a nonce that differs from one sequence to the next and has no
+// zero 16-bit word, so that a word left out of the checksum shows.
+func testNonce(seq sequence) uint64 { return 0x9e37_79b9_7f4a_7c15 * (uint64(seq) | 1) }
 
 // TestEchoPacket compares the in-place echo request with x/net's marshaller,
 // one withSeq call per listed sequence on the same packet.
@@ -340,6 +383,11 @@ func TestEchoPacket(t *testing.T) {
 		{"boundary: seq 0", 0x1234, proto4, 56, []sequence{0}, false, want{64, true, true, false}},
 		{"boundary: seq 65535", 0x1234, proto4, 56, []sequence{65535}, false, want{64, true, true, false}},
 		{"boundary: 1-byte payload, an odd length to sum", 0x1234, proto4, 1, []sequence{1}, false, want{9, true, true, false}},
+		{"boundary: 7-byte payload, one short of a nonce", 0x1234, proto4, 7, []sequence{1}, false, want{15, true, true, false}},
+		{"boundary: 8-byte payload, all of it the nonce", 0x1234, proto4, 8, []sequence{1}, false, want{16, true, true, false}},
+		{"boundary: 9-byte payload, a nonce and one pattern byte", 0x1234, proto4, 9, []sequence{1}, false, want{17, true, true, false}},
+		{"positive: IPv6, 8-byte payload", 0x1234, proto6, 8, []sequence{1}, false, want{16, true, false, true}},
+		{"corner: one packet reused with another nonce each time", 0x1234, proto4, 8, []sequence{7, 8, 7, 0, 65535}, false, want{16, true, true, false}},
 		{"boundary: the largest payload", 0x1234, proto4, maxPayloadSize, []sequence{1}, false, want{8 + maxPayloadSize, true, true, false}},
 		{"boundary: id 0", 0, proto4, 56, []sequence{1}, false, want{64, true, true, false}},
 		{"boundary: id 65535", 65535, proto4, 56, []sequence{1}, false, want{64, true, true, false}},
@@ -355,8 +403,8 @@ func TestEchoPacket(t *testing.T) {
 			got := want{matches: true}
 			var b []byte
 			for _, seq := range tc.seqs {
-				b = pkt.withSeq(seq)
-				if !bytes.Equal(b, refEcho(t, tc.id, seq, tc.proto, tc.payload)) {
+				b = pkt.wire(seq, testNonce(seq))
+				if !bytes.Equal(b, refEcho(t, tc.id, seq, tc.proto, tc.payload, testNonce(seq))) {
 					got.matches = false
 				}
 			}
@@ -377,21 +425,24 @@ func TestEchoPacket(t *testing.T) {
 // for any identifier, sequence and payload size, and checks that reusing the
 // packet for the next sequence leaves nothing of the previous one behind.
 func FuzzEchoPacket(f *testing.F) {
-	f.Add(uint16(0x1234), uint16(1), uint16(0), false)
-	f.Add(uint16(0x1234), uint16(1), uint16(0), true)
-	f.Add(uint16(0x1234), uint16(0), uint16(56), false)
-	f.Add(uint16(0), uint16(65535), uint16(1), false)
-	f.Add(uint16(65535), uint16(65535), uint16(257), false)
-	f.Add(uint16(7), uint16(7), uint16(65535), true)
+	f.Add(uint16(0x1234), uint16(1), uint16(0), false, uint64(0))
+	f.Add(uint16(0x1234), uint16(1), uint16(0), true, uint64(1))
+	f.Add(uint16(0x1234), uint16(0), uint16(56), false, uint64(0))
+	f.Add(uint16(0), uint16(65535), uint16(1), false, uint64(1)<<63)
+	f.Add(uint16(65535), uint16(65535), uint16(257), false, ^uint64(0))
+	f.Add(uint16(7), uint16(7), uint16(65535), true, uint64(0x0102030405060708))
+	f.Add(uint16(7), uint16(7), uint16(8), false, ^uint64(0))
+	f.Add(uint16(7), uint16(7), uint16(7), false, ^uint64(0))
 
-	f.Fuzz(func(t *testing.T, id, seq, payloadSize uint16, v6 bool) {
+	f.Fuzz(func(t *testing.T, id, seq, payloadSize uint16, v6 bool, nonce uint64) {
 		proto, n := proto4, min(int(payloadSize), maxPayloadSize)
 		if v6 {
 			proto = proto6
 		}
 		pkt := newEchoPacket(int(id), proto, n)
 		for _, s := range []sequence{sequence(seq), sequence(seq) + 1} {
-			got, want := pkt.withSeq(s), refEcho(t, int(id), s, proto, n)
+			nonce += uint64(s) // another nonce for the second packet
+			got, want := pkt.wire(s, nonce), refEcho(t, int(id), s, proto, n, nonce)
 			if !bytes.Equal(got, want) {
 				t.Fatalf("id %d seq %d payload %d v6 %t: header % x, reference % x", id, s, n, v6, got[:8], want[:8])
 			}

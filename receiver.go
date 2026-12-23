@@ -1,6 +1,8 @@
 package icmpengine
 
 import (
+	"bytes"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"net"
@@ -185,7 +187,7 @@ func (e *Engine) handleReply(buf []byte, hopLimit int, peer net.Addr, receiveTim
 	seq := sequence(echoReply.Seq)
 
 	e.mu.Lock()
-	p, ok := e.queue.remove(ip, seq)
+	p, ok := e.queue.get(ip, seq)
 	if !ok {
 		e.mu.Unlock()
 		if e.debugOn() {
@@ -193,6 +195,17 @@ func (e *Engine) handleReply(buf []byte, hopLimit int, peer net.Addr, receiveTim
 		}
 		return
 	}
+	// Checked before the entry is removed: a reply that only names the right
+	// address and sequence must not end the wait for the real one.
+	if !replyMatches(p, buf, proto) {
+		e.mu.Unlock()
+		e.rejected.Add(1)
+		if e.debugOn() {
+			e.logger.Debug("reply does not match its echo request", "ip", ip, "seq", seq, "len", len(buf))
+		}
+		return
+	}
+	e.queue.remove(ip, seq)
 	e.mu.Unlock()
 
 	// The channel is buffered to the Ping's packet count and each packet
@@ -206,6 +219,39 @@ func (e *Engine) handleReply(buf []byte, hopLimit int, peer net.Addr, receiveTim
 		HopLimit: hopLimit,
 	}
 }
+
+// replyMatches reports whether b, a datagram from the address and with the
+// sequence of p, is the reply to p's echo request: an echo reply with code 0,
+// of the request's length, carrying its nonce and payload. A reply longer
+// than the read buffer arrives cut to it, and is compared that far.
+func replyMatches(p *pending, b []byte, proto protocol) bool {
+	want := byte(icmpTypeEchoReply6)
+	if proto == proto4 {
+		want = icmpTypeEchoReply4
+	}
+	if len(b) < echoHeaderLen || len(b) > receiveBufferMax || len(b) != min(int(p.wire), receiveBufferMax) {
+		return false
+	}
+	if b[0] != want || b[1] != 0 {
+		return false
+	}
+	data := b[echoHeaderLen:]
+	from := 0
+	if p.hasNonce {
+		if len(data) < nonceLen || binary.BigEndian.Uint64(data) != p.nonce {
+			return false
+		}
+		from = nonceLen
+	}
+	return bytes.Equal(data[from:], echoPattern[from:len(data)]) // bce:ok len(data) <= receiveBufferMax-echoHeaderLen, checked above
+}
+
+// RejectedReplies returns how many echo replies and ICMP errors named an
+// outstanding echo request (its address and sequence number) but did not
+// match it: wrong type, length, nonce or payload. Such a packet is ignored,
+// and the request stays outstanding. A count that grows points at a host that
+// changes echo payloads, or at forged replies.
+func (e *Engine) RejectedReplies() uint64 { return e.rejected.Load() }
 
 // peerAddr returns the address a reply came from, IPv4-mapped addresses
 // unmapped and the IPv6 zone kept, so that it compares equal to the address
