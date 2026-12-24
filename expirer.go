@@ -64,8 +64,7 @@ func (e *Engine) expirer() {
 			e.queue.removeEntry(p)
 			e.mu.Unlock()
 
-			now := time.Now()
-			p.sink.success <- pingSuccess{Pkt: p.pkt, Send: p.send, Received: now, RTT: now.Sub(p.send), HopLimit: -1}
+			p.sink.results <- pingResult{Pkt: p.pkt, RTT: time.Since(p.send), HopLimit: -1}
 			continue
 		}
 
@@ -88,11 +87,10 @@ func (e *Engine) expirer() {
 		// Ping may since have pushed an entry with the same address and
 		// sequence, which has not expired.
 		ok = e.queue.removeEntry(p)
-		hint := p.hint // written under mu, and by nobody once p is removed
 		e.mu.Unlock()
 		if !ok {
 			continue
 		}
-		p.sink.failed <- pingFailed{Pkt: p.pkt, Send: p.send, Err: hint}
+		p.sink.results <- pingResult{Pkt: p.pkt, outcome: resultFailed}
 	}
 }

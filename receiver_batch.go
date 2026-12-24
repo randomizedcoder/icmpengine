@@ -27,7 +27,7 @@ type batchKey struct {
 type batchResult struct {
 	outcome batchOutcome
 	sink    *pingSink
-	success pingSuccess
+	success pingResult
 	// delay is the read delay, if stamped.
 	delay   time.Duration
 	stamped bool
@@ -87,7 +87,7 @@ func (e *Engine) handleBatch(msgs []rxMsg, receiveTime time.Time, proto protocol
 			res.outcome, res.sink = batchSuccess, p.sink
 			sent, wrote := wireSend(p, arrival)
 			res.wrote, res.writeDelay = wrote, sent.Sub(p.send)
-			res.success = pingSuccess{Pkt: p.pkt, Send: sent, Received: arrival, RTT: arrival.Sub(sent), HopLimit: msgs[i].meta.hopLimit} // bce:ok as above
+			res.success = pingResult{Pkt: p.pkt, RTT: arrival.Sub(sent), HopLimit: msgs[i].meta.hopLimit} // bce:ok as above
 		}
 		results = append(results, res)
 	}
@@ -109,9 +109,8 @@ func (e *Engine) handleBatch(msgs []rxMsg, receiveTime time.Time, proto protocol
 			e.recordWriteDelay(proto, index, r.writeDelay)
 		}
 		if r.outcome == batchSuccess {
-			// Buffered to the Ping's count, as in handleReplyMsg: never blocks.
-			r.sink.success <- r.success
-			r.sink = nil // the scratch must not keep the Ping alive
+			r.sink.results <- r.success // never blocks: see pingSinkSize
+			r.sink = nil                // the scratch must not keep the Ping alive
 			continue
 		}
 		if debug {

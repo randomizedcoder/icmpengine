@@ -227,7 +227,7 @@ func wireSend(p *pending, arrival time.Time) (sent time.Time, ok bool) {
 }
 
 // handleReplyMsg parses a received datagram, matches it to an outstanding
-// ping, and forwards a pingSuccess to the waiting Ping call. receiveTime is
+// ping, and forwards a pingResult to the waiting Ping call. receiveTime is
 // when it was read; meta.kernel, if set, when it arrived.
 func (e *Engine) handleReplyMsg(buf []byte, meta rxMeta, peer net.Addr, receiveTime time.Time, proto protocol, index int) {
 	echoReply, ok := parseEchoReply(buf)
@@ -292,16 +292,9 @@ func (e *Engine) handleReplyMsg(buf []byte, meta rxMeta, peer net.Addr, receiveT
 		e.recordWriteDelay(proto, index, sent.Sub(p.send))
 	}
 
-	// The channel is buffered to the Ping's packet count and each packet
-	// resolves at most once, so this never blocks. If the Ping already
-	// returned, nobody reads it and the garbage collector takes it.
-	p.sink.success <- pingSuccess{
-		Pkt:      p.pkt,
-		Send:     sent,
-		Received: arrival,
-		RTT:      arrival.Sub(sent),
-		HopLimit: meta.hopLimit,
-	}
+	// Never blocks: see pingSinkSize. If the Ping already returned, nobody
+	// reads it and the garbage collector takes it.
+	p.sink.results <- pingResult{Pkt: p.pkt, RTT: arrival.Sub(sent), HopLimit: meta.hopLimit}
 }
 
 // replyMatches reports whether b, a datagram from the address and with the

@@ -95,11 +95,11 @@ func replyEngine(t testing.TB, addr netip.Addr, seq sequence, payload int, resid
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
-	sink := &pingSink{success: make(chan pingSuccess, 1), failed: make(chan pingFailed, 1)}
+	sink := newPingSink()
 	send, expiry := time.Unix(1_700_000_000, 0), time.Unix(1_700_000_001, 0)
 	entry := func(seq sequence) *pending {
 		return &pending{
-			addr: addr, seq: seq, send: send, expiry: expiry, sink: sink,
+			addr: addr, seq: seq, send: send, expiry: expiry, sink: &sink,
 			wire: uint16(echoHeaderLen + payload), nonce: replyNonce, hasNonce: payload >= nonceLen, //nolint:gosec // small
 		}
 	}
@@ -110,7 +110,7 @@ func replyEngine(t testing.TB, addr netip.Addr, seq sequence, payload int, resid
 	armed := false
 	return e, func() {
 		select {
-		case <-sink.success:
+		case <-sink.results:
 		default:
 			if armed {
 				t.Fatal("the reply to the previous ping was not accepted")
@@ -157,7 +157,7 @@ func TestHotPathAllocs(t *testing.T) {
 	ps := pingSend{addr: v4, proto: proto4, timeout: time.Hour, pending: make([]pending, 1)}
 
 	var pace sleepTimer
-	pace.sleep(context.Background(), time.Nanosecond) // makes the timer
+	pace.sleepOrWake(context.Background(), time.Nanosecond, nil) // makes the timer
 	defer pace.stop()
 
 	tests := []struct {
@@ -255,11 +255,11 @@ func TestHotPathAllocs(t *testing.T) {
 		},
 		{
 			description: "boundary: sleepTimer wait of 0",
-			fn:          func() { sinkOK = pace.sleep(context.Background(), 0) },
+			fn:          func() { sinkOK = pace.sleepOrWake(context.Background(), 0, nil) == sleepDone },
 		},
 		{
 			description: "positive: sleepTimer reused for another wait",
-			fn:          func() { sinkOK = pace.sleep(context.Background(), time.Nanosecond) },
+			fn:          func() { sinkOK = pace.sleepOrWake(context.Background(), time.Nanosecond, nil) == sleepDone },
 		},
 		{
 			description: "boundary: read-deadline multiplier at each threshold",

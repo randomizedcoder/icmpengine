@@ -154,9 +154,9 @@ func (e *Engine) handleICMPError(ev icmpErrorEvent) {
 		// Kept for the timeout: the request stays outstanding, so the real
 		// reply still counts, and an error nobody could check never turns a
 		// reply into a failure.
-		if p.hint == nil {
+		if p.icmpErr == nil {
 			hint := ev.err
-			p.hint = &hint
+			p.icmpErr = &hint
 		}
 		e.mu.Unlock()
 		if e.debugOn() {
@@ -168,7 +168,9 @@ func (e *Engine) handleICMPError(ev icmpErrorEvent) {
 	e.queue.removeEntry(p)
 	e.mu.Unlock()
 
+	// Nobody else writes to p once it is removed, and the Ping reads it only
+	// after it has the result.
 	ie := ev.err
-	// Buffered to the Ping's count and each packet resolves once.
-	p.sink.failed <- pingFailed{Pkt: p.pkt, Send: p.send, Err: &ie}
+	p.icmpErr = &ie
+	p.sink.results <- pingResult{Pkt: p.pkt, outcome: resultFailed} // never blocks: see pingSinkSize
 }

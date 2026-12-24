@@ -33,7 +33,7 @@ func newBenchPing(addr netip.Addr) *benchPing {
 		ps: pingSend{
 			addr: addr, proto: proto4, timeout: time.Hour, wire: echoHeaderLen,
 			pending: make([]pending, 1),
-			sink:    pingSink{success: make(chan pingSuccess, 1), failed: make(chan pingFailed, 1)},
+			sink:    newPingSink(),
 		},
 		sc: newBatchScratch(1),
 	}
@@ -53,7 +53,10 @@ func (p *benchPing) register(b *testing.B, e *Engine) rxMsg {
 // taken checks that the reply was matched, and takes the result.
 func (p *benchPing) taken(b *testing.B) {
 	select {
-	case <-p.ps.sink.success:
+	case r := <-p.ps.sink.results:
+		if r.outcome != resultSuccess {
+			b.Errorf("a reply ended as %v", r)
+		}
 	default:
 		b.Error("a reply was not matched")
 	}

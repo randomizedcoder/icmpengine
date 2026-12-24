@@ -109,7 +109,7 @@ func TestHandleReplyRejects(t *testing.T) {
 				for _, b := range tc.replies {
 					e.handleReply(b, 64, peer, now, proto4, 0)
 				}
-				got := result{delivered: len(p.sink.success), rejected: e.RejectedReplies(), left: e.queue.len()}
+				got := result{delivered: len(p.sink.results), rejected: e.RejectedReplies(), left: e.queue.len()}
 				if got != tc.expected {
 					t.Errorf("%s: %+v, want %+v", bk, got, tc.expected)
 				}
@@ -130,7 +130,7 @@ func TestHandleICMPErrorNonce(t *testing.T) {
 		failed   int
 		rejected uint64
 		left     int
-		hint     bool
+		err      bool // kept in the entry
 	}
 	tests := []struct {
 		description string
@@ -140,17 +140,17 @@ func TestHandleICMPErrorNonce(t *testing.T) {
 		nonce       uint64
 		expected    result
 	}{
-		{"positive: the quoted nonce is right", v4, 56, true, replyNonce, result{1, 0, 0, false}},
-		{"positive: ipv6, the quoted nonce is right", v6, 56, true, replyNonce, result{1, 0, 0, false}},
+		{"positive: the quoted nonce is right", v4, 56, true, replyNonce, result{1, 0, 0, true}},
+		{"positive: ipv6, the quoted nonce is right", v6, 56, true, replyNonce, result{1, 0, 0, true}},
 		{"negative: the quoted nonce is wrong", v4, 56, true, replyNonce ^ 1, result{0, 1, 1, false}},
 		{"negative: the quoted nonce is zero", v4, 56, true, 0, result{0, 1, 1, false}},
 		{"negative: ipv6, the quoted nonce is wrong", v6, 56, true, replyNonce ^ 1, result{0, 1, 1, false}},
 		{"boundary: ipv4, only the header is quoted: kept as a hint", v4, 56, false, 0, result{0, 0, 1, true}},
 		{"negative: ipv6, only the header is quoted", v6, 56, false, 0, result{0, 1, 1, false}},
 		{"boundary: 8-byte payload, only the header is quoted", v4, 8, false, 0, result{0, 0, 1, true}},
-		{"corner: the request had no nonce, whatever is quoted", v4, 0, true, 12345, result{1, 0, 0, false}},
-		{"corner: the request had no nonce, header quoted", v4, 7, false, 0, result{1, 0, 0, false}},
-		{"corner: ipv6, the request had no nonce, header quoted", v6, 7, false, 0, result{1, 0, 0, false}},
+		{"corner: the request had no nonce, whatever is quoted", v4, 0, true, 12345, result{1, 0, 0, true}},
+		{"corner: the request had no nonce, header quoted", v4, 7, false, 0, result{1, 0, 0, true}},
+		{"corner: ipv6, the request had no nonce, header quoted", v6, 7, false, 0, result{1, 0, 0, true}},
 	}
 	for _, tc := range tests {
 		t.Run(tc.description, func(t *testing.T) {
@@ -161,7 +161,7 @@ func TestHandleICMPErrorNonce(t *testing.T) {
 				dst: tc.addr, seq: 7, hasSeq: true, nonce: tc.nonce, hasNonce: tc.quoted,
 				err: ICMPError{Kind: Unreachable},
 			})
-			got := result{failed: len(p.sink.failed), rejected: e.RejectedReplies(), left: e.queue.len(), hint: p.hint != nil}
+			got := result{failed: len(p.sink.results), rejected: e.RejectedReplies(), left: e.queue.len(), err: p.icmpErr != nil && p.icmpErr.Kind == Unreachable}
 			if got != tc.expected {
 				t.Errorf("%+v, want %+v", got, tc.expected)
 			}

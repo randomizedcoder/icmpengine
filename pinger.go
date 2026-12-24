@@ -58,29 +58,37 @@ type Result struct {
 
 // pingSink is where one Ping takes the results of its packets. Each pending
 // entry points at the sink of the Ping that sent it, so that several Pings to
-// one address can be in flight at once. Both channels are buffered to the
-// Ping's packet count and a packet resolves at most once, so a send to them
-// never blocks.
-type pingSink struct {
-	success chan pingSuccess
-	failed  chan pingFailed
-}
+// one address can be in flight at once.
+type pingSink struct{ results chan pingResult }
 
-// pingSuccess is passed from a receiver (or the fake-success expirer) to a Ping.
-type pingSuccess struct {
+// pingSinkSize is how many results can be in a sink unread. A send to it never
+// blocks: a Ping sends a packet only after it took the result of the one
+// before, and a packet resolves at most once, so there is one of those, and
+// one resultCanceled each from the caller's context and the engine's.
+const pingSinkSize = 3
+
+func newPingSink() pingSink { return pingSink{results: make(chan pingResult, pingSinkSize)} }
+
+// cancel tells the Ping that a context was canceled.
+func (s *pingSink) cancel() { s.results <- pingResult{outcome: resultCanceled} }
+
+// pingOutcome is what a pingResult says.
+type pingOutcome uint8
+
+const (
+	resultSuccess  pingOutcome = iota // answered in time
+	resultFailed                      // timed out, or an ICMP error; see pending.icmpErr
+	resultCanceled                    // no packet's: the caller or the engine gave up
+)
+
+// pingResult is passed to a Ping when a packet resolves, by a receiver, the
+// expirer or a fake success, and when the Ping is canceled. It has no pointers,
+// so that the channel is one allocation and a send needs no write barrier.
+type pingResult struct {
 	Pkt      int // index of the packet within the Ping
-	Send     time.Time
-	Received time.Time
 	RTT      time.Duration
 	HopLimit int // -1 if unknown
-}
-
-// pingFailed is passed to a Ping when a packet fails: from the expirer on
-// timeout (Err nil), or from the receiver on an ICMP error (Err set).
-type pingFailed struct {
-	Pkt  int // index of the packet within the Ping
-	Send time.Time
-	Err  *ICMPError
+	outcome  pingOutcome
 }
 
 // pingConfig holds the per-call options assembled from PingOption values.
@@ -155,13 +163,6 @@ func (e *Engine) Ping(ctx context.Context, addr netip.Addr, count int, interval 
 		timeout = pc.timeout
 	}
 
-	// Cancel this ping when either the caller's ctx or the engine shuts down.
-	pctx, cancel := context.WithCancel(ctx)
-	defer cancel()
-	// Also cancel this ping when the engine itself shuts down. AfterFunc does
-	// not create a context, so contextcheck's warning does not apply here.
-	defer context.AfterFunc(e.ctx, cancel)() //nolint:contextcheck
-
 	// Everything the packets share is built once, so that sending one
 	// allocates nothing: the destination, the wire bytes (patched per sequence)
 	// and the expiry-queue entries.
@@ -171,17 +172,21 @@ func (e *Engine) Ping(ctx context.Context, addr netip.Addr, count int, interval 
 		timeout: timeout,
 		pending: make([]pending, count),
 		wire:    uint16(echoHeaderLen + pc.payloadSize), //nolint:gosec // payloadSize <= maxPayloadSize
-		sink: pingSink{
-			// Buffered to count so receiver/expirer never block sending results.
-			success: make(chan pingSuccess, count),
-			failed:  make(chan pingFailed, count),
-		},
+		sink:    newPingSink(),
 	}
 	socket, err := e.registerPing(addr, proto)
 	if err != nil {
 		return Result{}, err
 	}
 	defer e.finishPing(&ps)
+	// A cancellation arrives like a result, so that the loop below waits on one
+	// channel. A context that cannot be canceled needs no watching.
+	if ctx.Done() != nil {
+		defer context.AfterFunc(ctx, ps.sink.cancel)()
+	}
+	// AfterFunc does not create a context, so contextcheck's warning does not
+	// apply here.
+	defer context.AfterFunc(e.ctx, ps.sink.cancel)() //nolint:contextcheck
 	ps.socket = socket
 	ps.base = e.reserveSeqBlock(count)
 	if !e.fakeSuccess {
@@ -196,6 +201,10 @@ func (e *Engine) Ping(ctx context.Context, addr netip.Addr, count int, interval 
 	canceled := false
 
 	for i := range count {
+		if ctx.Err() != nil || e.ctx.Err() != nil {
+			canceled = true
+			break
+		}
 		loopStart := time.Now()
 		drop := pc.dropProb > 0 && fakeDrop(pc.dropProb)
 
@@ -212,12 +221,12 @@ func (e *Engine) Ping(ctx context.Context, addr netip.Addr, count int, interval 
 			recordFailure(&result, sendErr, i)
 		case sendOK:
 			// Wait for this packet to resolve (reply, timeout, or cancellation).
-			select {
-			case ok := <-ps.sink.success:
-				recordSuccess(&result, &st, ok.RTT, ok.HopLimit, ok.Pkt != i)
-			case pf := <-ps.sink.failed:
-				recordFailure(&result, pf.Err, pf.Pkt)
-			case <-pctx.Done():
+			switch r := <-ps.sink.results; r.outcome {
+			case resultSuccess:
+				recordSuccess(&result, &st, r.RTT, r.HopLimit, r.Pkt != i)
+			case resultFailed:
+				recordFailure(&result, ps.pending[r.Pkt].icmpErr, r.Pkt)
+			case resultCanceled:
 				canceled = true
 			}
 		}
@@ -225,9 +234,13 @@ func (e *Engine) Ping(ctx context.Context, addr netip.Addr, count int, interval 
 			break
 		}
 
-		if i+1 < count && !pace.sleep(pctx, interval-time.Since(loopStart)) {
-			canceled = true
-			break
+		if wait := interval - time.Since(loopStart); i+1 < count && wait > 0 {
+			select {
+			case <-pace.start(wait):
+			case <-ps.sink.results:
+				// Packet i has resolved, so this is a cancellation: the next
+				// round finds it.
+			}
 		}
 	}
 
@@ -495,7 +508,7 @@ func (e *Engine) scheduleFakeSuccess(p *pending, rtt time.Duration) {
 		if !ok {
 			return
 		}
-		p.sink.success <- pingSuccess{Pkt: p.pkt, Send: p.send, Received: p.send.Add(rtt), RTT: rtt, HopLimit: -1}
+		p.sink.results <- pingResult{Pkt: p.pkt, RTT: rtt, HopLimit: -1}
 	})
 }
 
@@ -531,29 +544,27 @@ const (
 	sleepWoken                       // the wake channel was signaled first
 )
 
-// sleep waits for d (if positive) or until pctx is done, reporting false if
-// pctx was canceled first.
-func (it *sleepTimer) sleep(pctx context.Context, d time.Duration) bool {
-	return it.sleepOrWake(pctx, d, nil) == sleepDone
-}
-
-// sleepOrWake is sleep that also ends when wake is signaled. A nil wake never
-// is.
-func (it *sleepTimer) sleepOrWake(pctx context.Context, d time.Duration, wake <-chan struct{}) sleepResult {
-	if d <= 0 {
-		return sleepDone
-	}
+// start sets the timer to d and returns its channel. The wait before must be
+// over: the timer fired and was received from, or it was stopped.
+func (it *sleepTimer) start(d time.Duration) <-chan time.Time {
 	if it.t == nil {
 		it.t = time.NewTimer(d)
 	} else {
-		// The timer has fired and been received from, or was stopped: either
-		// way its channel is empty (and since Go 1.23 Reset guarantees it).
-		it.t.Reset(d)
+		it.t.Reset(d) // since Go 1.23 this also empties the channel
+	}
+	return it.t.C
+}
+
+// sleepOrWake waits for d (if positive), or until ctx is done or wake is
+// signaled. A nil wake never is.
+func (it *sleepTimer) sleepOrWake(ctx context.Context, d time.Duration, wake <-chan struct{}) sleepResult {
+	if d <= 0 {
+		return sleepDone
 	}
 	select {
-	case <-it.t.C:
+	case <-it.start(d):
 		return sleepDone
-	case <-pctx.Done():
+	case <-ctx.Done():
 		it.t.Stop()
 		return sleepCanceled
 	case <-wake:

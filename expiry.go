@@ -27,9 +27,11 @@ type pending struct {
 	wrote atomic.Int64
 	// sink is where the Ping that sent this packet takes its result.
 	sink *pingSink
-	// hint is an ICMP error about this packet that could not be checked
-	// against the nonce. It is reported only if the packet times out.
-	hint *ICMPError
+	// icmpErr is an ICMP error about this packet, reported if it fails. One
+	// that could not be checked against the nonce is only a hint: it waits
+	// here for the timeout. Written under the lock, or by whoever removed the
+	// entry before it sends the result; the Ping reads it after the result.
+	icmpErr *ICMPError
 	// nonce is the random value in the first 8 payload bytes of the echo
 	// request, which its reply must carry (valid if hasNonce).
 	nonce    uint64
