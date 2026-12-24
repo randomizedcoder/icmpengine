@@ -241,7 +241,7 @@ worse. None is assumed to help until a profile points at it.
 | 9 | Fewer allocations per Ping (below) | GC above about 5 % of CPU in A5-c1 | A5 |
 | 10 | State per Ping not sized by its count: one `pending` with a generation number and channels of 1, since a Ping waits for one packet at a time | about 250 B per packet allocated up front: 4 GB of heap in A1-10k, 18 GB in A1-65k at count 1,000 | A1, A5-c1000 |
 | 11 | Nothing that allocates or draws random numbers under `e.mu` (the tracker's map per address, the nonce): a long hold turns the mutex into a convoy | `sendPacket` holds 83 % of the mutex delay in F1 at 55k a second, 1.4 cores busy | F1, A5, E1 |
-| 12 | Split the tracker and `e.mu` into shards by target address | with several sockets, the wait for `e.mu` is the largest left in A1-1k, with about 30 % of the CPU idle ([results](./experiments/sockets.md)) | A1, F1 |
+| 12 | Split the tracker and `e.mu` into shards by target address. **[Planned](./tracker-sharding.md)** | with several sockets, the wait for `e.mu` is the largest left in A1-1k, with about 30 % of the CPU idle ([results](./experiments/sockets.md)) | A1, F1 |
 
 ### Allocations per Ping
 
