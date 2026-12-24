@@ -1,26 +1,114 @@
 # bench/load
 
-The harness for [docs/engine-load.md](../../docs/engine-load.md): `ieload`
-runs icmpengine in its own process against up to 131,072 targets behind hp2
-and hp3, and reports the rate, the RTT and whether every reply went to the
-right request. Read that document first; it describes the test bed, the
-counting and the matrix.
+The harness for [docs/engine-load.md](../../docs/engine-load.md): `ieload` runs
+icmpengine in its own process against up to 131,072 targets behind hp2 and hp3,
+and reports the rate, the RTT and whether every reply went to the right request.
 
-Its own Go module; it uses the engine from this checkout (`replace ../..`),
-so a run measures the working tree. `build.env` records the commit and
-whether the tree was clean.
+This file is how to run it. That document describes the test bed, the matrix and
+the counting; [docs/experiments](../../docs/experiments/README.md) has the
+comparisons made so far, each repeatable with one command.
+
+## What you need
+
+- **Hosts:** hp1 (runs the engine), hp2 and hp3 (answer the pings), joined by
+  25 GbE. Addresses and interfaces are at the top of `lib.sh`; `ENGINE` changes
+  the engine host.
+- **Access:** `ssh root@hp1`, `hp2` and `hp3` without a password.
+- **On this machine:** Go, `jq`, `rsync`, `ssh`; `shellcheck` for the tests.
+- **On the hosts:** `ethtool`, `nft`, `tc`, `curl`, `rsync`; on hp1 also `perf`,
+  for profiled runs, and `kexec`. `net.ipv4.ping_group_range` must include
+  root's group.
+
+On NixOS, a tool missing on this machine comes from `nix shell nixpkgs#jq`.
+
+## Step by step
+
+From `bench/load`:
+
+| step | command | it worked if |
+|---|---|---|
+| 1. Build and copy | `./build.sh` | it prints `ICMPENGINE_COMMIT` without `-dirty` |
+| 2. Add the targets | `./setup.sh` | it ends with `setup done`: it pings live and dead targets |
+| 3. All CPUs for the engine | `KEXEC_UNPROVEN=1 ./kexec.sh` | `ssh root@hp1 cat /sys/devices/system/cpu/isolated` prints an empty line |
+| 4. Run an experiment | `./experiment.sh sockets` | it ends with `experiment sockets finished` |
+| 5. Put the hosts back | `./teardown.sh --reboot` | it reports each host `as found` |
+
+- **Step 1** builds the engine of this checkout, uncommitted changes included.
+  Commit first if the result is to be kept: nobody can repeat a `-dirty` one.
+- **Step 2** is once per session; it records the state of the hosts in `state/`
+  for step 5, and refuses to run twice.
+- **Step 3** restarts hp1 without `isolcpus`, which otherwise leaves the engine
+  2 of 8 CPUs. It has gone wrong: read the header of
+  [`kexec-noisol.sh`](../blackbox/kexec-noisol.sh) first. A host that does not
+  come back needs a power cycle, so have a way to do that. If hp1 already runs
+  without isolation, it does nothing.
+- **Step 5** compares the hosts with the snapshot and fails if anything is left
+  changed.
+
+A run takes about 80 s: 10 s to warm up, 60 s measured, the rest around it.
+
+## Running part of it
+
+| command | what |
+|---|---|
+| `./experiment.sh NAME --dry-run` | the commands an experiment runs |
+| `ROWS="A1-1 A1-1k" RUNS=2 ./pass.sh` | some rows, twice each |
+| `ROWS="A1-1k" PROFILE=1 ./pass.sh` | one profiled run per row |
+| `OVERRIDE="TARGETS=4000" ./run.sh A2-8cpu 1` | one run, with one value of the row changed |
+| `./z0.sh` | what the responders can answer, with `trafgen`; once per test bed |
+| `ENGINE_REF=origin/main ./build.sh` | this harness with another commit's engine |
+| `./bin/ieload matrix` | every row; `-row ID` for one |
+
+Report on a pass:
 
 ```sh
-./build.sh && ./setup.sh
-./z0.sh                                      # responder capacity, with trafgen (once per test bed)
-ENGINE_REF=origin/main ./build.sh            # this harness, another commit's engine (before/after)
-./kexec.sh                                   # hp1 without CPU isolation (see ../blackbox/kexec-noisol.sh)
-ROWS="A1-1 A1-10 A1-100 A1-1k" RUNS=2 ./pass.sh
-./bin/ieload report -dir results/<date> -csv results/<date>/results.csv -summary results/<date>/summary.md
-./teardown.sh --reboot
+R=results/<date>
+./bin/ieload report -dir $R -csv $R/results.csv -summary $R/summary.md
 ```
 
-A run directory, `results/<date>/<row>/<run>/`:
+### Settings
+
+| variable | for | what |
+|---|---|---|
+| `ROWS`, `RUNS`, `PROFILE` | `pass.sh` | rows, repeats (default 2), profiled run instead |
+| `OUT_ROOT` | `pass.sh`, `run.sh` | where results go; default `results/<date>` |
+| `OUT` | `experiment.sh` | the same; default `results/<date>-NAME` |
+| `WARMUP_S` | `run.sh` and those above | warm-up, default 10 |
+| `OVERRIDE` | `run.sh` and `pass.sh` | row values to change, in one string; kept in `params.env` |
+| `ENGINE_REF`, `NO_COPY=1` | `build.sh` | another commit's engine; build only |
+
+In `OVERRIDE`, any value `ieload matrix -row ID` prints, and:
+
+| key | what | default |
+|---|---|---|
+| `KTS=false` | time replies when read, not by the kernel's timestamp | on |
+| `BATCH=1` | replies read per system call | the engine's, 32 |
+| `SOCKETS=4` | sockets per address family | 1 |
+| `RECEIVERS=8` | receivers per socket | the row's, 2 |
+| `MIX=` | no netem mix of delay and loss (F1 has one) | the row's |
+
+## Reading the results
+
+`summary.md` has the median of each row's runs. The columns that matter most:
+
+| column | CSV | what |
+|---|---|---|
+| sent/s, ok/s | `sent_per_s`, `ok_per_s` | requests sent, and answered in time |
+| µs CPU/packet | `cpu_us_per_packet` | CPU of the process per request |
+| RTT | `rtt_p50_us`, `rtt_p99_us` | from the write to the kernel's receive time |
+| write delay | `wd_p50_us`, `wd_p99_us` | how long requests waited to be sent |
+| read delay | `rd_p50_us`, `rd_p99_us` | how long replies waited to be read |
+| success % | `live_success_pct` | of targets that answer |
+| late | `late` | replies that arrived after their timeout |
+
+- The delays are upper bounds of buckets that double, so 512 means 256–512 µs.
+- Only valid runs count. `runs (valid)` shows them, and `reason` in the CSV says
+  why one is not: the responders or the measuring were the limit, not the
+  engine. Repeat it.
+- With 2 runs a row, take differences under about 2 % as noise. An experiment
+  compares variants run in turns; a comparison with another day's is weaker.
+
+Each run's directory, `<row>/<run>/`:
 
 | file | from |
 |---|---|
@@ -32,4 +120,31 @@ A run directory, `results/<date>/<row>/<run>/`:
 | `prof/` | profiled runs only |
 | `done` | written last; `pass.sh` skips runs that have it |
 
-Tests: `go vet ./... && go test -race ./...` and `shellcheck -x *.sh`.
+Git keeps `results.csv` and `summary.md`; the rest stays on this machine.
+
+Profiles, from a profiled run's directory:
+
+```sh
+go tool pprof -top prof/cpu.pprof      # where the CPU goes
+go tool pprof -top prof/block.pprof    # what goroutines wait for
+go tool pprof -top prof/mutex.pprof    # who holds the locks they wait for
+less prof/perf.txt                     # the kernel's side
+```
+
+A profiled run is slower; take no rates from it.
+
+## When something goes wrong
+
+- **A run fails:** `pass.log` in the results directory has the output. Start the
+  same command again: it repeats only what is missing. On a later day, set
+  `OUT` (or `OUT_ROOT`) to the directory it began in.
+- **`setup.sh` says a setup is in place:** a session was not torn down. Go on
+  with it, or run `./teardown.sh`.
+- **A host restarted:** `./setup.sh --routes-only`.
+- **`teardown.sh` finds a difference:** it is in `state/diff-<host>.txt`. A
+  normal reboot of the host clears everything the harness changes.
+
+## Tests
+
+`go vet ./... && go test -race ./...` and `shellcheck -x *.sh`. It is its own Go
+module and uses the engine of this checkout (`replace ../..`).

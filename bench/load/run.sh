@@ -8,7 +8,8 @@
 # example to repeat a row at the knee found in A1; it is recorded in
 # params.env. OVERRIDE="KTS=false" times replies when read, not by the
 # kernel's receive timestamp; OVERRIDE="BATCH=1" reads one reply per system
-# call.
+# call; OVERRIDE="SOCKETS=4" opens four sockets per address family, each with
+# RECEIVERS receivers.
 
 source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
 
@@ -93,7 +94,7 @@ on "$ENGINE" "
   systemd-run -q --unit=ieload --collect -p LimitNOFILE=65536 -E GOMAXPROCS=$CPUS \
     $REMOTE_DIR/ieload run -live $LIVE -dead $DEAD -targets $TARGETS -dead-pct $DEAD_PCT -family $FAMILY \
       -count $COUNT -interval ${INTERVAL_US}us -timeout ${TIMEOUT_MS}ms -payload $PAYLOAD \
-      -warmup ${WARMUP_S}s -measure ${MEASURE_S}s -receivers $RECEIVERS -backend $BACKEND ${KTS:+-kernel-timestamps=$KTS} ${BATCH:+-receive-batch $BATCH} \
+      -warmup ${WARMUP_S}s -measure ${MEASURE_S}s -receivers $RECEIVERS -backend $BACKEND ${KTS:+-kernel-timestamps=$KTS} ${BATCH:+-receive-batch $BATCH} ${SOCKETS:+-sockets $SOCKETS} \
       ${MIX:+-mix $MIX} -delay-ms $DELAY_MS -jitter-ms $JITTER_MS -listen 127.0.0.1:$METRICS_PORT $prof_flags ${extra[*]} \
       -linger 2s -summary $REMOTE_DIR/summary.json
   for _ in \$(seq 50); do curl -sf -o /dev/null http://127.0.0.1:$METRICS_PORT/metrics && break; sleep 0.1; done

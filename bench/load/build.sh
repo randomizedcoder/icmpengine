@@ -26,10 +26,16 @@ if [[ -n "$ENGINE_REF" ]]; then
   go mod edit -replace "github.com/randomizedcoder/icmpengine=$tmp/src" "$tmp/go.mod"
   modfile=(-modfile "$tmp/go.mod")
   # An engine before kernel timestamps lacks their API (engine_old.go).
-  grep -q 'func WithKernelTimestamps' "$tmp"/src/*.go || modfile+=(-tags oldengine)
+  # One before several sockets per family lacks theirs (engine_nosockets.go).
+  if ! grep -q 'func WithKernelTimestamps' "$tmp"/src/*.go; then
+    modfile+=(-tags oldengine)
+  elif ! grep -q 'func WithSockets' "$tmp"/src/*.go; then
+    modfile+=(-tags nosockets)
+  fi
 else
   dirty=""
-  [[ -z "$(git -C "$HERE" status --porcelain -- ../.. 2>/dev/null)" ]] || dirty="-dirty"
+  # Results are not part of the build; those of an earlier run do not count.
+  [[ -z "$(git -C "$HERE" status --porcelain -- ../.. ':(exclude,top)bench/*/results/*' 2>/dev/null)" ]] || dirty="-dirty"
   commit="$(git -C "$HERE" rev-parse --short HEAD)$dirty"
 fi
 

@@ -97,7 +97,8 @@ func cmdRun(ctx context.Context, args []string) error {
 		mix       = fs.String("mix", "", "mix of RTT bands on the responder, for the RTT floors")
 		delayMS   = fs.Int("delay-ms", 0, "netem delay on the responder, for the RTT floor")
 		jitterMS  = fs.Int("jitter-ms", 0, "netem jitter on the responder, for the RTT floor")
-		receivers = fs.Int("receivers", 2, "receiver goroutines per family")
+		receivers = fs.Int("receivers", 2, "receiver goroutines per socket")
+		sockets   = fs.Int("sockets", 1, "ICMP sockets per family")
 		backend   = fs.String("backend", "dary", "expiry backend")
 		listen    = fs.String("listen", "127.0.0.1:9116", "address for /metrics and /debug/pprof (loopback: pprof has no auth); empty for none")
 		mutexFrac = fs.Int("mutex-fraction", 0, "runtime.SetMutexProfileFraction; 0 for off")
@@ -157,7 +158,11 @@ func cmdRun(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
-	ktsOpts = append(ktsOpts, batchOpts...)
+	sockOpts, err := socketsPerFamily(*sockets)
+	if err != nil {
+		return err
+	}
+	ktsOpts = append(append(ktsOpts, batchOpts...), sockOpts...)
 	eng, err := icmpengine.New(append([]icmpengine.Option{
 		icmpengine.WithLogger(logger),
 		icmpengine.WithTimeout(*timeout),

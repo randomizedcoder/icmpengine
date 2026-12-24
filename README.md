@@ -98,6 +98,18 @@ The engine logs via `log/slog`. Pass `icmpengine.WithLogger(l)` to supply a
 `*slog.Logger`, or omit it (or pass `nil`) to disable logging entirely — there is
 no logging dependency to pull in.
 
+### High packet rates
+
+An engine opens one ICMP socket per address family, and writes to one socket
+take turns. That limits it to roughly 200,000 echo requests a second, whatever
+the number of CPUs. `WithSockets(n)` opens n sockets per family, so that writes
+to different sockets run in parallel. Each has its own receivers: `WithReceivers`
+counts per socket. A target always uses the same socket, so more sockets help
+with many targets, not with many Pings to one. The default is 1.
+
+[docs/experiments](docs/experiments/README.md) has the measurements behind the
+defaults, and how to repeat them.
+
 ### Per-ping timeouts
 
 `WithTimeout` sets the engine's default, but each `Ping` (and each `PingAll`

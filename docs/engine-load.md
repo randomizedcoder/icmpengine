@@ -1,9 +1,13 @@
 # icmpengine under load on 25 GbE
 
 A plan for finding the limits of icmpengine itself on the hp1–hp3 test bed,
-and for testing changes that move them. **Status: harness built and smoke
-tested (2026-12-23); no measured pass yet.** The engine is at `origin/main`
-`84c8cfa` (concurrent Pings to one address, reply nonces).
+and for testing changes that move them. To run any of it, see the runbook in
+[`bench/load/README.md`](../bench/load/README.md); for what the changes did, see
+[the experiments](./experiments/README.md).
+
+**Status (2026-12-24):** the A1 ceiling is measured ([first
+pass](#first-pass-on-8-cpus-2026-12-23), engine `84c8cfa`) and three changes
+followed; the rest of the matrix has not been run.
 
 ## Why
 
@@ -86,18 +90,10 @@ responder had 2 CPUs for its tasks; interrupts are not isolated.
 | `ieload matrix` | the test matrix (`matrix.go` is the single source; also the mixes and the 2 s limit per Ping) |
 | `ieload report` | run directories → CSV and a Markdown table of medians |
 | `bbcmp collect` (from `bench/blackbox`) | once a second: process CPU, `/metrics`, ICMP and IP counters, ping socket drops and queue (`/proc/net/icmp`, `icmp6`), softirq time per CPU, NIC counters from `ethtool -S` |
+| `experiment.sh`, `experiments/*.conf` | a comparison of variants: every pass and report of [an experiment](./experiments/README.md) |
 | `build.sh`, `setup.sh`, `kexec.sh`, `run.sh`, `pass.sh`, `teardown.sh` | as in `bench/blackbox`; `teardown.sh` fails if a host is not left as it was found |
 
-```sh
-cd bench/load
-./build.sh && ./setup.sh
-./kexec.sh                                       # hp1 without CPU isolation
-ROWS="A1-1 A1-10 A1-100 A1-1k A1-10k A1-65k" RUNS=2 ./pass.sh
-ROWS="A1-1k" PROFILE=1 ./pass.sh                 # one profiled run per row
-OVERRIDE="TARGETS=4000" ./run.sh A2-8cpu 1       # repeat a row at the knee A1 found
-./bin/ieload report -dir results/<date> -csv results/<date>/results.csv -summary results/<date>/summary.md
-./teardown.sh --reboot
-```
+How to use them: [`bench/load/README.md`](../bench/load/README.md).
 
 ### Load
 
@@ -235,10 +231,10 @@ worse. None is assumed to help until a profile points at it.
 | # | candidate | the signal that justifies it | rows |
 |---|---|---|---|
 | 1 | Do not reset the read deadline on every read; closing the socket already ends the receiver | runtime timer functions in the CPU profile | A1, B1 |
-| 2 | `recvmmsg` (own `Syscall6` path, `WithReceiveBatch`, default 32), one `e.mu` hold per batch. Done: see below | `recvmsg` share in `perf`; few packets per wake-up | A1, A3, B1 |
-| 3 | **Next** (the write-lock ceiling, see "Send time at the write"). Several sockets per family, each with its receiver and its own tracker lock; targets hashed to a socket (each socket also has its own 16-bit sequence space) | the socket's spin lock in `perf`; contention in the mutex profile; D3 above A1 | A1–A3, D3, F1 |
+| 2 | `recvmmsg` (own `Syscall6` path, `WithReceiveBatch`, default 32), one `e.mu` hold per batch. **Done:** [results](./experiments/receive-batch.md) | `recvmsg` share in `perf`; few packets per wake-up | A1, A3, B1 |
+| 3 | Several sockets per family (`WithSockets`), each with its receivers; targets hashed to a socket. **Built, [not measured](./experiments/sockets.md).** The tracker and its lock stay shared until a profile says otherwise | the socket's spin lock in `perf`; contention in the mutex profile; D3 above A1 | A1–A3, D3, F1 |
 | 4 | Nonce generator per shard or per Ping, not under the engine lock | ChaCha8 under the lock in the mutex profile | A1 |
-| 5 | Kernel receive timestamps (`SO_TIMESTAMPNS`) for the RTT, and the read delay (read time − kernel time) as a histogram: accuracy first; `recvmmsg` (2) is then safe. Done: see below | RTT p99 growth in B1; F1's 10 % late at 1.4 cores | A1, F1 |
+| 5 | Kernel receive timestamps (`SO_TIMESTAMPNS`) for the RTT, and the read delay (read time − kernel time) as a histogram: accuracy first; `recvmmsg` (2) is then safe. **Done:** [results](./experiments/kernel-timestamps.md) | RTT p99 growth in B1; F1's 10 % late at 1.4 cores | A1, F1 |
 | 6 | `sendmmsg` through a sender goroutine, only if sends dominate after 1–3 (it changes when each packet leaves) | `sendmsg` share | A1, B1 |
 | 7 | PGO from the A1 profile (`nix run .#pgo-profile`) | none needed | all of A |
 | 8 | Host: interrupt coalescing, `busy_read`, RSS channels, `rmem` | softirq share, RTT tail | B1, E1 |
@@ -340,140 +336,19 @@ Engine `84c8cfa`, 2 runs per row, every run valid.
   A1-10 about 130: the cost per Ping, under the lock, is the suspect, to be
   checked with A5 and E1.
 
-### Kernel timestamps on 8 CPUs (2026-12-23)
+### Experiments
 
-Same host state. One build (`84c8cfa` plus kernel timestamps, no batching),
-timestamps on (the default) against `-kernel-timestamps=false`, 2 runs per
-row, interleaved, every run valid. Compare on with off only: this build also
-has the late-reply fix, so its rates are not those of the first pass.
+Each has its own document with the question, the commands to repeat it, the
+results and the conclusion; [the index](./experiments/README.md) lists them.
 
-| row | stamps | sent/s | µs CPU per packet | RTT p50 | RTT p99 | success | late | read delay p50 / p99 |
-|---|---|---|---|---|---|---|---|---|
-| A1-1 | on | 21,732 | 29.16 | 34 µs | 47 µs | 100 % | 0 | 8 / 16 µs |
-| A1-1 | off | 21,746 | 28.77 | 42 µs | 55 µs | 100 % | 0 | |
-| A1-100 | on | 204,070 | 13.43 | 238 µs | 850 µs | 100 % | 0 | 256 / 512 µs |
-| A1-100 | off | 204,636 | 13.24 | 446 µs | 1.11 ms | 100 % | 0 | |
-| A1-1k | on | 149,131 | 18.52 | 115 µs | 366 µs | 100 % | 0 | 8 / 16 ms |
-| A1-1k | off | 152,206 | 18.37 | 6.3 ms | 9.9 ms | 100 % | 0 | |
-| A1-10k | on | 124,222 | 21.15 | 93 µs | 328 µs | 95.4 % | 0 | 131 / 131 ms |
-| A1-10k | off | 126,021 | 21.03 | 75 ms | 95 ms | 95.2 % | 357,409 | |
-| F1 | on | 55,390 | 23.96 | 136 µs | 1.61 ms | 84.3 % | 0 | 0.2 / 8 ms |
-| F1 | off | 55,395 | 23.75 | 406 µs | 4.64 ms | 84.9 % | 59,614 | |
-| F1 no mix | on | 55,331 | 23.70 | 183 µs | 2.13 ms | 93.4 % | 0 | 0.5 / 8 ms |
-| F1 no mix | off | 55,327 | 23.78 | 709 µs | 4.72 ms | 93.5 % | 136,519 | |
-
-Read-delay quantiles are bucket upper bounds (powers of 2 µs).
-
-- **Cost: within the gate.** Timestamps add 0.4–1.4 % CPU per packet
-  (largest at A1-1 and A1-100) and change the rate by at most 2 % (A1-1k);
-  F1 no mix is 0.3 % cheaper, so that much is noise. Phase 3 goes ahead.
-- **RTT is now the wire's.** In closed loop the queue moves out of the RTT
-  and into the read delay: A1-1k's p50 falls from 6.3 ms to 115 µs, with an
-  8 ms read delay; A1-10k's from 75 ms to 93 µs, with 131 ms. Even A1-1 sheds
-  8 µs, the receiver's wake-up.
-- **No reply arrived after its timeout.** With stamps, late is 0 in every
-  row: all of the 60k–360k late replies per run without them reached the
-  host in time and were read late.
-- **Success did not rise.** F1 stays at 84 %, F1 no mix at 93.4 %. The
-  replies that counted as late now find their packet already reported by the
-  expirer (a loss, by the "arrival decides, no grace" rule) instead. In F1
-  no mix, 3.1 M of 3.3 M replies were matched, and 2.9 % of them were read
-  more than 4 ms after they arrived, against a 5 ms timeout. The loss is the receive backlog
-  during F1's bursts (10k Pings send together every 200 ms), and only a
-  faster receive path (phase 3) or a grace period would recover it.
-- **A1-10k had socket drops with stamps on** (4,400–4,800 a run, none off).
-  The socket queue was full either way (131 ms read delay); the timestamp
-  control message may tip it over. Not followed up.
-
-### Receive batching on 8 CPUs (2026-12-23)
-
-Same host state. One build (the above plus `recvmmsg`), batch 32 (the
-default) against `-receive-batch 1`, 2 runs per row, interleaved, every run
-valid. Timestamps on in both.
-
-| row | batch | sent/s | µs CPU per packet | CPU cores | RTT p50 | RTT p99 | success | late | read delay p50 / p99 | socket drops a run |
-|---|---|---|---|---|---|---|---|---|---|---|
-| A1-1 | 32 | 22,025 | 28.07 | 0.62 | 35 µs | 47 µs | 100 % | 0 | 8 / 16 µs | 0 |
-| A1-1 | 1 | 19,459 ¹ | 29.19 | 0.57 | 34 µs | 85 µs | 100 % | 0 | 8 / 16 µs | 0 |
-| A1-100 | 32 | 211,504 | 11.08 | 2.34 | 401 µs | 1.19 ms | 100 % | 0 | 16 / 128 µs | 0 |
-| A1-100 | 1 | 200,368 | 13.73 | 2.75 | 215 µs | 797 µs | 100 % | 0 | 256 / 512 µs | 0 |
-| A1-1k | 32 | 173,373 | 13.66 | 2.37 | 5.7 ms | 22.5 ms | 100 % | 0 | 16 / 256 µs | 0 |
-| A1-1k | 1 | 147,749 | 18.64 | 2.75 | 114 µs | 354 µs | 100 % | 0 | 8 / 16 ms | 0 |
-| A1-10k | 32 | 155,449 | 16.09 | 2.50 | 62 ms | 69 ms | 76.4 % | 11,650 | 16 µs / 1.5 ms | 0 |
-| A1-10k | 1 | 123,575 | 21.21 | 2.62 | 92 µs | 326 µs | 95.2 % | 0 | 131 / 131 ms | 770–4,640 |
-| F1 | 32 | 55,365 | 21.33 | 1.18 | 151 µs | 1.79 ms | 87.5 % | 592 | 16 µs / 4 ms | 0 |
-| F1 | 1 | 55,384 | 24.12 | 1.34 | 137 µs | 1.68 ms | 83.5 % | 0 | 192 µs / 8 ms | 0 |
-| F1 no mix | 32 | 55,350 | 20.74 | 1.15 | 177 µs | 1.84 ms | 99.9 % | 124 | 32 µs / 8 ms | 0 |
-| F1 no mix | 1 | 55,326 | 23.81 | 1.32 | 183 µs | 2.14 ms | 92.6 % | 0 | 512 µs / 8 ms | 0 |
-
-¹ One run of the two at 17,087 a second (p99 123 µs); the other 21,832.
-
-- **Cheaper per packet.** Batch 32 takes 12–14 % less CPU per packet in F1,
-  19 % in A1-100, 24–27 % in A1-1k and A1-10k; A1-1, one reply at a time,
-  gains 4 %. The batch-1 rows match phase 2's timestamps-on rows.
-- **F1 without the mix: 92.6 % → 99.9 %.** The receivers drain F1's bursts
-  fast enough that the expirer no longer reports replies still queued (read
-  delay p50 512 → 32 µs). With the mix, 83.5 → 87.5 %; the rest are the
-  mix's own losses and delays, now counted as late (592) where they arrive
-  while the packet is outstanding.
-- **The ceiling moved, a little.** A1-100 rises 6 % to 212k a second and
-  A1-1k 17 % to 173k, on fewer cores (2.3–2.5): the receive path was not the
-  only thing serialising, and what is left is on the send side.
-- **Past the ceiling, the queue moves to the send side.** In closed loop
-  the time per round is fixed by the target count (Little's law), and with
-  the receive queue gone (A1-1k read delay p99 16 ms → 256 µs) it shows in
-  the RTT instead: A1-1k's p50 is 5.7 ms. The send time is taken under `e.mu`
-  before the packet is written, so a Ping goroutine waiting to be scheduled
-  or for the socket's write lock adds to the RTT. In A1-10k (100 ms timeout)
-  that wait passes the timeout for a quarter of the packets: every reply
-  reaches the host (kernel in = out, 155k a second), but only 118k a second
-  match a packet not yet reported, as with batch 1. Success is 76 % against
-  95 %; the success rate per second is the same, and batch 1 hid its
-  backlog in the socket queue, where arrival times excuse it, and lost some
-  of it as socket drops.
-- **Next:** take the send time when the packet is written (after
-  `WriteTo`, or a kernel transmit timestamp) so that RTT is the wire's on
-  both sides, then the send-side serialisation (candidates 3 and 11).
-
-### Send time at the write on 8 CPUs (2026-12-23)
-
-The RTT now counts from when the write of the request returned (a stamp
-after `WriteTo`, stored atomically in the pending entry), and the wait from
-registration to then is a new histogram, `Engine.WriteDelays()`
-(`write_delay` in the summary, `wd_p50_us` and `wd_p99_us` in the CSV).
-Registration still starts the timeout, so a request that waits to be written
-still counts against it. A reply whose kernel time comes before the stored
-write time (on loopback the reply is made inside the `sendto`) is timed from
-registration and not counted as a write delay. Batch 32, stamps on, 2 runs
-a row (`results/2026-12-23-wstamp`), against the batch-32 runs above:
-
-| row | sent/s | µs CPU/packet | RTT p50 / p99 µs | success % | write delay p50 / p99 µs |
-|---|---|---|---|---|---|
-| A1-1 | 21,940 (22,025) | 28.12 (28.07) | 30 / 42 (35 / 47) | 100 | 8 / 8 |
-| A1-100 | 209,608 (211,504) | 11.12 (11.08) | 109 / 339 (401 / 1,192) | 100 | 512 / 2,048 |
-| A1-1k | 169,281 (173,373) | 13.89 (13.66) | 92 / 336 (5,669 / 22,479) | 100 | 8,192 / 32,768 |
-| A1-10k | 154,800 (155,449) | 16.11 (16.09) | 79 / 310 (62,390 / 68,682) | 76.3 (76.4) | 65,536 / 131,072 |
-| F1 | 55,352 | 21.45 (21.33) | 46 / 306 (151 / 1,794) | 87.5 (87.5) | 96 / 2,048 |
-| F1 no mix | 55,340 | 20.82 (20.74) | 48 / 308 (177 / 1,843) | 99.87 (99.89) | 128 / 2,048 |
-
-- **The RTT is the wire's.** p50 is 46–109 µs in every row, whatever the
-  load; the backlog shows as write delay (A1-1k p50 8 ms, A1-10k 65 ms with
-  p99 past the 100 ms timeout, which is why a quarter of A1-10k times out).
-- **No cost:** within ±2 % per packet, inside the run-to-run spread.
-- **Where the write delay goes:** the profiled A1-1k run's block profile is
-  97.7 % `internal/poll.(*fdMutex).rwlock` from `WriteTo`: Go lets one
-  write at a time through a socket. `e.mu`'s delay is 119 s against
-  56,311 s of it. In the CPU profile the write takes 18.2 s of 20 s, 0.91
-  cores, at about 165k a second: 5.5 µs a write, so one socket cannot write
-  much more than 180–200k a second. That is the ceiling of every A1 row.
-- **F1** (open loop, 1.2 cores) does not reach it: its blocking is all in
-  the Pings' waits, and its mutex delay is still `sendPacket` (48 %) and
-  `finishPing` (23 %).
-- **Next:** several sockets per family (candidate 3). Each has its own
-  write lock in Go and in the kernel, so the writes run in parallel.
-  Candidate 11 (less under `e.mu`) matters less than the profile before
-  batching suggested; `sendmmsg` (6) would cut the cost of each write but
-  still one at a time per socket.
+- [Kernel receive timestamps](./experiments/kernel-timestamps.md) (candidate 5):
+  the RTT is now the wire's on the receive side, for about 1 % CPU.
+- [Receive batching](./experiments/receive-batch.md) (candidate 2): 12–27 % less
+  CPU per packet under load; the ceiling rises to 212k a second.
+- [Send time at the write](./experiments/send-time.md): the RTT is the wire's on
+  the send side too; the ceiling is the socket's write lock.
+- [Several sockets per family](./experiments/sockets.md) (candidate 3): not run
+  yet.
 
 ## Unit tests
 
@@ -876,6 +751,81 @@ The whole batch counts 2 late, 1 rejected and 3 read delays.
 `TestWithReceiveBatch`: 1, 32 and 1,024 accepted; 0, 1,025 and −1 rejected.
 
 In `bench/blackbox`, for the collector:
+
+`TestWithSockets`
+
+| kind | description | expected |
+|---|---|---|
+| positive | 4 sockets | accepted |
+| boundary | 1 | accepted |
+| boundary | 64 | accepted |
+| boundary | 65 | error |
+| negative | 0 | error |
+| negative | −1 | error |
+| corner | option not given | 1 per family |
+
+Each accepted row also has one read-delay and one write-delay histogram per
+receiver of every socket.
+
+`TestSocketIndex` (also 0 allocations)
+
+| kind | description | expected |
+|---|---|---|
+| positive | 1,000 consecutive IPv4 addresses over 4 | 200–300 each |
+| positive | 1,000 consecutive IPv6 addresses over 4 | 200–300 each |
+| positive | one IPv4 address in each of 1,000 /24s over 8 | 80–170 each |
+| boundary | n = 1 | all on socket 0 |
+| boundary | n = 64 | every socket used, at most 40 each |
+| corner | the same address every time | one socket |
+| corner | n = 3, not a power of two | 270–400 each |
+
+`TestOpenSocketsPartial` (4 sockets a family; opens fail by injection)
+
+| kind | description | expected |
+|---|---|---|
+| positive | none fail | 4 and 4 open |
+| negative | every IPv4 socket fails | IPv4 unavailable, IPv6 has 4 |
+| boundary | only the last IPv4 socket fails | the first 3 closed, IPv4 unavailable, IPv6 has 4 |
+| corner | the 3rd IPv4 socket fails and `WithSource` is IPv4 | `Start` fails, none left open |
+| corner | the 3rd socket of both families fails | `Start` fails with the ping-group hint, none left open |
+
+`TestSocketsLoopback` (real sockets; skipped without ping sockets)
+
+| kind | description | expected |
+|---|---|---|
+| positive | 4 sockets, 50 IPv4 targets × 20 | 1,000 successes; each socket's receivers read the replies of the targets that hash to it |
+| positive | 2 sockets, ::1 × 20 | 20 successes, on its socket |
+| boundary | 1 socket, 50 IPv4 targets × 20 | 1,000 successes, all on socket 0 |
+
+`TestSocketsClose` (3 s read deadline; `Close` within 1.5 s, no goroutine left)
+
+| kind | description | expected |
+|---|---|---|
+| corner | 4 sockets with 4 receivers each, idle | prompt |
+| corner | the same, during Pings | prompt |
+| corner | closed while the receivers are still starting, 50 times | prompt |
+
+`TestApplyDontFragmentSetsSockopt` gains: 2 IPv4 sockets → the option is set on
+both.
+
+`TestSocketsPerFamily` (`-sockets`): 4 and 1 → the engine is built; 0 and 65 →
+error.
+
+`TestExperimentDryRun` (`experiment.sh --dry-run`)
+
+| kind | description | expected |
+|---|---|---|
+| positive | 2 variants, 2 runs | 4 passes, by repeat then variant, then 2 reports |
+| positive | a profiled variant | once, after the measured ones |
+| boundary | only comments and blank lines | error: no variants |
+| boundary | 0 runs | error naming the line |
+| negative | unknown experiment | error listing the known ones |
+| negative | a missing field | error naming the line |
+| corner | an override of two settings, no newline at the end | passed on whole |
+| corner | two variants with one dir | error |
+
+`TestExperimentFiles`: every conf file parses, uses rows of the matrix, and has
+a document that the index links; every document has its conf file.
 
 `TestParseICMPSockets`
 

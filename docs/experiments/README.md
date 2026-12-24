@@ -1,0 +1,29 @@
+# Performance experiments
+
+Each compares variants of the engine on the hp1–hp3 test bed. The
+[runbook](../../bench/load/README.md) says how to prepare the hosts and read the
+results; [engine-load.md](../engine-load.md) describes the test bed, the rows
+(A1, F1 and so on) and how things are counted.
+
+| experiment | date | conclusion |
+|---|---|---|
+| [Kernel receive timestamps](kernel-timestamps.md) | 2026-12-23 | The milliseconds were replies waiting to be read, not the network. Costs about 1 % CPU. On by default |
+| [Receive batching](receive-batch.md) | 2026-12-23 | 12–27 % less CPU per packet; ceiling up to 212k a second. 32 by default |
+| [Send time at the write](send-time.md) | 2026-12-23 | The rest of the wait is for the socket's write lock, which is the ceiling |
+| [Several sockets per family](sockets.md) | not run yet | |
+
+## Adding one
+
+1. `bench/load/experiments/NAME.conf`: the variants. `experiment.sh`'s header
+   gives the format. A setting that has no flag yet needs one in `ieload` and
+   in `run.sh`.
+2. `docs/experiments/NAME.md`, with the headings of the others: Question,
+   Change, Run it, Expect, Results, Conclusion. Write everything up to Expect
+   before running it.
+3. A line in the table above. `go test` in `bench/load` checks that the conf,
+   the document and the link are all there.
+4. Commit the engine change, build, and run from the clean commit, so that
+   `params.env` names an engine that can be checked out again.
+5. Fill in Results (date, directory, commit, kernel, Go version, table) and
+   Conclusion, and commit them with each variant's `results.csv` and
+   `summary.md`.
