@@ -132,3 +132,118 @@ func TestHopLimitLoopback(t *testing.T) {
 		})
 	}
 }
+
+// TestKernelTimestampsLoopback checks that loopback replies carry the kernel's
+// receive time when kernel timestamps are on, and that they are timed when
+// read when they are off: ReadDelays counts only stamped replies.
+func TestKernelTimestampsLoopback(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("kernel receive timestamps are read on linux only")
+	}
+	skipUnlessNonPrivICMP(t)
+	tests := []struct {
+		description string
+		on          bool
+		addr        string
+		expected    uint64 // replies counted in ReadDelays
+	}{
+		{"positive: stamps on, 10 IPv4 pings", true, "127.0.0.1", 10},
+		{"positive: stamps on, 10 IPv6 pings", true, "::1", 10},
+		{"negative: stamps off, 10 IPv4 pings", false, "127.0.0.1", 0},
+	}
+	for _, tc := range tests {
+		t.Run(tc.description, func(t *testing.T) {
+			eng, ctx := startRealEngine(t, icmpengine.WithKernelTimestamps(tc.on))
+			res, err := eng.Ping(ctx, netip.MustParseAddr(tc.addr), 10, time.Millisecond)
+			if err != nil {
+				t.Fatalf("Ping: %v", err)
+			}
+			if res.Successes != 10 {
+				t.Fatalf("successes = %d, want 10", res.Successes)
+			}
+			if got := eng.ReadDelays().Total(); got != tc.expected {
+				t.Errorf("ReadDelays().Total() = %d, want %d", got, tc.expected)
+			}
+			for _, rtt := range res.RTTs {
+				if rtt <= 0 || rtt > time.Second {
+					t.Errorf("RTT %v outside (0, 1s]", rtt)
+				}
+			}
+		})
+	}
+}
+
+// TestReceiveBatchLoopback pings many loopback addresses at once, so that
+// replies queue up and receivers read several per call, at each batch size.
+func TestReceiveBatchLoopback(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("receive batching is linux only")
+	}
+	skipUnlessNonPrivICMP(t)
+	const (
+		addrs = 50
+		count = 20
+	)
+	tests := []struct {
+		description string
+		batch       int
+		expected    int // successes
+	}{
+		{"positive: batch 32 (the default)", 32, addrs * count},
+		{"boundary: batch 1 reads one at a time", 1, addrs * count},
+		{"boundary: batch 1024, the largest", 1024, addrs * count},
+	}
+	for _, tc := range tests {
+		t.Run(tc.description, func(t *testing.T) {
+			eng, ctx := startRealEngine(t, icmpengine.WithReceiveBatch(tc.batch))
+			var targets []icmpengine.Target
+			for i := range addrs {
+				targets = append(targets, icmpengine.Target{Addr: netip.AddrFrom4([4]byte{127, 0, 1, byte(i + 1)}), Count: count})
+			}
+			results, err := eng.PingAll(ctx, addrs, targets)
+			if err != nil {
+				t.Fatalf("PingAll: %v", err)
+			}
+			got := 0
+			for _, r := range results {
+				got += r.Successes
+			}
+			if got != tc.expected {
+				t.Errorf("successes = %d, want %d", got, tc.expected)
+			}
+			if d := eng.ReadDelays().Total(); d != uint64(tc.expected) {
+				t.Errorf("read delays = %d, want %d", d, tc.expected)
+			}
+			// On loopback the kernel makes the reply inside the sendto, so
+			// it arrives before the write returns and is timed from the
+			// registration: few or no write delays are counted.
+			if d := eng.WriteDelays().Total(); d > uint64(tc.expected) {
+				t.Errorf("write delays = %d, want at most %d", d, tc.expected)
+			}
+		})
+	}
+}
+
+// TestWithReceiveBatch checks the range New accepts.
+func TestWithReceiveBatch(t *testing.T) {
+	tests := []struct {
+		description string
+		n           int
+		expected    bool // New succeeds
+	}{
+		{"positive: 32", 32, true},
+		{"boundary: 1", 1, true},
+		{"boundary: 1024", 1024, true},
+		{"negative: 0", 0, false},
+		{"negative: 1025", 1025, false},
+		{"corner: negative", -1, false},
+	}
+	for _, tc := range tests {
+		t.Run(tc.description, func(t *testing.T) {
+			_, err := icmpengine.New(icmpengine.WithReceiveBatch(tc.n))
+			if (err == nil) != tc.expected {
+				t.Errorf("New(WithReceiveBatch(%d)) error = %v, want success %t", tc.n, err, tc.expected)
+			}
+		})
+	}
+}

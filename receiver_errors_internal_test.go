@@ -18,6 +18,7 @@ import (
 type readResult struct {
 	data     []byte
 	hopLimit int
+	kernel   time.Time
 	peer     net.Addr
 	err      error
 }
@@ -45,14 +46,14 @@ func (f *fakeSocket) readErrQueue() ([]icmpErrorEvent, error) {
 
 func (f *fakeSocket) SetReadDeadline(t time.Time) error { f.deadline = t; return nil }
 
-func (f *fakeSocket) readMsg(b []byte) (int, int, net.Addr, error) {
+func (f *fakeSocket) readMsg(b []byte) (int, rxMeta, net.Addr, error) {
 	timer := time.NewTimer(time.Until(f.deadline))
 	defer timer.Stop()
 	select {
 	case r := <-f.ch:
-		return copy(b, r.data), r.hopLimit, r.peer, r.err
+		return copy(b, r.data), rxMeta{hopLimit: r.hopLimit, kernel: r.kernel}, r.peer, r.err
 	case <-timer.C:
-		return 0, -1, nil, os.ErrDeadlineExceeded
+		return 0, rxMeta{hopLimit: -1}, nil, os.ErrDeadlineExceeded
 	}
 }
 

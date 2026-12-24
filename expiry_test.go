@@ -171,7 +171,10 @@ func TestTrackerDifferential(t *testing.T) {
 			live := make(map[key]bool)
 			var liveList []key
 
-			clone := func(p *pending) *pending { c := *p; return &c }
+			// A copy of the fields the trackers read; wrote is not one.
+			clone := func(p *pending) *pending {
+				return &pending{addr: p.addr, seq: p.seq, send: p.send, expiry: p.expiry}
+			}
 			pruneAddr := func(a netip.Addr) {
 				out := liveList[:0]
 				for _, k := range liveList {

@@ -8,6 +8,7 @@ package icmpengine
 
 import (
 	"net/netip"
+	"sync/atomic"
 	"time"
 )
 
@@ -15,9 +16,15 @@ import (
 // The index field is used only by the container/heap backend (heapExpiry); the
 // other backends ignore it.
 type pending struct {
-	addr   netip.Addr
+	addr netip.Addr
+	// send is when the request was registered, under the engine lock and
+	// before it was written; its timeout counts from here.
 	send   time.Time
 	expiry time.Time
+	// wrote is when the write of the request returned, in Unix nanoseconds
+	// of wall time; 0 until then. The Ping's goroutine stores it after the
+	// lock, so a receiver can see 0 for a reply it reads very quickly.
+	wrote atomic.Int64
 	// sink is where the Ping that sent this packet takes its result.
 	sink *pingSink
 	// hint is an ICMP error about this packet that could not be checked

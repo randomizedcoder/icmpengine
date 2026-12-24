@@ -135,6 +135,23 @@ the request, and returns its payload. Anything else is ignored, counted in
 `Engine.RejectedReplies()`, and leaves the request waiting for the real reply
 or its timeout.
 
+On Linux, a reply is timed by the kernel's receive timestamp
+(`SO_TIMESTAMPNS`): when the network stack took it, before it waited in the
+socket's queue for the engine to read it. RTTs therefore leave out the engine's
+own delay under load, and `Engine.ReadDelays()` gives a histogram of that delay.
+`WithKernelTimestamps(false)` times replies when they are read, as on other
+platforms.
+
+The RTT counts from when the write of the request returned, so a request
+waiting to be sent under load does not add to it; `Engine.WriteDelays()` gives
+a histogram of that wait. The timeout counts from when the request was
+registered, just before the write.
+
+A reply that arrived after its timeout counts as a timeout, even when the
+engine is too busy to have noticed the timeout yet; `Engine.LateReplies()`
+counts these. A reply that arrived in time but is read only after the engine
+reported the timeout is also lost.
+
 With a payload of 8 bytes or more, the first 8 bytes are a random nonce, new
 for every packet; the rest is the `0x00..0xff` pattern `ping` uses. Someone who
 cannot see the request cannot answer it, so a forged reply cannot make a dead

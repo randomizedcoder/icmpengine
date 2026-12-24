@@ -102,7 +102,10 @@ const defaultTTL = 64
 const (
 	defaultReceivers4 = 2
 	defaultReceivers6 = 2
-	receiveBufferMax  = 200
+	// defaultReceiveBatch and maxReceiveBatch bound WithReceiveBatch.
+	defaultReceiveBatch = 32
+	maxReceiveBatch     = 1024
+	receiveBufferMax    = 200
 )
 
 type sequence uint16
@@ -122,6 +125,7 @@ type config struct {
 	readDeadline time.Duration
 	receivers4   int
 	receivers6   int
+	rxBatch      int
 	backend      Backend
 	dscp         int
 	ttl          int
@@ -132,6 +136,7 @@ type config struct {
 	dontFragment bool
 	ipv4         bool
 	ipv6         bool
+	kernelTS     bool
 }
 
 // Option configures an Engine created by New.
@@ -153,6 +158,14 @@ func WithReadDeadline(d time.Duration) Option { return func(c *config) { c.readD
 func WithReceivers(v4, v6 int) Option {
 	return func(c *config) { c.receivers4, c.receivers6 = v4, v6 }
 }
+
+// WithReceiveBatch sets how many replies a receiver reads per system call
+// (recvmmsg), from 1 to 1024. Replies are then matched to their requests in
+// batches, taking the engine's lock once per batch. With kernel timestamps
+// (WithKernelTimestamps) the RTTs are unaffected by the batching. 1 reads one
+// reply per call. Linux only; elsewhere replies are read one at a time.
+// Defaults to 32.
+func WithReceiveBatch(n int) Option { return func(c *config) { c.rxBatch = n } }
 
 // WithSplayReceivers staggers receiver startup over the read deadline instead of
 // starting them all at once. Defaults to false.
@@ -203,6 +216,16 @@ func WithSource(addr netip.Addr) Option { return func(c *config) { c.source = ad
 // Defaults to false.
 func WithDontFragment(b bool) Option { return func(c *config) { c.dontFragment = b } }
 
+// WithKernelTimestamps sets whether a reply's receive time is the kernel's
+// (SO_TIMESTAMPNS): when the network stack took the packet, before it waited
+// in the socket's queue for a receiver. RTTs then leave out the engine's own
+// delay in reading replies, and a reply that arrived before its timeout counts
+// as a success however late it was read, provided the timeout has not been
+// reported yet (see LateReplies, ReadDelays). Without it, or where the kernel
+// gives no stamp, a reply's time is when it was read. Linux only; elsewhere
+// it has no effect. Defaults to true.
+func WithKernelTimestamps(b bool) Option { return func(c *config) { c.kernelTS = b } }
+
 // WithIPv4 enables or disables the IPv4 socket and its receivers. Defaults to
 // true. With both families enabled, Start succeeds as long as at least one
 // socket opens; Ping to a family that is disabled or failed to open returns
@@ -223,6 +246,7 @@ type Engine struct {
 	readDeadline time.Duration
 	protocols    []protocol // enabled families, in open order
 	receivers    map[protocol]int
+	rxBatch      int
 	dscp         int
 	ttl          int
 	source       netip.Addr
@@ -234,11 +258,12 @@ type Engine struct {
 	responder func(addr netip.Addr, index int) (time.Duration, bool)
 
 	// seqNext is the next ICMP sequence number to hand out; see reserveSeqBlock.
-	// The flags follow it so that all four pack into one word.
+	// The flags follow it so that all of them pack into one word.
 	seqNext      atomic.Uint32
 	splay        bool
 	fakeSuccess  bool
 	dontFragment bool
+	kernelTS     bool
 
 	startOnce sync.Once
 	closeOnce sync.Once
@@ -283,6 +308,16 @@ type Engine struct {
 	// rejected counts replies and ICMP errors that named an outstanding echo
 	// request but did not match it; see RejectedReplies.
 	rejected atomic.Uint64
+
+	// late counts replies that matched their request but arrived after its
+	// timeout; see LateReplies.
+	late atomic.Uint64
+
+	// readDelays holds one histogram per receiver, indexed [family][receiver]
+	// (family 0 for IPv4); see ReadDelays.
+	readDelays [2][]readDelayHist
+	// writeDelays is the same for write delays; see WriteDelays.
+	writeDelays [2][]readDelayHist
 }
 
 var _ io.Closer = (*Engine)(nil)
@@ -296,10 +331,12 @@ func New(opts ...Option) (*Engine, error) {
 		readDeadline: time.Second,
 		receivers4:   defaultReceivers4,
 		receivers6:   defaultReceivers6,
+		rxBatch:      defaultReceiveBatch,
 		backend:      BackendDaryHeap, // fastest across the benchmarks; see docs/backends.md
 		ttl:          defaultTTL,      // matches the Linux ping / kernel default
 		ipv4:         true,
 		ipv6:         true,
+		kernelTS:     true,
 	}
 	for _, o := range opts {
 		o(&c)
@@ -316,6 +353,9 @@ func New(opts ...Option) (*Engine, error) {
 	}
 	if !c.fakeSuccess && c.receivers4+c.receivers6 < 1 {
 		return nil, errors.New("icmpengine: at least one receiver is required")
+	}
+	if c.rxBatch < 1 || c.rxBatch > maxReceiveBatch {
+		return nil, fmt.Errorf("icmpengine: receive batch must be in [1,%d], got %d", maxReceiveBatch, c.rxBatch)
 	}
 	if c.dscp < 0 || c.dscp > maxDSCP {
 		return nil, ErrDSCPRange
@@ -352,12 +392,16 @@ func New(opts ...Option) (*Engine, error) {
 		readDeadline: c.readDeadline,
 		protocols:    protocols,
 		receivers:    map[protocol]int{proto4: c.receivers4, proto6: c.receivers6},
+		rxBatch:      c.rxBatch,
 		splay:        c.splay,
 		fakeSuccess:  c.fakeSuccess,
 		dscp:         c.dscp,
 		ttl:          c.ttl,
 		source:       c.source.Unmap(),
 		dontFragment: c.dontFragment,
+		kernelTS:     c.kernelTS,
+		readDelays:   [2][]readDelayHist{make([]readDelayHist, c.receivers4), make([]readDelayHist, c.receivers6)},
+		writeDelays:  [2][]readDelayHist{make([]readDelayHist, c.receivers4), make([]readDelayHist, c.receivers6)},
 		pid:          os.Getpid() & 0xffff,
 		sockets:      make(map[protocol]*icmp.PacketConn),
 		queue:        newExpiryTracker(c.backend),
@@ -424,7 +468,7 @@ func (e *Engine) startReceivers() {
 		}
 		for r := range e.receivers[p] {
 			e.receiversWG.Add(1)
-			go e.receiver(p, r, icmpSocket{p: p, c: socket})
+			go e.receiver(p, r, newReceiverSocket(p, socket, e.rxBatch))
 			if e.splay && e.receivers[p] > 0 {
 				splay := time.Duration(float64(e.readDeadline) / float64(e.receivers[p]))
 				select {

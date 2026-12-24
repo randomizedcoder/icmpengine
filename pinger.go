@@ -440,6 +440,11 @@ func (e *Engine) sendPacket(ps *pingSend, i int, drop bool) (sendStatus, *ICMPEr
 
 	if !e.fakeSuccess && !drop {
 		sawPacketErr, werr := writeWithRetry(ps.socket, ps.pkt.wire(seq, p.nonce), ps.dst)
+		if werr == nil {
+			// The RTT counts from here: the time since send is spent
+			// waiting to write (the socket, the scheduler), not on the wire.
+			p.wrote.Store(time.Now().UnixNano())
+		}
 		if werr == nil && sawPacketErr && ps.socket != nil {
 			// The error was another probe's: deliver what it left queued.
 			e.drainErrQueue(icmpSocket{p: ps.proto, c: ps.socket})

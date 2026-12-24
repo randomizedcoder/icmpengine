@@ -127,6 +127,12 @@ func (e *Engine) openSocket(p protocol) (*icmp.PacketConn, error) {
 		_ = sock.Close()
 		return nil, fmt.Errorf("icmpengine: configuring %s socket: %w", network, err)
 	}
+	if e.kernelTS {
+		// Best effort: without stamps, replies are timed when read.
+		if err := enableTimestamps(sock, p); err != nil {
+			e.logger.Warn("kernel receive timestamps unavailable, timing replies when read", "proto", p, "err", err)
+		}
+	}
 	return sock, nil
 }
 
