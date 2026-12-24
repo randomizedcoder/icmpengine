@@ -98,7 +98,7 @@ func TestDecodeBatch(t *testing.T) {
 				b.hdrs[i].hdr.Namelen = unix.SizeofSockaddrInet6
 				switch s.family {
 				case unix.AF_INET:
-					sa4 := (*unix.RawSockaddrInet4)(unsafe.Pointer(sa))
+					sa4 := (*unix.RawSockaddrInet4)(unsafe.Pointer(sa)) // #nosec G103 -- a sockaddr buffer, read as its family says
 					if s.addr != "" {
 						sa4.Addr = netip.MustParseAddr(s.addr).As4()
 					}

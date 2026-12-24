@@ -196,7 +196,7 @@ func TestReceiveBatchLoopback(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.description, func(t *testing.T) {
 			eng, ctx := startRealEngine(t, icmpengine.WithReceiveBatch(tc.batch))
-			var targets []icmpengine.Target
+			targets := make([]icmpengine.Target, 0, addrs)
 			for i := range addrs {
 				targets = append(targets, icmpengine.Target{Addr: netip.AddrFrom4([4]byte{127, 0, 1, byte(i + 1)}), Count: count})
 			}

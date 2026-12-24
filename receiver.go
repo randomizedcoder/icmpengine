@@ -247,7 +247,7 @@ func (e *Engine) handleReplyMsg(buf []byte, meta rxMeta, peer net.Addr, receiveT
 	}
 	seq := sequence(echoReply.Seq)
 
-	s := e.shardFor(ip)
+	s := e.shardFor(ip) // bce:ok socketIndex is below its n
 	s.mu.Lock()
 	p, ok := s.queue.get(ip, seq)
 	if !ok {
@@ -276,7 +276,7 @@ func (e *Engine) handleReplyMsg(buf []byte, meta rxMeta, peer net.Addr, receiveT
 		s.mu.Unlock()
 		e.late.Add(1)
 		if stamped {
-			e.recordReadDelay(proto, index, receiveTime.Sub(arrival))
+			e.recordReadDelay(proto, index, receiveTime.Sub(arrival)) // bce:ok the receiver's own index
 		}
 		if e.debugOn() {
 			e.logger.Debug("reply after its timeout", "ip", ip, "seq", seq, "late", arrival.Sub(p.expiry))
@@ -286,11 +286,11 @@ func (e *Engine) handleReplyMsg(buf []byte, meta rxMeta, peer net.Addr, receiveT
 	s.queue.removeEntry(p)
 	s.mu.Unlock()
 	if stamped {
-		e.recordReadDelay(proto, index, receiveTime.Sub(arrival))
+		e.recordReadDelay(proto, index, receiveTime.Sub(arrival)) // bce:ok the receiver's own index
 	}
 	sent, wrote := wireSend(p, arrival)
 	if wrote {
-		e.recordWriteDelay(proto, index, sent.Sub(p.send))
+		e.recordWriteDelay(proto, index, sent.Sub(p.send)) // bce:ok the receiver's own index
 	}
 
 	// Never blocks: see pingSinkSize. If the Ping already returned, nobody

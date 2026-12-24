@@ -285,9 +285,6 @@ type Engine struct {
 	closeOnce sync.Once
 	closeErr  error
 
-	// started is set once Pings may start, and cleared when all have ended.
-	started atomic.Bool
-
 	// ctx/cancel are set by Start and drive shutdown of all goroutines.
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -298,6 +295,9 @@ type Engine struct {
 	// onBatchLock, if set, is called each time handleBatch takes a shard's
 	// lock. Tests set it, before Start.
 	onBatchLock func()
+
+	// started is set once Pings may start, and cleared when all have ended.
+	started atomic.Bool
 
 	// mu guards the fields below in Start and Close. A Ping reads sockets and
 	// available without it: they are written before started is set, and cleared

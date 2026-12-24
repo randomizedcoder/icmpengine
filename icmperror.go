@@ -133,7 +133,7 @@ func (e *Engine) handleICMPError(ev icmpErrorEvent) {
 		}
 		return
 	}
-	s := e.shardFor(ev.dst)
+	s := e.shardFor(ev.dst) // bce:ok socketIndex is below its n
 	s.mu.Lock()
 	p, ok := s.queue.get(ev.dst, ev.seq)
 	if !ok {

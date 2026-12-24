@@ -98,7 +98,7 @@ func TestShardFor(t *testing.T) {
 // lock.
 func TestHandleBatchShards(t *testing.T) {
 	const shards, perShard, payload = 4, 32, 8
-	var targets []netip.Addr // targets[s*perShard+i] is target i of shard s
+	targets := make([]netip.Addr, 0, shards*perShard) // targets[s*perShard+i] is target i of shard s
 	for s := range shards {
 		targets = append(targets, inShard(s, shards, perShard)...)
 	}

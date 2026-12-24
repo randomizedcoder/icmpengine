@@ -207,7 +207,7 @@ func newRxBatch(size int) *rxBatch {
 		b.iovs[i].Base = &b.bufs[i*receiveBufferMax]
 		b.iovs[i].SetLen(receiveBufferMax)
 		h := &b.hdrs[i].hdr
-		h.Name = (*byte)(unsafe.Pointer(&b.names[i]))
+		h.Name = (*byte)(unsafe.Pointer(&b.names[i])) // #nosec G103 -- msghdr wants a byte pointer
 		h.Iov = &b.iovs[i]
 		h.SetIovlen(1)
 		h.Control = &b.oob[i*rxOOBSize]
@@ -224,7 +224,7 @@ func newRxBatch(size int) *rxBatch {
 		}
 		b.used = 0
 		for {
-			r, _, errno := unix.Syscall6(unix.SYS_RECVMMSG, fd, uintptr(unsafe.Pointer(&b.hdrs[0])), uintptr(len(b.hdrs)), unix.MSG_DONTWAIT, 0, 0)
+			r, _, errno := unix.Syscall6(unix.SYS_RECVMMSG, fd, uintptr(unsafe.Pointer(&b.hdrs[0])), uintptr(len(b.hdrs)), unix.MSG_DONTWAIT, 0, 0) // #nosec G103 -- recvmmsg has no wrapper; b.hdrs outlives the call
 			switch errno {
 			case 0:
 				b.n, b.err, b.used = int(r), nil, int(r)
@@ -290,7 +290,7 @@ func decodeBatch(b *rxBatch, zone func(uint32) string) []rxMsg {
 func rawSockaddrAddr(sa *unix.RawSockaddrInet6, n uint32, zone func(uint32) string) netip.Addr {
 	switch {
 	case sa.Family == unix.AF_INET && n >= unix.SizeofSockaddrInet4:
-		return netip.AddrFrom4((*unix.RawSockaddrInet4)(unsafe.Pointer(sa)).Addr)
+		return netip.AddrFrom4((*unix.RawSockaddrInet4)(unsafe.Pointer(sa)).Addr) // #nosec G103 -- a sockaddr buffer, read as its family says
 	case sa.Family == unix.AF_INET6 && n >= unix.SizeofSockaddrInet6:
 		addr := netip.AddrFrom16(sa.Addr).Unmap()
 		if sa.Scope_id != 0 && addr.Is6() {

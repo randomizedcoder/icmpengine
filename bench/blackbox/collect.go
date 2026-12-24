@@ -383,7 +383,7 @@ func (c *Collector) sampleNIC(ctx context.Context, iface string, into Sample) er
 	}
 	ctx, cancel := context.WithTimeout(ctx, 900*time.Millisecond)
 	defer cancel()
-	out, err := exec.CommandContext(ctx, bin, "-S", iface).Output() //nolint:gosec // the operator names the binary and interface
+	out, err := exec.CommandContext(ctx, bin, "-S", iface).Output() // #nosec G204 -- the operator names the binary and interface
 	if err != nil {
 		return fmt.Errorf("ethtool -S %s: %w", iface, err)
 	}

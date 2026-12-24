@@ -26,16 +26,14 @@ type batchKey struct {
 
 // batchResult is one datagram's outcome, acted on after the lock.
 type batchResult struct {
-	outcome batchOutcome
-	sink    *pingSink
-	success pingResult
-	// delay is the read delay, if stamped.
-	delay   time.Duration
-	stamped bool
-	// writeDelay is the wait from registration to the write, if wrote.
-	writeDelay time.Duration
-	wrote      bool
+	sink       *pingSink
+	success    pingResult
+	delay      time.Duration // the read delay, if stamped
+	writeDelay time.Duration // from registration to the write, if wrote
 	late       time.Duration // how late a late reply arrived
+	outcome    batchOutcome
+	stamped    bool
+	wrote      bool
 }
 
 // batchScratch is one receiver's working space for handleBatch, allocated
@@ -89,11 +87,11 @@ func (e *Engine) handleBatch(msgs []rxMsg, receiveTime time.Time, proto protocol
 		switch {
 		case !ok:
 			res.outcome = batchUnknown
-		case !replyMatches(p, msgs[i].b, proto): // bce:ok keys and msgs have the same length
+		case !replyMatches(p, msgs[i].b, proto): //nolint:gosec // bce:ok keys and msgs have the same length
 			res.outcome = batchRejected
 			rejected++
 		default:
-			arrival, stamped := arrivalTime(msgs[i].meta.kernel, receiveTime, p.send) // bce:ok as above
+			arrival, stamped := arrivalTime(msgs[i].meta.kernel, receiveTime, p.send) //nolint:gosec // bce:ok as above
 			res.stamped, res.delay = stamped, receiveTime.Sub(arrival)
 			if arrival.After(p.expiry) {
 				res.outcome, res.late = batchLate, arrival.Sub(p.expiry)
@@ -104,7 +102,7 @@ func (e *Engine) handleBatch(msgs []rxMsg, receiveTime time.Time, proto protocol
 			res.outcome, res.sink = batchSuccess, p.sink
 			sent, wrote := wireSend(p, arrival)
 			res.wrote, res.writeDelay = wrote, sent.Sub(p.send)
-			res.success = pingResult{Pkt: p.pkt, RTT: arrival.Sub(sent), HopLimit: msgs[i].meta.hopLimit} // bce:ok as above
+			res.success = pingResult{Pkt: p.pkt, RTT: arrival.Sub(sent), HopLimit: msgs[i].meta.hopLimit} //nolint:gosec // bce:ok as above
 		}
 		results = append(results, res)
 	}
@@ -140,7 +138,7 @@ func (e *Engine) handleBatch(msgs []rxMsg, receiveTime time.Time, proto protocol
 			case batchUnknown:
 				e.logger.Debug("reply for unknown ping", "ip", k.ip, "seq", k.seq)
 			case batchRejected:
-				e.logger.Debug("reply does not match its echo request", "ip", k.ip, "seq", k.seq, "len", len(msgs[i].b)) // bce:ok same length
+				e.logger.Debug("reply does not match its echo request", "ip", k.ip, "seq", k.seq, "len", len(msgs[i].b)) //nolint:gosec // bce:ok same length
 			case batchLate:
 				e.logger.Debug("reply after its timeout", "ip", k.ip, "seq", k.seq, "late", r.late)
 			}

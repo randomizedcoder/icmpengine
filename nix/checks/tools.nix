@@ -34,12 +34,13 @@
     '';
 
     # A module with a cmd/ directory (the library) skips it: cmd/icmpengine
-    # is a module of its own, scanned by go-sec-cmd.
+    # is a module of its own, scanned by go-sec-cmd. So is bench/load, which
+    # nix does not vendor, so nothing here can scan it.
     go-sec = {
       tools = [ gosec ];
       script = ''
         gosec -exclude=${lib.concatStringsSep "," settings.gosecExcludes} \
-          $([ -d cmd ] && echo -exclude-dir=cmd) -fmt=text ./...
+          $([ -d cmd ] && echo -exclude-dir=cmd -exclude-dir=bench/load) -fmt=text ./...
       '';
     };
   }

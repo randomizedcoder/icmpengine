@@ -124,7 +124,7 @@ func TestSocketsLoopback(t *testing.T) {
 		receivers = 2
 		count     = 20
 	)
-	var v4 []netip.Addr
+	v4 := make([]netip.Addr, 0, 50)
 	for i := range 50 {
 		v4 = append(v4, netip.AddrFrom4([4]byte{127, 0, 2, byte(i + 1)}))
 	}
