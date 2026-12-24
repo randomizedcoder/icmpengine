@@ -13,7 +13,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
-	_ "net/http/pprof" //nolint:gosec // profiles on the lab network, on purpose
+	_ "net/http/pprof" //nolint:gosec // served on loopback only (-listen)
 	"net/netip"
 	"os"
 	"os/signal"
@@ -99,7 +99,7 @@ func cmdRun(ctx context.Context, args []string) error {
 		jitterMS  = fs.Int("jitter-ms", 0, "netem jitter on the responder, for the RTT floor")
 		receivers = fs.Int("receivers", 2, "receiver goroutines per family")
 		backend   = fs.String("backend", "dary", "expiry backend")
-		listen    = fs.String("listen", ":9116", "address for /metrics and /debug/pprof; empty for none")
+		listen    = fs.String("listen", "127.0.0.1:9116", "address for /metrics and /debug/pprof (loopback: pprof has no auth); empty for none")
 		mutexFrac = fs.Int("mutex-fraction", 0, "runtime.SetMutexProfileFraction; 0 for off")
 		blockRate = fs.Int("block-rate-ns", 0, "runtime.SetBlockProfileRate; 0 for off")
 		closeAt   = fs.Duration("close-after", 0, "call Engine.Close this long into the measured time; 0 for never")

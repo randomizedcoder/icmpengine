@@ -94,7 +94,7 @@ on "$ENGINE" "
     $REMOTE_DIR/ieload run -live $LIVE -dead $DEAD -targets $TARGETS -dead-pct $DEAD_PCT -family $FAMILY \
       -count $COUNT -interval ${INTERVAL_US}us -timeout ${TIMEOUT_MS}ms -payload $PAYLOAD \
       -warmup ${WARMUP_S}s -measure ${MEASURE_S}s -receivers $RECEIVERS -backend $BACKEND ${KTS:+-kernel-timestamps=$KTS} ${BATCH:+-receive-batch $BATCH} \
-      ${MIX:+-mix $MIX} -delay-ms $DELAY_MS -jitter-ms $JITTER_MS -listen :$METRICS_PORT $prof_flags ${extra[*]} \
+      ${MIX:+-mix $MIX} -delay-ms $DELAY_MS -jitter-ms $JITTER_MS -listen 127.0.0.1:$METRICS_PORT $prof_flags ${extra[*]} \
       -linger 2s -summary $REMOTE_DIR/summary.json
   for _ in \$(seq 50); do curl -sf -o /dev/null http://127.0.0.1:$METRICS_PORT/metrics && break; sleep 0.1; done
   pid=\$(systemctl show -p MainPID --value ieload)

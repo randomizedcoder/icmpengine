@@ -82,7 +82,7 @@ on "$RESPONDER" "systemd-run -q --unit=bbcmp-collect --collect \
   $REMOTE_DIR/bbcmp collect -out $REMOTE_DIR/collect.jsonl"
 
 # Exporter.
-rsync -a -e "ssh -o BatchMode=yes" "$out/blackbox.yml" "root@$EXPORTER:$REMOTE_DIR/run.yml"
+rsync -a --chown=root:root --chmod=F644 -e "ssh -o BatchMode=yes" "$out/blackbox.yml" "root@$EXPORTER:$REMOTE_DIR/run.yml"
 on "$EXPORTER" "
   rm -f $REMOTE_DIR/aborted.txt
   sysctl -q -w net.ipv4.ping_group_range='$ping_range'

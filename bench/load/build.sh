@@ -48,5 +48,6 @@ cat "$BIN/build.env" >&2
 for h in "${HOSTS[@]}"; do
   log "copying to $h"
   on "$h" "mkdir -p $REMOTE_DIR && chmod 755 $REMOTE_DIR"
-  rsync -a -e "ssh -o BatchMode=yes" "$BIN/ieload" "$BIN/bbcmp" "$BIN/build.env" "root@$h:$REMOTE_DIR/"
+  # Root runs these on the hosts: root-owned, writable by nobody else.
+  rsync -a --chown=root:root --chmod=D755,F755 -e "ssh -o BatchMode=yes" "$BIN/ieload" "$BIN/bbcmp" "$BIN/build.env" "root@$h:$REMOTE_DIR/"
 done
