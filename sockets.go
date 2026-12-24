@@ -5,6 +5,7 @@ package icmpengine
 import (
 	"errors"
 	"fmt"
+	"net/netip"
 
 	"golang.org/x/net/icmp"
 )
@@ -71,8 +72,8 @@ var (
 // running gid being outside net.ipv4.ping_group_range.
 const pingGroupHint = `hint: sudo sysctl -w net.ipv4.ping_group_range="0 2147483647"`
 
-// openSockets opens one non-privileged ICMP socket per enabled protocol. Each
-// family is best-effort: a family whose socket cannot be opened or configured
+// openSockets opens nSockets non-privileged ICMP sockets per enabled protocol.
+// Each family is best-effort: a family whose sockets cannot be opened or configured
 // is logged and skipped (Ping to it returns ErrFamilyUnavailable), so a host
 // with IPv6 disabled still works for IPv4. It fails if no family opened, or if
 // the family named by WithSource cannot bind to that source.
@@ -86,7 +87,7 @@ func (e *Engine) openSockets() error {
 
 	var errs []error
 	for _, p := range e.protocols {
-		sock, err := e.openSocket(p)
+		socks, err := e.openFamily(p)
 		if err != nil && e.source.IsValid() && e.source.Is4() == (p == proto4) {
 			// An explicitly requested source that cannot be used is a
 			// configuration error, not a missing family: fail Start.
@@ -98,7 +99,7 @@ func (e *Engine) openSockets() error {
 			errs = append(errs, err)
 			continue
 		}
-		e.sockets[p] = sock
+		e.sockets[p] = socks
 		e.available[p] = true
 	}
 	if len(e.sockets) == 0 {
@@ -110,7 +111,40 @@ func (e *Engine) openSockets() error {
 	return nil
 }
 
-// openSocket opens and configures the socket for one protocol. Assumes e.mu
+// openFamily opens nSockets sockets for one protocol, or none: if one fails
+// it closes those before it. Assumes e.mu is held.
+func (e *Engine) openFamily(p protocol) ([]*icmp.PacketConn, error) {
+	socks := make([]*icmp.PacketConn, 0, e.nSockets)
+	for range e.nSockets {
+		sock, err := e.openSocket(p)
+		if err != nil {
+			for _, s := range socks {
+				_ = s.Close() // the open error is the one worth reporting
+			}
+			return nil, err
+		}
+		socks = append(socks, sock)
+	}
+	return socks, nil
+}
+
+// socketIndex returns which of a family's n sockets addr uses: always the same
+// one, so a target sees one ICMP identifier and its packets take one path
+// through ECMP and RSS. It is FNV-1a over the address.
+func socketIndex(addr netip.Addr, n int) int {
+	if n <= 1 {
+		return 0
+	}
+	h := uint64(14695981039346656037)
+	for _, b := range addr.As16() {
+		h = (h ^ uint64(b)) * 1099511628211
+	}
+	// The low bits of FNV-1a depend only on the low bits of each byte.
+	h ^= h >> 32
+	return int(h % uint64(n)) //nolint:gosec // below n
+}
+
+// openSocket opens and configures one socket for one protocol. Assumes e.mu
 // is held.
 func (e *Engine) openSocket(p protocol) (*icmp.PacketConn, error) {
 	network, address := networkForProtocol(p)
@@ -152,12 +186,12 @@ func (e *Engine) closeSockets() error {
 func (e *Engine) closeSocketsLocked() error {
 	var errs []error
 	for _, p := range e.protocols {
-		if s, ok := e.sockets[p]; ok {
+		for _, s := range e.sockets[p] {
 			if err := s.Close(); err != nil {
 				errs = append(errs, err)
 			}
-			delete(e.sockets, p)
 		}
+		delete(e.sockets, p)
 	}
 	clear(e.available)
 	e.socketsOpen = false

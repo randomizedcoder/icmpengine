@@ -254,7 +254,11 @@ func (e *Engine) registerPing(addr netip.Addr, proto protocol) (*icmp.PacketConn
 	}
 	e.active[addr]++
 	e.pingersWG.Add(1)
-	return e.sockets[proto], nil
+	var sock *icmp.PacketConn // stays nil in fake-success mode, which sends nothing
+	if socks := e.sockets[proto]; len(socks) > 0 {
+		sock = socks[socketIndex(addr, len(socks))]
+	}
+	return sock, nil
 }
 
 // finishPing removes what is left of a Ping from the tracker: the packets it

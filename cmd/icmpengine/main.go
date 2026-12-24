@@ -34,8 +34,9 @@ func main() {
 	interval := flag.Duration("interval", 10*time.Millisecond, "Interval between icmp echo request messages sent.")
 	timeout := flag.Duration("timeout", 200*time.Millisecond, "Timeout to wait for an echo response before declaring it dropped.")
 	readDeadline := flag.Duration("readDeadline", 3*time.Second, "Receiver socket read deadline. Bounds how quickly shutdown is noticed.")
-	r4 := flag.Int("rPP4", 2, "Receivers IPv4")
-	r6 := flag.Int("rPP6", 2, "Receivers IPv6")
+	r4 := flag.Int("rPP4", 2, "Receivers per IPv4 socket")
+	r6 := flag.Int("rPP6", 2, "Receivers per IPv6 socket")
+	sockets := flag.Int("sockets", 1, "ICMP sockets per address family (1-64)")
 	splayReceivers := flag.Bool("splay", false, "Splay the receiver start times")
 	concurrency := flag.Int("concurrency", 0, "Max concurrent pingers (0 = one per destination)")
 	backend := flag.String("backend", "dary", "Expiry-tracking backend: heap, btree, dary, radix, pairing or wheel")
@@ -85,6 +86,7 @@ func main() {
 		icmpengine.WithTimeout(*timeout),
 		icmpengine.WithReadDeadline(*readDeadline),
 		icmpengine.WithReceivers(*r4, *r6),
+		icmpengine.WithSockets(*sockets),
 		icmpengine.WithSplayReceivers(*splayReceivers),
 		icmpengine.WithExpiryBackend(expiryBackend),
 		icmpengine.WithDSCP(*dscp),

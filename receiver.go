@@ -85,16 +85,22 @@ func (e *Engine) receiver(proto protocol, index int, socket socketReader) {
 	}
 
 	for timeoutsInARow, errsInARow := 0, 0; ; {
+		// The deadline goes before the check: Close cancels and then sets a
+		// deadline of now, so either that one stands or the check sees the
+		// cancellation. The socket's other receivers share its deadline and
+		// read one at a time, so one that leaves must not leave them a
+		// deadline to wait for.
+		readDeadline := time.Duration(float64(e.readDeadline) * timeoutsInARowCalculator(timeoutsInARow))
+		_ = socket.SetReadDeadline(time.Now().Add(readDeadline))
+
 		select {
 		case <-e.ctx.Done():
+			_ = socket.SetReadDeadline(time.Now())
 			return
 		default:
 		}
 
 		buf := bufPool.Get().(*[]byte)
-
-		readDeadline := time.Duration(float64(e.readDeadline) * timeoutsInARowCalculator(timeoutsInARow))
-		_ = socket.SetReadDeadline(time.Now().Add(readDeadline))
 
 		var (
 			n    int

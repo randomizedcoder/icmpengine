@@ -105,7 +105,11 @@ const (
 	// defaultReceiveBatch and maxReceiveBatch bound WithReceiveBatch.
 	defaultReceiveBatch = 32
 	maxReceiveBatch     = 1024
-	receiveBufferMax    = 200
+
+	// defaultSockets and maxSockets bound WithSockets.
+	defaultSockets   = 1
+	maxSockets       = 64
+	receiveBufferMax = 200
 )
 
 type sequence uint16
@@ -125,6 +129,7 @@ type config struct {
 	readDeadline time.Duration
 	receivers4   int
 	receivers6   int
+	nSockets     int
 	rxBatch      int
 	backend      Backend
 	dscp         int
@@ -154,10 +159,21 @@ func WithTimeout(d time.Duration) Option { return func(c *config) { c.timeout = 
 // receivers notice Close/cancellation; it is not a per-ping timeout. Defaults to 1s.
 func WithReadDeadline(d time.Duration) Option { return func(c *config) { c.readDeadline = d } }
 
-// WithReceivers sets the number of receiver goroutines per protocol. Defaults to 2 and 2.
+// WithReceivers sets the number of receiver goroutines per socket of each
+// protocol; there is one socket per protocol unless WithSockets sets more.
+// Defaults to 2 and 2.
 func WithReceivers(v4, v6 int) Option {
 	return func(c *config) { c.receivers4, c.receivers6 = v4, v6 }
 }
+
+// WithSockets sets how many ICMP sockets the engine opens per address family,
+// from 1 to 64, each with its own receivers (WithReceivers). Writes to one
+// socket take turns, which limits an engine with one socket to roughly 200,000
+// echo requests a second; writes to different sockets run in parallel. Each
+// target address always uses the same socket, so its requests keep one ICMP
+// identifier, and more sockets do not speed up pings to a single address.
+// Defaults to 1.
+func WithSockets(n int) Option { return func(c *config) { c.nSockets = n } }
 
 // WithReceiveBatch sets how many replies a receiver reads per system call
 // (recvmmsg), from 1 to 1024. Replies are then matched to their requests in
@@ -244,8 +260,9 @@ type Engine struct {
 	logger       *slog.Logger
 	timeout      time.Duration
 	readDeadline time.Duration
-	protocols    []protocol // enabled families, in open order
-	receivers    map[protocol]int
+	protocols    []protocol       // enabled families, in open order
+	receivers    map[protocol]int // per socket
+	nSockets     int              // per family
 	rxBatch      int
 	dscp         int
 	ttl          int
@@ -286,8 +303,10 @@ type Engine struct {
 	started     bool
 	socketsOpen bool
 	expirerRun  bool
-	sockets     map[protocol]*icmp.PacketConn
-	queue       expiryTracker
+	// sockets holds each open family's sockets, nSockets of them; a target
+	// uses the one socketIndex picks.
+	sockets map[protocol][]*icmp.PacketConn
+	queue   expiryTracker
 	// nonces makes the nonce of each echo request. ChaCha8 is
 	// cryptographically strong; the seed comes from crypto/rand in New.
 	nonces *mrand.ChaCha8
@@ -314,7 +333,7 @@ type Engine struct {
 	late atomic.Uint64
 
 	// readDelays holds one histogram per receiver, indexed [family][receiver]
-	// (family 0 for IPv4); see ReadDelays.
+	// (family 0 for IPv4), the receivers of socket 0 first; see ReadDelays.
 	readDelays [2][]readDelayHist
 	// writeDelays is the same for write delays; see WriteDelays.
 	writeDelays [2][]readDelayHist
@@ -331,6 +350,7 @@ func New(opts ...Option) (*Engine, error) {
 		readDeadline: time.Second,
 		receivers4:   defaultReceivers4,
 		receivers6:   defaultReceivers6,
+		nSockets:     defaultSockets,
 		rxBatch:      defaultReceiveBatch,
 		backend:      BackendDaryHeap, // fastest across the benchmarks; see docs/backends.md
 		ttl:          defaultTTL,      // matches the Linux ping / kernel default
@@ -353,6 +373,9 @@ func New(opts ...Option) (*Engine, error) {
 	}
 	if !c.fakeSuccess && c.receivers4+c.receivers6 < 1 {
 		return nil, errors.New("icmpengine: at least one receiver is required")
+	}
+	if c.nSockets < 1 || c.nSockets > maxSockets {
+		return nil, fmt.Errorf("icmpengine: sockets per family must be in [1,%d], got %d", maxSockets, c.nSockets)
 	}
 	if c.rxBatch < 1 || c.rxBatch > maxReceiveBatch {
 		return nil, fmt.Errorf("icmpengine: receive batch must be in [1,%d], got %d", maxReceiveBatch, c.rxBatch)
@@ -392,6 +415,7 @@ func New(opts ...Option) (*Engine, error) {
 		readDeadline: c.readDeadline,
 		protocols:    protocols,
 		receivers:    map[protocol]int{proto4: c.receivers4, proto6: c.receivers6},
+		nSockets:     c.nSockets,
 		rxBatch:      c.rxBatch,
 		splay:        c.splay,
 		fakeSuccess:  c.fakeSuccess,
@@ -400,10 +424,10 @@ func New(opts ...Option) (*Engine, error) {
 		source:       c.source.Unmap(),
 		dontFragment: c.dontFragment,
 		kernelTS:     c.kernelTS,
-		readDelays:   [2][]readDelayHist{make([]readDelayHist, c.receivers4), make([]readDelayHist, c.receivers6)},
-		writeDelays:  [2][]readDelayHist{make([]readDelayHist, c.receivers4), make([]readDelayHist, c.receivers6)},
+		readDelays:   [2][]readDelayHist{make([]readDelayHist, c.receivers4*c.nSockets), make([]readDelayHist, c.receivers6*c.nSockets)},
+		writeDelays:  [2][]readDelayHist{make([]readDelayHist, c.receivers4*c.nSockets), make([]readDelayHist, c.receivers6*c.nSockets)},
 		pid:          os.Getpid() & 0xffff,
-		sockets:      make(map[protocol]*icmp.PacketConn),
+		sockets:      make(map[protocol][]*icmp.PacketConn),
 		queue:        newExpiryTracker(c.backend),
 		active:       make(map[netip.Addr]int),
 		available:    make(map[protocol]bool),
@@ -456,21 +480,20 @@ func (e *Engine) Start(ctx context.Context) error {
 	return err
 }
 
-// startReceivers launches the receiver goroutines, optionally splaying their
-// start times across the read deadline.
+// startReceivers launches each socket's receiver goroutines, optionally
+// splaying a family's start times across the read deadline.
 func (e *Engine) startReceivers() {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	for _, p := range e.protocols {
-		socket, ok := e.sockets[p]
-		if !ok {
-			continue // disabled or failed to open
-		}
-		for r := range e.receivers[p] {
+		sockets := e.sockets[p] // none if disabled or failed to open
+		perSocket := e.receivers[p]
+		total := perSocket * len(sockets)
+		for r := range total {
 			e.receiversWG.Add(1)
-			go e.receiver(p, r, newReceiverSocket(p, socket, e.rxBatch))
-			if e.splay && e.receivers[p] > 0 {
-				splay := time.Duration(float64(e.readDeadline) / float64(e.receivers[p]))
+			go e.receiver(p, r, newReceiverSocket(p, sockets[r/perSocket], e.rxBatch))
+			if e.splay {
+				splay := time.Duration(float64(e.readDeadline) / float64(total))
 				select {
 				case <-time.After(splay):
 				case <-e.ctx.Done():
@@ -490,15 +513,18 @@ func (e *Engine) Close() error {
 			// Start was never called.
 			return
 		}
-		// Unblock any receiver parked in ReadFrom so shutdown is prompt rather
-		// than waiting up to a full (backed-off) read deadline.
+		// Cancel, then unblock any receiver parked in a read so shutdown is
+		// prompt rather than waiting up to a full (backed-off) read deadline.
+		// In this order: see receiver.
+		e.cancel()
+
 		e.mu.Lock()
-		for _, s := range e.sockets {
-			_ = s.SetReadDeadline(time.Now())
+		for _, socks := range e.sockets {
+			for _, s := range socks {
+				_ = s.SetReadDeadline(time.Now())
+			}
 		}
 		e.mu.Unlock()
-
-		e.cancel()
 
 		e.pingersWG.Wait()
 		e.expirerWG.Wait()
