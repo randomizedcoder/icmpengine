@@ -3,8 +3,10 @@ package icmpengine
 // Non-privileged ICMP sockets (IPPROTO_ICMP), see https://lwn.net/Articles/422330/
 
 import (
+	"encoding/binary"
 	"errors"
 	"fmt"
+	"math/bits"
 	"net/netip"
 
 	"golang.org/x/net/icmp"
@@ -130,18 +132,26 @@ func (e *Engine) openFamily(p protocol) ([]*icmp.PacketConn, error) {
 
 // socketIndex returns which of a family's n sockets addr uses: always the same
 // one, so a target sees one ICMP identifier and its packets take one path
-// through ECMP and RSS. It is FNV-1a over the address.
+// through ECMP and RSS. It runs for every reply, so it mixes the address with
+// one multiplication, and scales the result to n with another, not a division.
 func socketIndex(addr netip.Addr, n int) int {
 	if n <= 1 {
 		return 0
 	}
-	h := uint64(14695981039346656037)
-	for _, b := range addr.As16() {
-		h = (h ^ uint64(b)) * 1099511628211
+	var high, low uint64
+	if addr.Is4() || addr.Is4In6() {
+		// Half the time of As16, whose result the compiler copies.
+		b := addr.As4()
+		low = uint64(binary.BigEndian.Uint32(b[:]))
+	} else {
+		b := addr.As16()
+		high, low = binary.BigEndian.Uint64(b[:8]), binary.BigEndian.Uint64(b[8:])
 	}
-	// The low bits of FNV-1a depend only on the low bits of each byte.
-	h ^= h >> 32
-	return int(h % uint64(n)) //nolint:gosec // below n
+	// The constants only have to be odd and look random. These are the
+	// fractions of the golden ratio and of the square root of 3.
+	hi, lo := bits.Mul64(high^0x9e3779b97f4a7c15, low^0xbb67ae8584caa73b)
+	index, _ := bits.Mul64((hi^lo)*0x9e3779b97f4a7c15, uint64(n))
+	return int(index) //nolint:gosec // below n
 }
 
 // openSocket opens and configures one socket for one protocol. Assumes e.mu

@@ -61,6 +61,16 @@ func TestSocketIndex(t *testing.T) {
 		}
 		return addrs
 	}
+	each := func(at func(i int) netip.Addr) []netip.Addr {
+		addrs := make([]netip.Addr, 1000)
+		for i := range addrs {
+			addrs[i] = at(i)
+		}
+		return addrs
+	}
+	v6net := func(i int) netip.Addr { // host ::1 of the ith /64
+		return netip.AddrFrom16([16]byte{0xfd, 0x20, 6: byte(i >> 8), 7: byte(i), 15: 1})
+	}
 	type bounds struct{ low, high int } // targets per socket
 	tests := []struct {
 		description string
@@ -71,9 +81,16 @@ func TestSocketIndex(t *testing.T) {
 		{"positive: 1,000 consecutive IPv4 addresses over 4", consecutive("10.20.0.0", 1), 4, bounds{200, 300}},
 		{"positive: 1,000 consecutive IPv6 addresses over 4", consecutive("fd20:20::", 1), 4, bounds{200, 300}},
 		{"positive: one IPv4 address in each of 1,000 /24s over 8", consecutive("10.20.0.1", 256), 8, bounds{80, 170}},
+		{"positive: one IPv4 address in each of 1,000 /16s over 8", each(func(i int) netip.Addr { return netip.AddrFrom4([4]byte{byte(10 + i>>8), byte(i), 0, 1}) }), 8, bounds{80, 170}},
+		{"positive: one IPv6 address in each of 1,000 /64s over 8", each(v6net), 8, bounds{80, 170}},
+		{"positive: 1,000 random-looking IPv6 hosts over 8", each(func(i int) netip.Addr {
+			h := uint64(i) * 0xd6e8feb86659fd93 //nolint:gosec // small
+			return netip.AddrFrom16([16]byte{0xfd, 0x20, 8: byte(h >> 56), byte(h >> 48), byte(h >> 40), 0xff, 0xfe, byte(h >> 32), byte(h >> 24), byte(h >> 16)})
+		}), 8, bounds{80, 170}},
 		{"boundary: n = 1", consecutive("10.20.0.0", 1), 1, bounds{1000, 1000}},
 		{"boundary: n = 64", consecutive("10.20.0.0", 1), 64, bounds{1, 40}},
 		{"corner: the same address every time", slices.Repeat([]netip.Addr{netip.MustParseAddr("10.20.0.7")}, 1000), 4, bounds{0, 1000}},
+		{"corner: an IPv4 address and its mapped IPv6 form", []netip.Addr{netip.MustParseAddr("10.20.0.7"), netip.MustParseAddr("::ffff:10.20.0.7")}, 64, bounds{0, 2}},
 		{"corner: n = 3, not a power of two", consecutive("10.20.0.0", 1), 3, bounds{270, 400}},
 	}
 	for _, tc := range tests {
@@ -87,7 +104,7 @@ func TestSocketIndex(t *testing.T) {
 					t.Errorf("socket %d has %d targets, want %d to %d", k, c, tc.expected.low, tc.expected.high)
 				}
 			}
-			if tc.addrs[0] == tc.addrs[1] && slices.Max(got) != len(tc.addrs) {
+			if tc.addrs[0].Unmap() == tc.addrs[1].Unmap() && slices.Max(got) != len(tc.addrs) {
 				t.Errorf("one address went to several sockets: %v", got)
 			}
 			if a := testing.AllocsPerRun(100, func() { socketIndex(tc.addrs[0], tc.n) }); a != 0 {
