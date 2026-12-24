@@ -6,8 +6,8 @@ and for testing changes that move them. To run any of it, see the runbook in
 [the experiments](./experiments/README.md).
 
 **Status (2026-12-24):** the A1 ceiling is measured ([first
-pass](#first-pass-on-8-cpus-2026-12-23), engine `84c8cfa`) and three changes
-followed; the rest of the matrix has not been run.
+pass](#first-pass-on-8-cpus-2026-12-23), engine `84c8cfa`) and four changes
+followed, the last raising it to 309k a second; the rest of the matrix has not been run.
 
 ## Why
 
@@ -232,7 +232,7 @@ worse. None is assumed to help until a profile points at it.
 |---|---|---|---|
 | 1 | Do not reset the read deadline on every read; closing the socket already ends the receiver | runtime timer functions in the CPU profile | A1, B1 |
 | 2 | `recvmmsg` (own `Syscall6` path, `WithReceiveBatch`, default 32), one `e.mu` hold per batch. **Done:** [results](./experiments/receive-batch.md) | `recvmsg` share in `perf`; few packets per wake-up | A1, A3, B1 |
-| 3 | Several sockets per family (`WithSockets`), each with its receivers; targets hashed to a socket. **Built, [not measured](./experiments/sockets.md).** The tracker and its lock stay shared until a profile says otherwise | the socket's spin lock in `perf`; contention in the mutex profile; D3 above A1 | A1–A3, D3, F1 |
+| 3 | Several sockets per family (`WithSockets`), each with its receivers; targets hashed to a socket. **Done:** [results](./experiments/sockets.md); the default is still 1 | the socket's spin lock in `perf`; contention in the mutex profile; D3 above A1 | A1–A3, D3, F1 |
 | 4 | Nonce generator per shard or per Ping, not under the engine lock | ChaCha8 under the lock in the mutex profile | A1 |
 | 5 | Kernel receive timestamps (`SO_TIMESTAMPNS`) for the RTT, and the read delay (read time − kernel time) as a histogram: accuracy first; `recvmmsg` (2) is then safe. **Done:** [results](./experiments/kernel-timestamps.md) | RTT p99 growth in B1; F1's 10 % late at 1.4 cores | A1, F1 |
 | 6 | `sendmmsg` through a sender goroutine, only if sends dominate after 1–3 (it changes when each packet leaves) | `sendmsg` share | A1, B1 |
@@ -241,6 +241,7 @@ worse. None is assumed to help until a profile points at it.
 | 9 | Fewer allocations per Ping (below) | GC above about 5 % of CPU in A5-c1 | A5 |
 | 10 | State per Ping not sized by its count: one `pending` with a generation number and channels of 1, since a Ping waits for one packet at a time | about 250 B per packet allocated up front: 4 GB of heap in A1-10k, 18 GB in A1-65k at count 1,000 | A1, A5-c1000 |
 | 11 | Nothing that allocates or draws random numbers under `e.mu` (the tracker's map per address, the nonce): a long hold turns the mutex into a convoy | `sendPacket` holds 83 % of the mutex delay in F1 at 55k a second, 1.4 cores busy | F1, A5, E1 |
+| 12 | Split the tracker and `e.mu` into shards by target address | with several sockets, the wait for `e.mu` is the largest left in A1-1k, with about 30 % of the CPU idle ([results](./experiments/sockets.md)) | A1, F1 |
 
 ### Allocations per Ping
 
@@ -347,8 +348,9 @@ results and the conclusion; [the index](./experiments/README.md) lists them.
   CPU per packet under load; the ceiling rises to 212k a second.
 - [Send time at the write](./experiments/send-time.md): the RTT is the wire's on
   the send side too; the ceiling is the socket's write lock.
-- [Several sockets per family](./experiments/sockets.md) (candidate 3): not run
-  yet.
+- [Several sockets per family](./experiments/sockets.md) (candidate 3):
+  the ceiling rises to 309k a second with 2 sockets, and the next limit is
+  `e.mu`.
 
 ## Unit tests
 

@@ -10,7 +10,7 @@ results; [engine-load.md](../engine-load.md) describes the test bed, the rows
 | [Kernel receive timestamps](kernel-timestamps.md) | 2026-12-23 | The milliseconds were replies waiting to be read, not the network. Costs about 1 % CPU. On by default |
 | [Receive batching](receive-batch.md) | 2026-12-23 | 12–27 % less CPU per packet; ceiling up to 212k a second. 32 by default |
 | [Send time at the write](send-time.md) | 2026-12-23 | The rest of the wait is for the socket's write lock, which is the ceiling |
-| [Several sockets per family](sockets.md) | not run yet | |
+| [Several sockets per family](sockets.md) | 2026-12-24 | Ceiling up from 207k to 309k a second with 2 sockets, little more beyond 4. The next limit is `e.mu`. Default still 1 |
 
 ## Adding one
 
