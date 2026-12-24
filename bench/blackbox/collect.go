@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -10,6 +11,7 @@ import (
 	"io/fs"
 	"net/http"
 	"os"
+	"os/exec"
 	"strconv"
 	"strings"
 	"time"
@@ -150,6 +152,109 @@ func parseMeminfo(r io.Reader, into Sample) error {
 
 const keyMemAvailable = "mem.available_bytes"
 
+// parseICMPSockets reads /proc/net/icmp or /proc/net/icmp6: one line per ping
+// socket, after a header. It stores, under prefix, the sum of the "drops"
+// column (the last; datagrams the socket's receive queue had no room for)
+// and the largest receive queue in bytes (the part after ":" of rx_queue,
+// hex).
+func parseICMPSockets(r io.Reader, prefix string, into Sample) error {
+	sc := bufio.NewScanner(r)
+	if !sc.Scan() {
+		if err := sc.Err(); err != nil {
+			return err
+		}
+		return fmt.Errorf("%s: no header line", prefix)
+	}
+	var drops, rxMax uint64
+	for sc.Scan() {
+		f := strings.Fields(sc.Text())
+		if len(f) == 0 {
+			continue
+		}
+		if len(f) < 5 {
+			return fmt.Errorf("%s: %d fields, want at least 5", prefix, len(f))
+		}
+		d, err := strconv.ParseUint(f[len(f)-1], 10, 64)
+		if err != nil {
+			return fmt.Errorf("%s: drops: %w", prefix, err)
+		}
+		drops += d
+		_, rxHex, ok := strings.Cut(f[4], ":")
+		if !ok {
+			return fmt.Errorf("%s: queue field %q has no \":\"", prefix, f[4])
+		}
+		rx, err := strconv.ParseUint(rxHex, 16, 64)
+		if err != nil {
+			return fmt.Errorf("%s: rx_queue: %w", prefix, err)
+		}
+		rxMax = max(rxMax, rx)
+	}
+	into[prefix+".sock_drops"] = float64(drops)
+	into[prefix+".rxq_max_bytes"] = float64(rxMax)
+	return sc.Err()
+}
+
+// parseCPUSoftirq reads /proc/stat and stores the softirq time of every CPU,
+// "cpuN.softirq_s", and of all CPUs together, "cpu.softirq_s". softirq is
+// the seventh field after the name.
+func parseCPUSoftirq(r io.Reader, into Sample) error {
+	sc := bufio.NewScanner(r)
+	found := false
+	for sc.Scan() {
+		f := strings.Fields(sc.Text())
+		if len(f) < 8 || !strings.HasPrefix(f[0], "cpu") {
+			continue
+		}
+		v, err := strconv.ParseFloat(f[7], 64)
+		if err != nil {
+			return fmt.Errorf("stat: %s softirq: %w", f[0], err)
+		}
+		into[f[0]+".softirq_s"] = v / clockTicks // "cpu" is all CPUs together
+		found = true
+	}
+	if err := sc.Err(); err != nil {
+		return err
+	}
+	if !found {
+		return errors.New("stat: no cpu lines")
+	}
+	return nil
+}
+
+// nicKeep are the ethtool -S counters of a ConnectX-4 Lx (mlx5) that show
+// whether the NIC kept up: packets on the wire, and packets dropped for want
+// of a receive buffer or by the port.
+var nicKeep = map[string]bool{
+	"rx_packets_phy": true, "tx_packets_phy": true, "rx_out_of_buffer": true,
+	"rx_discards_phy": true, "tx_discards_phy": true, "rx_packets": true, "tx_packets": true,
+}
+
+// parseEthtool reads "ethtool -S" output, "     name: value" lines, and
+// stores the counters in keep as "nic.<iface>.<name>".
+func parseEthtool(r io.Reader, iface string, keep map[string]bool, into Sample) error {
+	sc := bufio.NewScanner(r)
+	n := 0
+	for sc.Scan() {
+		name, val, ok := strings.Cut(strings.TrimSpace(sc.Text()), ":")
+		if !ok || !keep[name] {
+			continue
+		}
+		v, err := strconv.ParseFloat(strings.TrimSpace(val), 64)
+		if err != nil {
+			return fmt.Errorf("ethtool %s: %s: %w", iface, name, err)
+		}
+		into["nic."+iface+"."+name] = v
+		n++
+	}
+	if err := sc.Err(); err != nil {
+		return err
+	}
+	if n == 0 {
+		return fmt.Errorf("ethtool %s: none of the counters", iface)
+	}
+	return nil
+}
+
 // Guard stops a test that is about to run the host out of memory. A prober
 // that falls behind on raw sockets can fill the kernel with queued packets
 // faster than any limit on the process notices.
@@ -176,15 +281,26 @@ var (
 		"go_goroutines": true, "go_threads": true, "go_memstats_heap_inuse_bytes": true,
 		"go_memstats_sys_bytes": true, "go_memstats_alloc_bytes_total": true, "go_memstats_mallocs_total": true,
 		"go_gc_duration_seconds_sum": true, "go_gc_duration_seconds_count": true, "process_open_fds": true,
+		// From ieload (bench/load).
+		"ieload_gc_cpu_seconds_total": true, "ieload_gc_cycles_total": true, "ieload_heap_objects_bytes": true,
+		"ieload_sched_latency_p99_seconds": true, "ieload_rejected_replies_total": true, "ieload_late_replies_total": true,
+		// Read delays: all, and those up to about 1 ms and 16 ms.
+		"ieload_read_delay_seconds_count": true, `ieload_read_delay_seconds_bucket{le="0.001024"}`: true,
+		`ieload_read_delay_seconds_bucket{le="0.016384"}`: true,
+		// Write delays, the same.
+		"ieload_write_delay_seconds_count": true, `ieload_write_delay_seconds_bucket{le="0.001024"}`: true,
+		`ieload_write_delay_seconds_bucket{le="0.016384"}`: true,
 	}
 )
 
-// Collector samples one host. Pid and MetricsURL are optional.
+// Collector samples one host. Pid, MetricsURL and Ifaces are optional.
 type Collector struct {
 	Pid        int
 	MetricsURL string
-	Root       string // "/proc" unless under test
-	Guard      *Guard // optional
+	Root       string   // "/proc" unless under test
+	Guard      *Guard   // optional
+	Ifaces     []string // NICs whose ethtool -S counters are sampled
+	Ethtool    string   // ethtool binary; "ethtool" if empty
 	client     *http.Client
 }
 
@@ -221,6 +337,12 @@ func (c *Collector) Sample(ctx context.Context) (Sample, error) {
 	withFile("net/snmp6", func(r io.Reader) error { return parseSNMP6(r, snmp6Keep, s) })
 	withFile("net/softnet_stat", func(r io.Reader) error { return parseSoftnet(r, s) })
 	withFile("meminfo", func(r io.Reader) error { return parseMeminfo(r, s) })
+	withFile("net/icmp", func(r io.Reader) error { return parseICMPSockets(r, "icmp", s) })
+	withFile("net/icmp6", func(r io.Reader) error { return parseICMPSockets(r, "icmp6", s) })
+	withFile("stat", func(r io.Reader) error { return parseCPUSoftirq(r, s) })
+	for _, iface := range c.Ifaces {
+		note(c.sampleNIC(ctx, iface, s))
+	}
 	if c.Pid > 0 {
 		pid := strconv.Itoa(c.Pid)
 		if b, err := root.ReadFile(pid + "/stat"); err != nil {
@@ -251,6 +373,21 @@ func (c *Collector) Sample(ctx context.Context) (Sample, error) {
 		}
 	}
 	return s, firstErr
+}
+
+// sampleNIC runs ethtool -S for one interface.
+func (c *Collector) sampleNIC(ctx context.Context, iface string, into Sample) error {
+	bin := c.Ethtool
+	if bin == "" {
+		bin = "ethtool"
+	}
+	ctx, cancel := context.WithTimeout(ctx, 900*time.Millisecond)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, bin, "-S", iface).Output() //nolint:gosec // the operator names the binary and interface
+	if err != nil {
+		return fmt.Errorf("ethtool -S %s: %w", iface, err)
+	}
+	return parseEthtool(bytes.NewReader(out), iface, nicKeep, into)
 }
 
 // Run writes one JSON sample per period to w until ctx is cancelled.

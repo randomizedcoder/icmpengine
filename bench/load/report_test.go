@@ -1,0 +1,231 @@
+package main
+
+import (
+	"bytes"
+	"encoding/json"
+	"math"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+func TestDelta(t *testing.T) {
+	samples := []Sample{
+		{"t": 10, "c": 100, "r": 5},
+		{"t": 11, "c": 150, "r": 7},
+		{"t": 12, "c": 250, "r": 2},
+		{"t": 13, "c": 300},
+	}
+	tests := []struct {
+		description string
+		t0, t1      float64
+		keys        []string
+		expected    float64
+		expectedOK  bool
+	}{
+		{description: "positive: window inside the samples", t0: 11, t1: 12, keys: []string{"c"}, expected: 100, expectedOK: true},
+		{description: "positive: window between samples takes the outer ones", t0: 10.5, t1: 11.5, keys: []string{"c"}, expected: 150, expectedOK: true},
+		{description: "boundary: window exactly the first and last sample", t0: 10, t1: 13, keys: []string{"c"}, expected: 200, expectedOK: true},
+		{description: "negative: window starts before the first sample", t0: 9, t1: 12, keys: []string{"c"}},
+		{description: "negative: window ends after the last sample", t0: 10, t1: 14, keys: []string{"c"}},
+		{description: "negative: key missing at one end", t0: 10, t1: 13, keys: []string{"r"}},
+		{description: "corner: counter went down (process restarted)", t0: 11, t1: 12, keys: []string{"r"}},
+		{description: "corner: no samples", t0: 0, t1: 1, keys: []string{"c"}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.description, func(t *testing.T) {
+			in := samples
+			if strings.HasPrefix(tt.description, "corner: no samples") {
+				in = nil
+			}
+			got, ok := delta(in, tt.t0, tt.t1, tt.keys...)
+			if ok != tt.expectedOK || got != tt.expected {
+				t.Errorf("got %g, %t; expected %g, %t", got, ok, tt.expected, tt.expectedOK)
+			}
+		})
+	}
+}
+
+func TestRate(t *testing.T) {
+	samples := []Sample{{"t": 9, "c": 0}, {"t": 12, "c": 60}}
+	tests := []struct {
+		description string
+		t0, t1      float64
+		expected    float64
+		expectedOK  bool
+	}{
+		{description: "positive: divided by the samples' span, not the window", t0: 10, t1: 11, expected: 20, expectedOK: true},
+		{description: "boundary: window equal to the span", t0: 9, t1: 12, expected: 20, expectedOK: true},
+		{description: "negative: window not covered", t0: 8, t1: 11},
+		{description: "corner: both ends on one sample", t0: 9, t1: 9},
+	}
+	for _, tt := range tests {
+		t.Run(tt.description, func(t *testing.T) {
+			got, ok := rate(samples, tt.t0, tt.t1, "c")
+			if ok != tt.expectedOK || math.Abs(got-tt.expected) > 1e-9 {
+				t.Errorf("got %g, %t; expected %g, %t", got, ok, tt.expected, tt.expectedOK)
+			}
+		})
+	}
+}
+
+func TestSoftirqMaxPct(t *testing.T) {
+	tests := []struct {
+		description string
+		samples     []Sample
+		expected    float64
+	}{
+		{
+			description: "positive: busiest CPU over the window",
+			samples: []Sample{
+				{"t": 0, "cpu.softirq_s": 0, "cpu0.softirq_s": 0, "cpu1.softirq_s": 0},
+				{"t": 10, "cpu.softirq_s": 9, "cpu0.softirq_s": 1, "cpu1.softirq_s": 8},
+			},
+			expected: 80,
+		},
+		{description: "boundary: one sample, no window", samples: []Sample{{"t": 0, "cpu0.softirq_s": 1}}, expected: 0},
+		{description: "negative: no per-CPU counters", samples: []Sample{{"t": 0}, {"t": 10}}, expected: 0},
+		{
+			description: "corner: the all-CPU total is not taken for one CPU",
+			samples:     []Sample{{"t": 0, "cpu.softirq_s": 0, "cpu0.softirq_s": 0}, {"t": 10, "cpu.softirq_s": 30, "cpu0.softirq_s": 1}},
+			expected:    10,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.description, func(t *testing.T) {
+			if got := softirqMaxPct(tt.samples, 0, 10); math.Abs(got-tt.expected) > 1e-9 {
+				t.Errorf("got %g, expected %g", got, tt.expected)
+			}
+		})
+	}
+}
+
+// writeRun writes a run directory as run.sh leaves it.
+func writeRun(t *testing.T, dir string, responder []Sample, engine []Sample, sum Summary) {
+	t.Helper()
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	write := func(name string, samples []Sample) {
+		var b bytes.Buffer
+		for _, s := range samples {
+			_ = json.NewEncoder(&b).Encode(s)
+		}
+		if err := os.WriteFile(filepath.Join(dir, name), b.Bytes(), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("collect-engine.jsonl", engine)
+	write("collect-hp2.jsonl", responder)
+	js, _ := json.Marshal(sum)
+	files := map[string]string{
+		"params.env":   "ROW=\"A1-1k\"\nRUN=1\nRESPONDERS=\"hp2\"\nTARGETS=1000\nPROFILED=0\nICMPENGINE_COMMIT=abc123\n",
+		"summary.json": string(js),
+		"done":         "",
+	}
+	for name, body := range files {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestLoadRun(t *testing.T) {
+	sum := Summary{WarmEndUnix: 100, MeasEndUnix: 160, SentPerS: 1000, Live: Counts{Pings: 600, Packets: 60000, OK: 60000}, LiveSuccessPct: 100}
+	engine := []Sample{
+		{"t": 99, "proc.utime_s": 10, "proc.stime_s": 5, "icmp.sock_drops": 0, "Icmp.OutEchos": 0, "exp.ieload_gc_cpu_seconds_total": 1, "exp.go_goroutines": 1000},
+		{"t": 130, "exp.go_goroutines": 1500, "exp.ieload_heap_objects_bytes": 64 << 20},
+		{"t": 161, "proc.utime_s": 40, "proc.stime_s": 20, "icmp.sock_drops": 7, "Icmp.OutEchos": 62000, "exp.ieload_gc_cpu_seconds_total": 4.5, "exp.go_goroutines": 1200},
+	}
+	resp := func(in, out, drop float64) []Sample {
+		return []Sample{
+			{"t": 90, "Icmp.InEchos": 0, "Icmp.OutEchoReps": 0, "nic.enp1s0f0np0.rx_out_of_buffer": 0, "cpu2.softirq_s": 0},
+			{"t": 170, "Icmp.InEchos": in, "Icmp.OutEchoReps": out, "nic.enp1s0f0np0.rx_out_of_buffer": drop, "cpu2.softirq_s": 20},
+		}
+	}
+	tests := []struct {
+		description   string
+		responder     []Sample
+		engine        []Sample
+		expectedValid bool
+		expectedWhy   string
+		noPings       bool          // the summary counts no whole Ping
+		readDelay     *DelaySummary // the summary's read delays
+		writeDelay    *DelaySummary // the summary's write delays
+		expectedCSV   string        // in the run's CSV line
+		check         func(t *testing.T, r RunResult)
+	}{
+		{
+			description: "positive: CPU per packet, GC share, drops and maxima from the measured window",
+			responder:   resp(60000, 60000, 0), engine: engine, expectedValid: true,
+			check: func(t *testing.T, r RunResult) {
+				want := map[string]float64{
+					"cpu_us_per_packet": 45.0 / 62 / 1000 * 1e6, "cpu_cores": 45.0 / 62, "gc_cpu_pct": 100 * 3.5 / 45,
+					"kernel_out_per_s": 62000.0 / 62,
+					"sock_drops":       7, "goroutines_max": 1500, "heap_mb_max": 64, "resp_softirq_max_pct": 25,
+				}
+				for k, v := range want {
+					if math.Abs(r.Values[k]-v) > 1e-6 {
+						t.Errorf("%s = %g, expected %g", k, r.Values[k], v)
+					}
+				}
+			},
+		},
+		{description: "negative: responder dropped requests", responder: resp(60000, 59000, 0), engine: engine, expectedWhy: "answered 1000 fewer"},
+		{description: "negative: responder NIC dropped", responder: resp(60000, 60000, 12), engine: engine, expectedWhy: "responder NIC hp2 dropped 12"},
+		{description: "negative: engine host not sampled over the window", responder: resp(1, 1, 0), engine: engine[1:2], expectedWhy: "not sampled: engine host"},
+		{description: "corner: responder collect file missing", responder: nil, engine: engine, expectedWhy: "not sampled: hp2"},
+		{description: "negative: no Ping finished", responder: resp(60000, 60000, 0), engine: engine, noPings: true, expectedWhy: "no Ping finished"},
+		{
+			description: "positive: read delay columns", responder: resp(60000, 60000, 0), engine: engine, expectedValid: true,
+			readDelay: &DelaySummary{N: 10, P50US: 4, P99US: 512}, expectedCSV: ",4.00,512.00,,,",
+		},
+		{
+			description: "positive: write delay columns follow the read delay ones", responder: resp(60000, 60000, 0), engine: engine, expectedValid: true,
+			readDelay: &DelaySummary{N: 10, P50US: 4, P99US: 512}, writeDelay: &DelaySummary{N: 10, P50US: 8, P99US: 4096},
+			expectedCSV: ",4.00,512.00,8.00,4096.00,",
+		},
+		{
+			description: "negative: no read delays leave the columns empty", responder: resp(60000, 60000, 0), engine: engine, expectedValid: true,
+			expectedCSV: ",0,,,,,", // late, then the empty read- and write-delay columns
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.description, func(t *testing.T) {
+			root := t.TempDir()
+			s := sum
+			if tt.noPings {
+				s.Live.Pings = 0
+			}
+			s.ReadDelay, s.WriteDelay = tt.readDelay, tt.writeDelay
+			writeRun(t, filepath.Join(root, "A1-1k", "1"), tt.responder, tt.engine, s)
+			runs, err := loadRuns(root)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(runs) != 1 {
+				t.Fatalf("%d runs, expected 1", len(runs))
+			}
+			r := runs[0]
+			if r.Valid != tt.expectedValid || !strings.Contains(r.Reason, tt.expectedWhy) {
+				t.Fatalf("valid %t (%q), expected %t with %q", r.Valid, r.Reason, tt.expectedValid, tt.expectedWhy)
+			}
+			if tt.check != nil {
+				tt.check(t, r)
+			}
+			var csv, md bytes.Buffer
+			WriteCSV(&csv, runs)
+			WriteSummary(&md, runs)
+			if !strings.Contains(csv.String(), tt.expectedCSV) {
+				t.Errorf("CSV lacks %q:\n%s", tt.expectedCSV, csv.String())
+			}
+			if lines := strings.Count(csv.String(), "\n"); lines != 2 {
+				t.Errorf("CSV has %d lines, expected a header and one run", lines)
+			}
+			if !strings.Contains(md.String(), "| A1-1k | 1 (") {
+				t.Errorf("summary lacks the row:\n%s", md.String())
+			}
+		})
+	}
+}

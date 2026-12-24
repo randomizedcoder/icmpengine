@@ -1,0 +1,52 @@
+#!/usr/bin/env bash
+# Build ieload and bbcmp (the collector) and copy them to the hosts.
+#
+#   ./build.sh                        build and copy
+#   NO_COPY=1 ./build.sh              build only
+#   ENGINE_REF=origin/main ./build.sh this harness, that commit's engine
+#
+# ieload is built from the working tree, so it measures the engine as it is
+# checked out, including uncommitted changes; build.env records whether the
+# tree was clean. With ENGINE_REF, the harness is still the working tree's,
+# and the engine is that commit's, from a temporary worktree.
+
+source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
+
+mkdir -p "$BIN"
+export CGO_ENABLED=0 GOOS=linux GOARCH=amd64
+
+ENGINE_REF="${ENGINE_REF:-}"
+modfile=()
+if [[ -n "$ENGINE_REF" ]]; then
+  commit="$(git -C "$HERE" rev-parse --short "$ENGINE_REF^{commit}")" || die "no commit $ENGINE_REF"
+  tmp="$(mktemp -d)"
+  trap 'git -C "$HERE" worktree remove --force "$tmp/src" 2>/dev/null; rm -rf "$tmp"' EXIT
+  git -C "$HERE" worktree add -q --detach "$tmp/src" "$commit"
+  cp "$HERE/go.mod" "$HERE/go.sum" "$tmp/"
+  go mod edit -replace "github.com/randomizedcoder/icmpengine=$tmp/src" "$tmp/go.mod"
+  modfile=(-modfile "$tmp/go.mod")
+  # An engine before kernel timestamps lacks their API (engine_old.go).
+  grep -q 'func WithKernelTimestamps' "$tmp"/src/*.go || modfile+=(-tags oldengine)
+else
+  dirty=""
+  [[ -z "$(git -C "$HERE" status --porcelain -- ../.. 2>/dev/null)" ]] || dirty="-dirty"
+  commit="$(git -C "$HERE" rev-parse --short HEAD)$dirty"
+fi
+
+log "building ieload (engine $commit)"
+(cd "$HERE" && go build "${modfile[@]}" -trimpath -o "$BIN/ieload" .)
+log "building bbcmp"
+(cd "$HERE/../blackbox" && go build -trimpath -o "$BIN/bbcmp" .)
+
+{
+  echo "ICMPENGINE_COMMIT=$commit"
+  echo "GO_VERSION=$(go env GOVERSION)"
+} > "$BIN/build.env"
+cat "$BIN/build.env" >&2
+
+[[ "${NO_COPY:-0}" == 1 ]] && exit 0
+for h in "${HOSTS[@]}"; do
+  log "copying to $h"
+  on "$h" "mkdir -p $REMOTE_DIR && chmod 755 $REMOTE_DIR"
+  rsync -a -e "ssh -o BatchMode=yes" "$BIN/ieload" "$BIN/bbcmp" "$BIN/build.env" "root@$h:$REMOTE_DIR/"
+done

@@ -1,0 +1,172 @@
+#!/usr/bin/env bash
+# Shared settings and helpers for the bench/load scripts. Sourced, not run.
+# See docs/engine-load.md for the test bed.
+
+# shellcheck disable=SC2034  # the variables here are used by the scripts that source this file
+set -euo pipefail
+
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+export HERE
+
+# Roles: the engine host pings targets behind two responders, one per 25 GbE link.
+ENGINE="${ENGINE:-hp1}"
+RESPONDERS_ALL=(hp2 hp3)
+HOSTS=("$ENGINE" "${RESPONDERS_ALL[@]}")
+
+# Per responder: its address on the link to the engine host, and its
+# interface on that link (netem goes there, on the replies).
+declare -A GW4=([hp2]=10.10.12.2 [hp3]=10.10.13.3)
+declare -A GW6=([hp2]=fd10:10:12::2 [hp3]=fd10:10:13::3)
+declare -A RESP_IF=([hp2]=enp1s0f0np0 [hp3]=enp1s0f1np1)
+# The engine host's two 25 GbE interfaces, for its NIC counters.
+ENGINE_IFS="enp1s0f0np0,enp1s0f1np1"
+
+# Target ranges; the same values as in matrix.go.
+declare -A LIVE4=([hp2]=10.20.0.0/16 [hp3]=10.30.0.0/16)
+declare -A LIVE6=([hp2]=fd20:20::/64 [hp3]=fd30:30::/64)
+DEAD4="10.21.0.0/16"     # routed to hp2, which drops it
+DEAD6="fd21:21::/64"
+UNREACH4="10.22.0.0/16"  # local on hp2; nft rejects echo requests in the unreach rows
+
+REMOTE_DIR="/opt/ieload"
+BIN="$HERE/bin"
+STATE="$HERE/state"
+METRICS_PORT=9116
+
+log() { printf '%s %s\n' "$(date +%H:%M:%S)" "$*" >&2; }
+die() { log "error: $*"; exit 1; }
+
+# on HOST COMMAND...: run a command as root on a host.
+on() {
+  local host="$1"; shift
+  ssh -o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=15 "root@$host" "$@"
+}
+
+NETEM_LIMIT="${NETEM_LIMIT:-100000}"
+
+# mix_nft MIX IF: nft rules that sort echo replies into bands by the last
+# three bits of their source address. Feed them to "nft -f -".
+mix_nft() {
+  local mix="$1" dev="$2" map4="" map6="" band _rest
+  while read -r band _rest; do
+    map4+="${map4:+, }0.0.0.$band : 1:$((band + 2))"
+    map6+="${map6:+, }::$band : 1:$((band + 2))"
+  done < <("$BIN/ieload" matrix -mix "$mix")
+  [[ -n "$map4" ]] || die "no mix $mix"
+  cat <<NFT
+table inet ieload-mix
+delete table inet ieload-mix
+table inet ieload-mix {
+  chain replies {
+    type filter hook postrouting priority filter; policy accept;
+    oifname "$dev" icmp type echo-reply meta priority set ip saddr & 0.0.0.7 map { $map4 }
+    oifname "$dev" icmpv6 type echo-reply meta priority set ip6 saddr & ::7 map { $map6 }
+  }
+}
+NFT
+}
+
+# mix_tc MIX IF: a prio qdisc with one netem per band. Band 1:1 has no netem
+# and takes everything else (ARP, neighbour discovery).
+mix_tc() {
+  local mix="$1" dev="$2" band delay jitter loss opts
+  echo "tc qdisc replace dev $dev root handle 1: prio bands 9 priomap 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0"
+  while read -r band delay jitter loss; do
+    opts="limit $NETEM_LIMIT"
+    (( delay > 0 ))       && opts+=" delay ${delay}ms"
+    (( jitter > 0 ))      && opts+=" ${jitter}ms distribution normal"
+    [[ "$loss" != 0 ]]    && opts+=" loss ${loss}%"
+    echo "tc qdisc add dev $dev parent 1:$((band + 2)) handle $((band + 2))0: netem $opts"
+  done < <("$BIN/ieload" matrix -mix "$mix")
+}
+
+# nft_unreach: answer every echo request to UNREACH4 with host unreachable.
+nft_unreach() {
+  cat <<NFT
+table inet ieload-unreach
+delete table inet ieload-unreach
+table inet ieload-unreach {
+  chain in {
+    type filter hook input priority filter; policy accept;
+    ip daddr $UNREACH4 icmp type echo-request reject with icmp type host-unreachable
+  }
+}
+NFT
+}
+
+# snapshot HOST: the state the tests may change, in a stable form. Only the
+# test links and lo: the management interface changes by itself.
+snapshot() {
+  # shellcheck disable=SC2016  # expanded on the host
+  on "$1" '
+    echo "## addresses";   ip -br addr | grep -E "^(lo|enp1)" | awk "{\$2=\"\"; print}"
+    echo "## routes";      ip route show | grep -v eno1 | sort || true
+    echo "## routes6";     ip -6 route show | grep -v eno1 | sort || true
+    echo "## local";       ip route show table local | grep -v eno1 | sort || true
+    echo "## local6";      ip -6 route show table local | grep -v eno1 | sort || true
+    echo "## qdisc";       tc qdisc show | grep enp1
+    echo "## nft";         nft list tables | sort
+    echo "## sysctl";      sysctl net.ipv4.ping_group_range net.core.rmem_default net.core.rmem_max net.ipv4.icmp_ratelimit net.ipv4.icmp_ratemask
+    echo "## isolated";    cat /sys/devices/system/cpu/isolated
+    echo "## units";       systemctl list-units --no-legend "ieload*" | awk "{print \$1}"
+  '
+}
+
+# saved HOST SYSCTL: the value recorded by setup.sh.
+saved() { cat "$STATE/sysctl-$1-$2"; }
+
+add_routes() {
+  local h
+  for h in "${RESPONDERS_ALL[@]}"; do
+    on "$h" "
+      ip route replace local ${LIVE4[$h]} dev lo
+      ip -6 route replace local ${LIVE6[$h]} dev lo
+    "
+  done
+  on hp2 "ip route replace local $UNREACH4 dev lo"
+  on "$ENGINE" "
+    ip route replace ${LIVE4[hp2]} via ${GW4[hp2]}
+    ip route replace ${LIVE4[hp3]} via ${GW4[hp3]}
+    ip route replace $DEAD4 via ${GW4[hp2]}
+    ip route replace $UNREACH4 via ${GW4[hp2]}
+    ip -6 route replace ${LIVE6[hp2]} via ${GW6[hp2]}
+    ip -6 route replace ${LIVE6[hp3]} via ${GW6[hp3]}
+    ip -6 route replace $DEAD6 via ${GW6[hp2]}
+  "
+}
+
+del_routes() {
+  local h
+  for h in "${RESPONDERS_ALL[@]}"; do
+    on "$h" "
+      ip route del local ${LIVE4[$h]} dev lo 2>/dev/null || true
+      ip -6 route del local ${LIVE6[$h]} dev lo 2>/dev/null || true
+    "
+  done
+  on hp2 "ip route del local $UNREACH4 dev lo 2>/dev/null || true"
+  on "$ENGINE" "
+    for r in ${LIVE4[hp2]} ${LIVE4[hp3]} $DEAD4 $UNREACH4; do ip route del \$r 2>/dev/null || true; done
+    for r in ${LIVE6[hp2]} ${LIVE6[hp3]} $DEAD6; do ip -6 route del \$r 2>/dev/null || true; done
+  "
+}
+
+# reset_run: undo everything one run changes. Safe to run at any time.
+reset_run() {
+  local h
+  on "$ENGINE" "
+    systemctl stop ieload ieload-collect 2>/dev/null || true
+    systemctl reset-failed 'ieload*' 2>/dev/null || true
+    sysctl -q -w net.core.rmem_default=$(saved "$ENGINE" rmem_default)
+  " || true
+  for h in "${RESPONDERS_ALL[@]}"; do
+    on "$h" "
+      systemctl stop ieload-collect ieload-gone.timer ieload-back.timer 2>/dev/null || true
+      systemctl reset-failed 'ieload*' 2>/dev/null || true
+      tc qdisc del dev ${RESP_IF[$h]} root 2>/dev/null || true
+      nft delete table inet ieload-mix 2>/dev/null || true
+      nft delete table inet ieload-unreach 2>/dev/null || true
+      sysctl -q -w net.ipv4.icmp_ratelimit=$(saved "$h" icmp_ratelimit) net.ipv4.icmp_ratemask=$(saved "$h" icmp_ratemask)
+      ip route replace local ${LIVE4[$h]} dev lo
+    " || true
+  done
+}

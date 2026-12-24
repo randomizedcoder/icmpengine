@@ -1,0 +1,6 @@
+/bin/
+/state/
+# Raw run data: logs, samples and profiles. The CSV and the summary are kept.
+/results/*/*/
+/results/*/pass.log
+/load

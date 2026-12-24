@@ -13,7 +13,7 @@ gains nothing.
 | file | what |
 |---|---|
 | `bbcmp drive` | open-loop driver: `targets ÷ interval` requests per second to `/probe`, whether or not earlier ones have finished |
-| `bbcmp collect` | samples kernel ICMP counters, and a process and its `/metrics`, once a second |
+| `bbcmp collect` | samples kernel ICMP counters, ping socket drops, softirq time per CPU, NIC counters (`-ifaces`), and a process and its `/metrics`, once a second |
 | `bbcmp matrix` | the test matrix (`matrix.go` is the single source) |
 | `bbcmp report` | run directories → CSV and a Markdown table of medians |
 | `build.sh` | builds `bbcmp` and the exporter, copies them to the hosts |

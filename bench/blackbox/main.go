@@ -14,6 +14,7 @@ import (
 	"net/netip"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 )
@@ -121,6 +122,8 @@ func cmdCollect(ctx context.Context, args []string) error {
 		out     = fs.String("out", "", "output file, one JSON sample per line; empty for standard output")
 		killMB  = fs.Int("kill-below-mb", 0, "kill -pid when available memory falls below this; 0 for never")
 		abort   = fs.String("abort-file", "", "file that records why -pid was killed")
+		ifaces  = fs.String("ifaces", "", "comma-separated NICs whose ethtool -S counters are sampled; empty for none")
+		ethtool = fs.String("ethtool", "ethtool", "ethtool binary")
 	)
 	_ = fs.Parse(args)
 	w := os.Stdout
@@ -132,7 +135,10 @@ func cmdCollect(ctx context.Context, args []string) error {
 		defer f.Close()
 		w = f
 	}
-	c := &Collector{Pid: *pid, MetricsURL: *metrics}
+	c := &Collector{Pid: *pid, MetricsURL: *metrics, Ethtool: *ethtool}
+	if *ifaces != "" {
+		c.Ifaces = strings.Split(*ifaces, ",")
+	}
 	if *killMB > 0 && *pid > 0 {
 		c.Guard = &Guard{MinAvailBytes: float64(*killMB) * (1 << 20), Trip: func(avail float64) {
 			msg := fmt.Sprintf("exporter killed: host memory available fell to %.0f MB", avail/(1<<20))

@@ -31,7 +31,7 @@ DEAD6="fd21:21::/64"
 # the exporter runs as a dynamic user with a private /tmp.
 REMOTE_DIR="/opt/bbcmp"
 BIN="$HERE/bin"
-STATE="$HERE/state"
+STATE="${STATE:-$HERE/state}"   # bench/load points this at its own state
 PING_RANGE_DEFAULT="0 2147483647"
 
 log() { printf '%s %s\n' "$(date +%H:%M:%S)" "$*" >&2; }
