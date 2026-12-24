@@ -89,18 +89,18 @@ func TestPushFree(t *testing.T) {
 			e := sendEngine(t)
 			e.seqNext.Store(tc.next)
 			for _, s := range tc.taken {
-				pushOver(e.queue, newPending(addr, s, expiry))
+				pushOver(e.shards[0].queue, newPending(addr, s, expiry))
 			}
 			for _, s := range tc.takenOther {
-				pushOver(e.queue, newPending(other, s, expiry))
+				pushOver(e.shards[0].queue, newPending(other, s, expiry))
 			}
-			e.mu.Lock()
-			before := e.queue.len()
+			e.shards[0].mu.Lock()
+			before := e.shards[0].queue.len()
 			p := newPending(addr, tc.want, expiry)
-			free := e.pushFree(p)
-			q, _ := e.queue.get(addr, p.seq)
-			pushed := e.queue.len() - before
-			e.mu.Unlock()
+			free := e.pushFree(e.shards[0], p)
+			q, _ := e.shards[0].queue.get(addr, p.seq)
+			pushed := e.shards[0].queue.len() - before
+			e.shards[0].mu.Unlock()
 			if got := (result{p.seq, free}); got != tc.expected {
 				t.Errorf("pushFree = %+v, want %+v", got, tc.expected)
 			}
@@ -139,9 +139,9 @@ func TestSendPacketSeqCollision(t *testing.T) {
 			rivals := make(map[sequence]*pending)
 			for _, s := range tc.taken {
 				rivals[s] = newPending(addr, s, expiry)
-				pushOver(e.queue, rivals[s])
+				pushOver(e.shards[0].queue, rivals[s])
 			}
-			ps := pingSend{addr: addr, proto: proto4, timeout: time.Hour, base: 5, pending: make([]pending, 1)}
+			ps := pingSend{addr: addr, shard: e.shardFor(addr), proto: proto4, timeout: time.Hour, base: 5, pending: make([]pending, 1)}
 
 			status, ie, err := e.sendPacket(&ps, 0, true)
 			if err != nil {
@@ -158,7 +158,7 @@ func TestSendPacketSeqCollision(t *testing.T) {
 				t.Errorf("sendPacket = %+v, want %+v", got, tc.expected)
 			}
 			for s, rival := range rivals {
-				if q, ok := e.queue.get(addr, s); !ok || q != rival {
+				if q, ok := e.shards[0].queue.get(addr, s); !ok || q != rival {
 					t.Errorf("the other ping's entry for sequence %d was replaced", s)
 				}
 			}
@@ -222,9 +222,9 @@ func TestConcurrentPingsSameAddress(t *testing.T) {
 					if got, want := time.Since(start), time.Duration(tc.count)*10*time.Millisecond; got != want {
 						t.Errorf("%s: took %v, want %v: the pings did not run at the same time", bk, got, want)
 					}
-					e.mu.Lock()
-					defer e.mu.Unlock()
-					if n, a, idx := e.queue.len(), len(e.active), trackerIndexLen(t, e.queue); n != 0 || a != 0 || idx != 0 {
+					e.shards[0].mu.Lock()
+					defer e.shards[0].mu.Unlock()
+					if n, a, idx := e.shards[0].queue.len(), len(e.shards[0].active), trackerIndexLen(t, e.shards[0].queue); n != 0 || a != 0 || idx != 0 {
 						t.Errorf("%s: left behind: %d entries, %d active addresses, %d indexed addresses", bk, n, a, idx)
 					}
 				})
@@ -296,9 +296,9 @@ func TestConcurrentPingsIndependent(t *testing.T) {
 					t.Errorf("B = %+v, want %+v", gotB, tc.expectedB)
 				}
 				synctest.Wait()
-				e.mu.Lock()
-				defer e.mu.Unlock()
-				if n, a := e.queue.len(), len(e.active); n != 0 || a != 0 {
+				e.shards[0].mu.Lock()
+				defer e.shards[0].mu.Unlock()
+				if n, a := e.shards[0].queue.len(), len(e.shards[0].active); n != 0 || a != 0 {
 					t.Errorf("left behind: %d entries, %d active addresses", n, a)
 				}
 			})
@@ -327,10 +327,10 @@ func TestActiveAddressCount(t *testing.T) {
 			e.available = map[protocol]bool{proto4: true}
 			sends := make([]pingSend, tc.register)
 			for i := range sends {
-				if _, err := e.registerPing(addr, proto4); err != nil {
+				sends[i] = pingSend{addr: addr, proto: proto4, timeout: time.Hour, base: sequence(i), pending: make([]pending, 1)} //nolint:gosec // small
+				if err := e.registerPing(&sends[i]); err != nil {
 					t.Fatalf("registerPing: %v", err)
 				}
-				sends[i] = pingSend{addr: addr, proto: proto4, timeout: time.Hour, base: sequence(i), pending: make([]pending, 1)} //nolint:gosec // small
 				if st, _, err := e.sendPacket(&sends[i], 0, true); st != sendOK || err != nil {
 					t.Fatalf("sendPacket = %v, %v", st, err)
 				}
@@ -338,9 +338,9 @@ func TestActiveAddressCount(t *testing.T) {
 			for i := range tc.finish {
 				e.finishPing(&sends[i])
 			}
-			e.mu.Lock()
-			idx, n, active := trackerIndexLen(t, e.queue), e.queue.len(), e.active[addr]
-			e.mu.Unlock()
+			e.shards[0].mu.Lock()
+			idx, n, active := trackerIndexLen(t, e.shards[0].queue), e.shards[0].queue.len(), e.shards[0].active[addr]
+			e.shards[0].mu.Unlock()
 			if idx != tc.expected || n != tc.register-tc.finish || active != tc.register-tc.finish {
 				t.Errorf("indexed addresses=%d entries=%d active=%d, want %d/%d/%d",
 					idx, n, active, tc.expected, tc.register-tc.finish, tc.register-tc.finish)

@@ -144,7 +144,7 @@ func TestSendErrors(t *testing.T) {
 				// Started on "real" (nil) sockets without opening any: writes
 				// go to the injected writePacket.
 				e.ctx, e.cancel = context.WithCancel(context.Background())
-				e.started = true
+				e.started.Store(true)
 				e.available[proto4] = true
 				defer func() { _ = e.Close() }()
 
@@ -174,9 +174,9 @@ func TestSendErrors(t *testing.T) {
 				if took < ex.minWait || took > ex.maxWait {
 					t.Errorf("Ping took %s, want [%s, %s]", took, ex.minWait, ex.maxWait)
 				}
-				e.mu.Lock()
-				_, left := e.queue.peek()
-				e.mu.Unlock()
+				e.shards[0].mu.Lock()
+				_, left := e.shards[0].queue.peek()
+				e.shards[0].mu.Unlock()
 				if left {
 					t.Error("pending entry left in the expiry queue")
 				}

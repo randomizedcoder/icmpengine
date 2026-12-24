@@ -17,7 +17,7 @@ import (
 // other backends ignore it.
 type pending struct {
 	addr netip.Addr
-	// send is when the request was registered, under the engine lock and
+	// send is when the request was registered, under its shard's lock and
 	// before it was written; its timeout counts from here.
 	send   time.Time
 	expiry time.Time
@@ -44,8 +44,8 @@ type pending struct {
 }
 
 // expiryTracker stores outstanding pings ordered by expiry time. Implementations
-// are NOT required to be safe for concurrent use: the Engine serializes every
-// call under its single mutex.
+// are NOT required to be safe for concurrent use: the Engine serializes the
+// calls to each one under its shard's mutex.
 type expiryTracker interface {
 	// tryPush inserts p, unless an entry with its (addr, seq) is there: then it
 	// reports false and changes nothing. p must not be in a tracker already.

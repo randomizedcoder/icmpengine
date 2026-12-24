@@ -52,8 +52,8 @@ func TestDefaultBackend(t *testing.T) {
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
-	if _, ok := e.queue.(*daryExpiry); !ok {
-		t.Fatalf("default queue = %T, want *daryExpiry", e.queue)
+	if _, ok := e.shards[0].queue.(*daryExpiry); !ok {
+		t.Fatalf("default queue = %T, want *daryExpiry", e.shards[0].queue)
 	}
 }
 

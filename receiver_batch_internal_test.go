@@ -76,13 +76,13 @@ func TestHandleBatch(t *testing.T) {
 				}
 				synctest.Wait()
 
-				e.mu.Lock()
+				e.shards[0].mu.Lock()
 				byAddr := map[netip.Addr]*pending{}
-				for _, p := range e.queue.(*daryExpiry).h {
+				for _, p := range e.shards[0].queue.(*daryExpiry).h {
 					byAddr[p.addr] = p
 					p.wrote.Store(p.send.Add(time.Millisecond).UnixNano())
 				}
-				e.mu.Unlock()
+				e.shards[0].mu.Unlock()
 				if len(byAddr) != targets {
 					t.Fatalf("%d outstanding requests, want %d", len(byAddr), targets)
 				}

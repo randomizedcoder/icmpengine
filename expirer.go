@@ -2,40 +2,37 @@ package icmpengine
 
 import "time"
 
-// The expirer keeps a single sleep timer for the soonest-expiring outstanding
-// ping. It is started lazily by Ping (via ensureExpirer) and stops itself once
-// the queue drains, so it only runs while pings are in flight.
-//
-// A single expirer is sufficient for current workloads. Per-protocol expirers
-// (or one expiry per batch) would add parallelism if that ever becomes a
-// bottleneck.
+// Each shard of the tracker has an expirer, which keeps a single sleep timer
+// for the shard's soonest-expiring outstanding ping. It is started lazily by
+// Ping (via ensureExpirer) and stops itself once the shard's queue drains, so
+// it only runs while pings are in flight.
 
-// ensureExpirer sees to it that a request pushed with this expiry times out
+// ensureExpirer sees to it that a request pushed to s with this expiry times out
 // when it should: it starts the expirer goroutine if it is not running, and
 // wakes it if it sleeps for a later expiry. It must be called after the push,
-// with e.mu still held.
-func (e *Engine) ensureExpirer(expiry time.Time) {
-	if e.expirerRun {
+// with s.mu still held.
+func (e *Engine) ensureExpirer(s *trackerShard, expiry time.Time) {
+	if s.expirerRun {
 		// With one timeout for every Ping no push is sooner, and this is only
 		// a comparison. Between sleeps sleepUntil is out of date, but then the
 		// expirer looks at the queue again anyway.
-		if expiry.Before(e.sleepUntil) {
+		if expiry.Before(s.sleepUntil) {
 			select {
-			case e.wake <- struct{}{}:
+			case s.wake <- struct{}{}:
 			default: // already signaled, and it will see this push too
 			}
 		}
 		return
 	}
-	e.expirerRun = true
+	s.expirerRun = true
 	e.expirerWG.Add(1)
-	go e.expirer()
+	go e.expirer(s)
 }
 
-// expirer waits for the soonest outstanding ping to expire, then reports it as
+// expirer waits for the soonest outstanding ping of s to expire, then reports it as
 // a timeout unless a reply removed it first. In fake-success mode it instead
 // synthesizes an immediate success for every non-dropped ping.
-func (e *Engine) expirer() {
+func (e *Engine) expirer(s *trackerShard) {
 	defer e.expirerWG.Done()
 	if e.debugOn() {
 		e.logger.Debug("expirer started", "fakeSuccess", e.fakeSuccess)
@@ -48,12 +45,12 @@ func (e *Engine) expirer() {
 		default:
 		}
 
-		e.mu.Lock()
-		p, ok := e.queue.peek()
+		s.mu.Lock()
+		p, ok := s.queue.peek()
 		if !ok {
 			// Nothing outstanding: stop, so Ping re-arms us on the next push.
-			e.expirerRun = false
-			e.mu.Unlock()
+			s.expirerRun = false
+			s.mu.Unlock()
 			if e.debugOn() {
 				e.logger.Debug("expirer idle, stopping")
 			}
@@ -61,8 +58,8 @@ func (e *Engine) expirer() {
 		}
 
 		if e.fakeSuccess && !p.fakeDrop {
-			e.queue.removeEntry(p)
-			e.mu.Unlock()
+			s.queue.removeEntry(p)
+			s.mu.Unlock()
 
 			p.sink.results <- pingResult{Pkt: p.pkt, RTT: time.Since(p.send), HopLimit: -1}
 			continue
@@ -71,10 +68,10 @@ func (e *Engine) expirer() {
 		// Set before the unlock, so that a sooner push either was seen by the
 		// peek above or sees what it has to be sooner than.
 		expiry := p.expiry
-		e.sleepUntil = expiry
-		e.mu.Unlock()
+		s.sleepUntil = expiry
+		s.mu.Unlock()
 
-		switch e.expiryTimer.sleepOrWake(e.ctx, time.Until(expiry), e.wake) {
+		switch s.expiryTimer.sleepOrWake(e.ctx, time.Until(expiry), s.wake) {
 		case sleepCanceled:
 			return
 		case sleepWoken:
@@ -82,12 +79,12 @@ func (e *Engine) expirer() {
 		case sleepDone:
 		}
 
-		e.mu.Lock()
+		s.mu.Lock()
 		// By pointer: a reply may have removed p during the sleep, and another
 		// Ping may since have pushed an entry with the same address and
 		// sequence, which has not expired.
-		ok = e.queue.removeEntry(p)
-		e.mu.Unlock()
+		ok = s.queue.removeEntry(p)
+		s.mu.Unlock()
 		if !ok {
 			continue
 		}

@@ -3,6 +3,7 @@ package icmpengine
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/netip"
 	"testing"
 	"testing/synctest"
@@ -93,46 +94,48 @@ func TestExpirerWake(t *testing.T) {
 		},
 	}
 	for _, tc := range tests {
-		t.Run(tc.description, func(t *testing.T) {
-			synctest.Test(t, func(t *testing.T) {
-				addr := func(i int) netip.Addr { return netip.AddrFrom4([4]byte{10, 0, byte(i >> 8), byte(i)}) }
-				replies := make(map[netip.Addr]time.Duration)
-				for i, p := range tc.pings {
-					replies[addr(i)] = p.reply
-				}
-				e := quietEngine(t, func(a netip.Addr, _ int) (time.Duration, bool) { return replies[a], replies[a] > 0 })
-				defer e.Close()
-
-				results := make([]Result, len(tc.pings))
-				errs := make([]error, len(tc.pings))
-				for i, p := range tc.pings {
-					go func() {
-						results[i], errs[i] = e.Ping(context.Background(), addr(i), 1, 0, PingTimeout(p.timeout))
-					}()
-					if i == 0 || !tc.together {
-						synctest.Wait()
+		for _, shards := range []int{1, 4} {
+			t.Run(fmt.Sprintf("%s, %d shards", tc.description, shards), func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					addr := func(i int) netip.Addr { return netip.AddrFrom4([4]byte{10, 0, byte(i >> 8), byte(i)}) }
+					replies := make(map[netip.Addr]time.Duration)
+					for i, p := range tc.pings {
+						replies[addr(i)] = p.reply
 					}
-				}
-				time.Sleep(time.Minute)
-				synctest.Wait()
+					e := quietEngine(t, func(a netip.Addr, _ int) (time.Duration, bool) { return replies[a], replies[a] > 0 }, WithSockets(shards))
+					defer e.Close()
 
-				for i, want := range tc.expected {
-					r := results[i]
-					if errs[i] != nil {
-						t.Errorf("ping %d: %v", i, errs[i])
-					}
-					if want == answered {
-						if r.Successes != 1 || r.Failures != 0 {
-							t.Errorf("ping %d: %d successes, %d failures, want 1, 0", i, r.Successes, r.Failures)
+					results := make([]Result, len(tc.pings))
+					errs := make([]error, len(tc.pings))
+					for i, p := range tc.pings {
+						go func() {
+							results[i], errs[i] = e.Ping(context.Background(), addr(i), 1, 0, PingTimeout(p.timeout))
+						}()
+						if i == 0 || !tc.together {
+							synctest.Wait()
 						}
-						continue
 					}
-					if r.Failures != 1 || r.Duration != want {
-						t.Errorf("ping %d: %d failures after %s, want 1 after %s", i, r.Failures, r.Duration, want)
+					time.Sleep(time.Minute)
+					synctest.Wait()
+
+					for i, want := range tc.expected {
+						r := results[i]
+						if errs[i] != nil {
+							t.Errorf("ping %d: %v", i, errs[i])
+						}
+						if want == answered {
+							if r.Successes != 1 || r.Failures != 0 {
+								t.Errorf("ping %d: %d successes, %d failures, want 1, 0", i, r.Successes, r.Failures)
+							}
+							continue
+						}
+						if r.Failures != 1 || r.Duration != want {
+							t.Errorf("ping %d: %d failures after %s, want 1 after %s", i, r.Failures, r.Duration, want)
+						}
 					}
-				}
+				})
 			})
-		})
+		}
 	}
 }
 
@@ -158,14 +161,14 @@ func TestExpirerWakeSignal(t *testing.T) {
 		t.Run(tc.description, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				e := sendEngine(t, WithFakeSuccess(true))
-				e.expirerRun, e.sleepUntil = true, time.Now().Add(slept)
+				e.shards[0].expirerRun, e.shards[0].sleepUntil = true, time.Now().Add(slept)
 				for i, d := range tc.timeouts {
-					ps := pingSend{addr: netip.AddrFrom4([4]byte{10, 0, 0, byte(i)}), proto: proto4, timeout: d, pending: make([]pending, 1)}
+					ps := pingSend{addr: netip.AddrFrom4([4]byte{10, 0, 0, byte(i)}), shard: e.shards[0], proto: proto4, timeout: d, pending: make([]pending, 1)}
 					if st, _, err := e.sendPacket(&ps, 0, true); st != sendOK || err != nil {
 						t.Fatalf("sendPacket = %v, %v", st, err)
 					}
 				}
-				if got := len(e.wake); got != tc.expected {
+				if got := len(e.shards[0].wake); got != tc.expected {
 					t.Errorf("%d signals, want %d", got, tc.expected)
 				}
 			})
@@ -187,9 +190,9 @@ func TestExpirerWakeClose(t *testing.T) {
 		}
 		go ping(1, time.Hour)
 		synctest.Wait()
-		e.mu.Lock()
-		e.wake <- struct{}{}
-		e.mu.Unlock()
+		e.shards[0].mu.Lock()
+		e.shards[0].wake <- struct{}{}
+		e.shards[0].mu.Unlock()
 		go ping(2, time.Minute)
 		if err := e.Close(); err != nil {
 			t.Errorf("Close: %v", err)

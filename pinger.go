@@ -137,7 +137,7 @@ type Target struct {
 // until ctx (or the engine) is canceled. On cancellation it returns the partial
 // Result gathered so far alongside a non-nil error.
 func (e *Engine) Ping(ctx context.Context, addr netip.Addr, count int, interval time.Duration, opts ...PingOption) (Result, error) {
-	if !e.isStarted() {
+	if !e.started.Load() {
 		return Result{}, ErrNotStarted
 	}
 	if count < 0 || count > maxSequence {
@@ -174,8 +174,7 @@ func (e *Engine) Ping(ctx context.Context, addr netip.Addr, count int, interval 
 		wire:    uint16(echoHeaderLen + pc.payloadSize), //nolint:gosec // payloadSize <= maxPayloadSize
 		sink:    newPingSink(),
 	}
-	socket, err := e.registerPing(addr, proto)
-	if err != nil {
+	if err := e.registerPing(&ps); err != nil {
 		return Result{}, err
 	}
 	defer e.finishPing(&ps)
@@ -187,7 +186,6 @@ func (e *Engine) Ping(ctx context.Context, addr netip.Addr, count int, interval 
 	// AfterFunc does not create a context, so contextcheck's warning does not
 	// apply here.
 	defer context.AfterFunc(e.ctx, ps.sink.cancel)() //nolint:contextcheck
-	ps.socket = socket
 	ps.base = e.reserveSeqBlock(count)
 	if !e.fakeSuccess {
 		ps.dst = &net.UDPAddr{IP: net.IP(addr.AsSlice())}
@@ -254,39 +252,48 @@ func (e *Engine) Ping(ctx context.Context, addr netip.Addr, count int, interval 
 	return result, nil
 }
 
-// registerPing checks that addr can be pinged and counts the Ping as active.
-// A Ping that registered must end with finishPing.
-func (e *Engine) registerPing(addr netip.Addr, proto protocol) (*icmp.PacketConn, error) {
-	e.mu.Lock()
-	defer e.mu.Unlock()
+// registerPing checks that ps.addr can be pinged, finds its shard and socket,
+// and counts the Ping as active. A Ping that registered must end with
+// finishPing.
+//
+// The shard's lock makes the check of the context and the count one step for
+// Close, which takes every shard's lock after canceling the context and before
+// it waits for the Pings. While the context is live here, Close has therefore
+// not cleared the sockets.
+func (e *Engine) registerPing(ps *pingSend) error {
+	i := socketIndex(ps.addr, len(e.shards))
+	s := e.shards[i]
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	if e.ctx.Err() != nil {
-		return nil, ErrNotStarted
+		return ErrNotStarted
 	}
-	if !e.available[proto] {
-		return nil, fmt.Errorf("%w: %s", ErrFamilyUnavailable, addr)
+	if !e.available[ps.proto] {
+		return fmt.Errorf("%w: %s", ErrFamilyUnavailable, ps.addr)
 	}
-	e.active[addr]++
+	s.active[ps.addr]++
 	e.pingersWG.Add(1)
-	var sock *icmp.PacketConn // stays nil in fake-success mode, which sends nothing
-	if socks := e.sockets[proto]; len(socks) > 0 {
-		sock = socks[socketIndex(addr, len(socks))]
+	ps.shard = s
+	if socks := e.sockets[ps.proto]; len(socks) > 0 {
+		ps.socket = socks[i]
 	}
-	return sock, nil
+	return nil
 }
 
 // finishPing removes what is left of a Ping from the tracker: the packets it
 // sent that are still outstanding, and the address itself if no other Ping to
 // it is in flight.
 func (e *Engine) finishPing(ps *pingSend) {
-	e.mu.Lock()
+	s := ps.shard
+	s.mu.Lock()
 	for i := range ps.pending[:ps.sent] {
-		e.queue.removeEntry(&ps.pending[i])
+		s.queue.removeEntry(&ps.pending[i])
 	}
-	if e.active[ps.addr]--; e.active[ps.addr] <= 0 {
-		delete(e.active, ps.addr)
-		e.queue.deleteAddr(ps.addr)
+	if s.active[ps.addr]--; s.active[ps.addr] <= 0 {
+		delete(s.active, ps.addr)
+		s.queue.deleteAddr(ps.addr)
 	}
-	e.mu.Unlock()
+	s.mu.Unlock()
 	e.pingersWG.Done()
 }
 
@@ -305,18 +312,18 @@ func (e *Engine) reserveSeqBlock(count int) sequence {
 // next number is almost always free.
 const seqRetries = 8
 
-// pushFree pushes p. If another Ping has a packet with p's sequence number
+// pushFree pushes p to s, its shard. If another Ping has a packet with p's sequence number
 // outstanding for the address, p gets another one: the tracker holds one entry
 // per (addr, seq). It reports false, with p not pushed, if every try was
-// taken. Callers hold e.mu.
-func (e *Engine) pushFree(p *pending) bool {
+// taken. Callers hold s.mu.
+func (e *Engine) pushFree(s *trackerShard, p *pending) bool {
 	for range seqRetries {
-		if e.queue.tryPush(p) {
+		if s.queue.tryPush(p) {
 			return true
 		}
 		p.seq = e.reserveSeqBlock(1)
 	}
-	return e.queue.tryPush(p)
+	return s.queue.tryPush(p)
 }
 
 // sendStatus is the outcome of sendPacket.
@@ -379,15 +386,16 @@ func isPacketSendErr(err error) bool {
 // that Ping's goroutine.
 type pingSend struct {
 	addr    netip.Addr
-	socket  *icmp.PacketConn
-	dst     *net.UDPAddr  // nil in fake-success mode
-	pkt     echoPacket    // unset in fake-success mode
-	pending []pending     // one expiry-queue entry per packet, indexed like the packets
-	sink    pingSink      // where this Ping's results arrive
-	timeout time.Duration // per packet
-	sent    int           // packets registered so far: pending[:sent] are in use
-	wire    uint16        // length of each echo request: header and payload
-	base    sequence      // wire sequence of packet 0, unless that one was taken
+	shard   *trackerShard    // of addr
+	socket  *icmp.PacketConn // of addr; nil in fake-success mode, which sends nothing
+	dst     *net.UDPAddr     // nil in fake-success mode
+	pkt     echoPacket       // unset in fake-success mode
+	pending []pending        // one expiry-queue entry per packet, indexed like the packets
+	sink    pingSink         // where this Ping's results arrive
+	timeout time.Duration    // per packet
+	sent    int              // packets registered so far: pending[:sent] are in use
+	wire    uint16           // length of each echo request: header and payload
+	base    sequence         // wire sequence of packet 0, unless that one was taken
 	proto   protocol
 }
 
@@ -398,7 +406,7 @@ type pingSend struct {
 // describing it) if the kernel rejected the packet for a per-packet reason;
 // other write errors are returned.
 func (e *Engine) sendPacket(ps *pingSend, i int, drop bool) (sendStatus, *ICMPError, error) {
-	addr, timeout := ps.addr, ps.timeout
+	s, addr, timeout := ps.shard, ps.addr, ps.timeout
 	seq := ps.base + sequence(i) //nolint:gosec // i < count <= maxSequence; wrap is intended
 
 	// Test-only simulation: when a responder is installed, the fake-success path
@@ -413,9 +421,9 @@ func (e *Engine) sendPacket(ps *pingSend, i int, drop bool) (sendStatus, *ICMPEr
 		simRTT = rtt
 	}
 
-	e.mu.Lock()
+	s.mu.Lock()
 	if e.ctx.Err() != nil {
-		e.mu.Unlock()
+		s.mu.Unlock()
 		return sendStopped, nil, nil
 	}
 	send := time.Now()
@@ -425,18 +433,18 @@ func (e *Engine) sendPacket(ps *pingSend, i int, drop bool) (sendStatus, *ICMPEr
 	*p = pending{addr: addr, seq: seq, send: send, expiry: send.Add(timeout), fakeDrop: drop, sink: &ps.sink, pkt: i, wire: ps.wire}
 	// Also when faking, where no packet carries it: the tests reply with it.
 	if int(ps.wire) >= echoHeaderLen+nonceLen {
-		p.nonce, p.hasNonce = e.nonces.Uint64(), true
+		p.nonce, p.hasNonce = s.nonces.Uint64(), true
 	}
-	if !e.pushFree(p) {
-		e.mu.Unlock()
+	if !e.pushFree(s, p) {
+		s.mu.Unlock()
 		return sendFailed, &ICMPError{Kind: LocalError, Errno: syscall.EADDRINUSE}, nil
 	}
 	ps.sent = i + 1
-	e.ensureExpirer(p.expiry)
-	e.mu.Unlock()
+	e.ensureExpirer(s, p.expiry)
+	s.mu.Unlock()
 
 	if simulateSuccess {
-		e.scheduleFakeSuccess(p, simRTT)
+		e.scheduleFakeSuccess(s, p, simRTT)
 	}
 
 	if !e.fakeSuccess && !drop {
@@ -451,9 +459,9 @@ func (e *Engine) sendPacket(ps *pingSend, i int, drop bool) (sendStatus, *ICMPEr
 			e.drainErrQueue(icmpSocket{p: ps.proto, c: ps.socket})
 		}
 		if werr != nil {
-			e.mu.Lock()
-			owned := e.queue.removeEntry(p)
-			e.mu.Unlock()
+			s.mu.Lock()
+			owned := s.queue.removeEntry(p)
+			s.mu.Unlock()
 			if !owned {
 				// Already resolved (an ICMP error about it, or its timeout):
 				// the Ping takes that result.
@@ -500,11 +508,11 @@ func (e *Engine) localSendError(proto protocol, socket *icmp.PacketConn, addr ne
 // scheduleFakeSuccess (test-only, responder path) delivers a simulated success
 // for p after rtt of fake time, removing it so the expirer will not also time
 // it out. If p has resolved by then, nothing is delivered.
-func (e *Engine) scheduleFakeSuccess(p *pending, rtt time.Duration) {
+func (e *Engine) scheduleFakeSuccess(s *trackerShard, p *pending, rtt time.Duration) {
 	time.AfterFunc(rtt, func() {
-		e.mu.Lock()
-		ok := e.queue.removeEntry(p)
-		e.mu.Unlock()
+		s.mu.Lock()
+		ok := s.queue.removeEntry(p)
+		s.mu.Unlock()
 		if !ok {
 			return
 		}

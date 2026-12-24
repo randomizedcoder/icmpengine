@@ -41,7 +41,10 @@ func newBenchPing(addr netip.Addr) *benchPing {
 
 // register registers the next request, without writing it, and returns the
 // reply to it.
-func (p *benchPing) register(b *testing.B, e *Engine) rxMsg {
+func (p *benchPing) register(b testing.TB, e *Engine) rxMsg {
+	if p.ps.shard == nil {
+		p.ps.shard = e.shardFor(p.ps.addr)
+	}
 	binary.BigEndian.PutUint16(p.reply[6:], uint16(p.ps.base))
 	if st, _, err := e.sendPacket(&p.ps, 0, true); st != sendOK || err != nil {
 		b.Errorf("sendPacket = %v, %v", st, err)
@@ -51,7 +54,7 @@ func (p *benchPing) register(b *testing.B, e *Engine) rxMsg {
 }
 
 // taken checks that the reply was matched, and takes the result.
-func (p *benchPing) taken(b *testing.B) {
+func (p *benchPing) taken(b testing.TB) {
 	select {
 	case r := <-p.ps.sink.results:
 		if r.outcome != resultSuccess {
@@ -63,7 +66,7 @@ func (p *benchPing) taken(b *testing.B) {
 }
 
 // roundTrip registers a request and matches its reply.
-func (p *benchPing) roundTrip(b *testing.B, e *Engine) {
+func (p *benchPing) roundTrip(b testing.TB, e *Engine) {
 	p.msg[0] = p.register(b, e)
 	e.handleBatch(p.msg[:], time.Now(), proto4, 0, p.sc)
 	p.taken(b)

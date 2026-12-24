@@ -173,9 +173,9 @@ func TestLateReply(t *testing.T) {
 				}()
 				synctest.Wait() // the Ping waits, the expirer sleeps until the expiry
 
-				e.mu.Lock()
-				p, ok := e.queue.peek()
-				e.mu.Unlock()
+				e.shards[0].mu.Lock()
+				p, ok := e.shards[0].queue.peek()
+				e.shards[0].mu.Unlock()
 				if !ok {
 					t.Fatal("no outstanding request")
 				}

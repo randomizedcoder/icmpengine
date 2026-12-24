@@ -247,10 +247,11 @@ func (e *Engine) handleReplyMsg(buf []byte, meta rxMeta, peer net.Addr, receiveT
 	}
 	seq := sequence(echoReply.Seq)
 
-	e.mu.Lock()
-	p, ok := e.queue.get(ip, seq)
+	s := e.shardFor(ip)
+	s.mu.Lock()
+	p, ok := s.queue.get(ip, seq)
 	if !ok {
-		e.mu.Unlock()
+		s.mu.Unlock()
 		if e.debugOn() {
 			e.logger.Debug("reply for unknown ping", "ip", ip, "seq", seq)
 		}
@@ -259,7 +260,7 @@ func (e *Engine) handleReplyMsg(buf []byte, meta rxMeta, peer net.Addr, receiveT
 	// Checked before the entry is removed: a reply that only names the right
 	// address and sequence must not end the wait for the real one.
 	if !replyMatches(p, buf, proto) {
-		e.mu.Unlock()
+		s.mu.Unlock()
 		e.rejected.Add(1)
 		if e.debugOn() {
 			e.logger.Debug("reply does not match its echo request", "ip", ip, "seq", seq, "len", len(buf))
@@ -272,7 +273,7 @@ func (e *Engine) handleReplyMsg(buf []byte, meta rxMeta, peer net.Addr, receiveT
 	// The kernel time has no monotonic reading, so these compare wall clocks.
 	arrival, stamped := arrivalTime(meta.kernel, receiveTime, p.send)
 	if arrival.After(p.expiry) {
-		e.mu.Unlock()
+		s.mu.Unlock()
 		e.late.Add(1)
 		if stamped {
 			e.recordReadDelay(proto, index, receiveTime.Sub(arrival))
@@ -282,8 +283,8 @@ func (e *Engine) handleReplyMsg(buf []byte, meta rxMeta, peer net.Addr, receiveT
 		}
 		return
 	}
-	e.queue.removeEntry(p)
-	e.mu.Unlock()
+	s.queue.removeEntry(p)
+	s.mu.Unlock()
 	if stamped {
 		e.recordReadDelay(proto, index, receiveTime.Sub(arrival))
 	}

@@ -25,12 +25,12 @@ func TestPingResultChannel(t *testing.T) {
 	)
 	// answer resolves the outstanding packet, as a receiver does.
 	answer := func(e *Engine) {
-		e.mu.Lock()
-		p, ok := e.queue.peek()
+		e.shards[0].mu.Lock()
+		p, ok := e.shards[0].queue.peek()
 		if ok {
-			e.queue.removeEntry(p)
+			e.shards[0].queue.removeEntry(p)
 		}
-		e.mu.Unlock()
+		e.shards[0].mu.Unlock()
 		if ok {
 			p.sink.results <- pingResult{Pkt: p.pkt, RTT: 100 * ms, HopLimit: -1}
 		}
@@ -149,10 +149,10 @@ func TestPingResultChannel(t *testing.T) {
 					t.Errorf("sent %d packets, want %d", sent, ex.sent)
 				}
 				synctest.Wait()
-				e.mu.Lock()
-				defer e.mu.Unlock()
-				if n := e.queue.len(); n != 0 || len(e.active) != 0 {
-					t.Errorf("%d entries and %d addresses left", n, len(e.active))
+				e.shards[0].mu.Lock()
+				defer e.shards[0].mu.Unlock()
+				if n := e.shards[0].queue.len(); n != 0 || len(e.shards[0].active) != 0 {
+					t.Errorf("%d entries and %d addresses left", n, len(e.shards[0].active))
 				}
 			})
 		})

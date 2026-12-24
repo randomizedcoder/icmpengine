@@ -105,11 +105,11 @@ func TestHandleReplyRejects(t *testing.T) {
 			for _, bk := range []Backend{BackendHeap, BackendBTree, BackendDaryHeap, BackendRadix, BackendPairing, BackendTimingWheel} {
 				e, arm := replyEngine(t, addr, 7, 56, false, WithExpiryBackend(bk))
 				arm()
-				p, _ := e.queue.get(addr, 7)
+				p, _ := e.shards[0].queue.get(addr, 7)
 				for _, b := range tc.replies {
 					e.handleReply(b, 64, peer, now, proto4, 0)
 				}
-				got := result{delivered: len(p.sink.results), rejected: e.RejectedReplies(), left: e.queue.len()}
+				got := result{delivered: len(p.sink.results), rejected: e.RejectedReplies(), left: e.shards[0].queue.len()}
 				if got != tc.expected {
 					t.Errorf("%s: %+v, want %+v", bk, got, tc.expected)
 				}
@@ -156,12 +156,12 @@ func TestHandleICMPErrorNonce(t *testing.T) {
 		t.Run(tc.description, func(t *testing.T) {
 			e, arm := replyEngine(t, tc.addr, 7, tc.payload, false)
 			arm()
-			p, _ := e.queue.get(tc.addr, 7)
+			p, _ := e.shards[0].queue.get(tc.addr, 7)
 			e.handleICMPError(icmpErrorEvent{
 				dst: tc.addr, seq: 7, hasSeq: true, nonce: tc.nonce, hasNonce: tc.quoted,
 				err: ICMPError{Kind: Unreachable},
 			})
-			got := result{failed: len(p.sink.results), rejected: e.RejectedReplies(), left: e.queue.len(), err: p.icmpErr != nil && p.icmpErr.Kind == Unreachable}
+			got := result{failed: len(p.sink.results), rejected: e.RejectedReplies(), left: e.shards[0].queue.len(), err: p.icmpErr != nil && p.icmpErr.Kind == Unreachable}
 			if got != tc.expected {
 				t.Errorf("%+v, want %+v", got, tc.expected)
 			}
@@ -272,9 +272,9 @@ func TestPingUnverifiedICMPError(t *testing.T) {
 				}()
 				time.Sleep(at)
 				synctest.Wait() // the Ping waits for its packet
-				e.mu.Lock()
-				p, ok := e.queue.get(target, seq)
-				e.mu.Unlock()
+				e.shards[0].mu.Lock()
+				p, ok := e.shards[0].queue.get(target, seq)
+				e.shards[0].mu.Unlock()
 				if !ok || !p.hasNonce {
 					t.Fatalf("no outstanding packet with a nonce (found: %t)", ok)
 				}
@@ -379,9 +379,9 @@ func TestPingIgnoresForgedReply(t *testing.T) {
 					done <- r
 				}()
 				synctest.Wait() // the Ping waits for its packet
-				e.mu.Lock()
-				p, ok := e.queue.get(target, seq)
-				e.mu.Unlock()
+				e.shards[0].mu.Lock()
+				p, ok := e.shards[0].queue.get(target, seq)
+				e.shards[0].mu.Unlock()
 				if !ok || !p.hasNonce {
 					t.Fatalf("pending = %v with nonce %v, want a ping with a nonce by default", ok, ok && p.hasNonce)
 				}
@@ -411,7 +411,7 @@ func TestUnpredictableStart(t *testing.T) {
 		// 16 engines share a 16-bit start with probability about 1/550; all
 		// but a few being equal means the start is not random.
 		{"positive: first sequence numbers differ", func(e *Engine) uint64 { return uint64(sequence(e.seqNext.Load())) }, engines - 2}, //nolint:gosec // wrap is intended
-		{"positive: first nonces differ", func(e *Engine) uint64 { return e.nonces.Uint64() }, engines},
+		{"positive: first nonces differ", func(e *Engine) uint64 { return e.shards[0].nonces.Uint64() }, engines},
 	}
 	for _, tc := range tests {
 		t.Run(tc.description, func(t *testing.T) {
@@ -449,7 +449,7 @@ func TestSendPacketNonce(t *testing.T) {
 		t.Run(tc.description, func(t *testing.T) {
 			e := sendEngine(t)
 			ps := pingSend{
-				addr: addr, proto: proto4, timeout: time.Hour, pending: make([]pending, 2),
+				addr: addr, shard: e.shardFor(addr), proto: proto4, timeout: time.Hour, pending: make([]pending, 2),
 				pkt:  newEchoPacket(1, proto4, tc.payload),
 				wire: uint16(echoHeaderLen + tc.payload), //nolint:gosec // <= 65508
 			}

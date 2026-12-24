@@ -133,10 +133,11 @@ func (e *Engine) handleICMPError(ev icmpErrorEvent) {
 		}
 		return
 	}
-	e.mu.Lock()
-	p, ok := e.queue.get(ev.dst, ev.seq)
+	s := e.shardFor(ev.dst)
+	s.mu.Lock()
+	p, ok := s.queue.get(ev.dst, ev.seq)
 	if !ok {
-		e.mu.Unlock()
+		s.mu.Unlock()
 		if e.debugOn() {
 			e.logger.Debug("icmp error for unknown ping", "dst", ev.dst, "seq", ev.seq, "kind", ev.err.Kind)
 		}
@@ -144,7 +145,7 @@ func (e *Engine) handleICMPError(ev icmpErrorEvent) {
 	}
 	switch verifyICMPError(p, ev) {
 	case errorRejected:
-		e.mu.Unlock()
+		s.mu.Unlock()
 		e.rejected.Add(1)
 		if e.debugOn() {
 			e.logger.Debug("icmp error does not match its echo request", "dst", ev.dst, "seq", ev.seq, "kind", ev.err.Kind)
@@ -158,15 +159,15 @@ func (e *Engine) handleICMPError(ev icmpErrorEvent) {
 			hint := ev.err
 			p.icmpErr = &hint
 		}
-		e.mu.Unlock()
+		s.mu.Unlock()
 		if e.debugOn() {
 			e.logger.Debug("icmp error without the nonce kept for the timeout", "dst", ev.dst, "seq", ev.seq, "kind", ev.err.Kind)
 		}
 		return
 	case errorVerified:
 	}
-	e.queue.removeEntry(p)
-	e.mu.Unlock()
+	s.queue.removeEntry(p)
+	s.mu.Unlock()
 
 	// Nobody else writes to p once it is removed, and the Ping reads it only
 	// after it has the result.

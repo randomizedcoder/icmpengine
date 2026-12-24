@@ -16,11 +16,12 @@ const (
 	batchSuccess                      // matched in time
 )
 
-// batchKey is a datagram's address and sequence, found before the lock.
+// batchKey is a datagram's address, its shard and its sequence, found before
+// the lock.
 type batchKey struct {
-	ip  netip.Addr
-	seq sequence
-	ok  bool
+	ip    netip.Addr
+	shard *trackerShard // nil if the datagram could not be parsed
+	seq   sequence
 }
 
 // batchResult is one datagram's outcome, acted on after the lock.
@@ -49,26 +50,42 @@ func newBatchScratch(size int) *batchScratch {
 }
 
 // handleBatch matches a batch of datagrams, read at receiveTime, to their
-// requests as handleReplyMsg does one, taking the engine lock once for the
-// batch: parsing comes before it, and the successes go to their Pings after.
+// requests as handleReplyMsg does one. Parsing comes before the lock, and the
+// successes go to their Pings after it. A shard's lock is taken once for each
+// run of replies from that shard. That is nearly always the whole batch, but it
+// is never relied on: anyone can send this socket a datagram.
 func (e *Engine) handleBatch(msgs []rxMsg, receiveTime time.Time, proto protocol, index int, sc *batchScratch) {
 	keys := sc.keys[:0]
 	for i := range msgs {
 		m := &msgs[i]
 		r, ok := parseEchoReply(m.b)
-		keys = append(keys, batchKey{ip: m.addr, seq: sequence(r.Seq), ok: ok && m.addr.IsValid()})
+		k := batchKey{ip: m.addr, seq: sequence(r.Seq)}
+		if ok && m.addr.IsValid() {
+			k.shard = e.shardFor(m.addr)
+		}
+		keys = append(keys, k)
 	}
 	results := sc.results[:0]
 	var rejected, late uint64
 
-	e.mu.Lock()
+	var s *trackerShard // the one whose lock is held
 	for i, k := range keys {
 		res := batchResult{}
-		if !k.ok {
+		if k.shard == nil {
 			results = append(results, res)
 			continue
 		}
-		p, ok := e.queue.get(k.ip, k.seq)
+		if k.shard != s {
+			if s != nil {
+				s.mu.Unlock()
+			}
+			s = k.shard
+			s.mu.Lock()
+			if e.onBatchLock != nil {
+				e.onBatchLock()
+			}
+		}
+		p, ok := s.queue.get(k.ip, k.seq)
 		switch {
 		case !ok:
 			res.outcome = batchUnknown
@@ -83,7 +100,7 @@ func (e *Engine) handleBatch(msgs []rxMsg, receiveTime time.Time, proto protocol
 				late++
 				break
 			}
-			e.queue.removeEntry(p)
+			s.queue.removeEntry(p)
 			res.outcome, res.sink = batchSuccess, p.sink
 			sent, wrote := wireSend(p, arrival)
 			res.wrote, res.writeDelay = wrote, sent.Sub(p.send)
@@ -91,7 +108,9 @@ func (e *Engine) handleBatch(msgs []rxMsg, receiveTime time.Time, proto protocol
 		}
 		results = append(results, res)
 	}
-	e.mu.Unlock()
+	if s != nil {
+		s.mu.Unlock()
+	}
 
 	if rejected > 0 {
 		e.rejected.Add(rejected)

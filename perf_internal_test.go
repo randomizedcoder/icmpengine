@@ -104,7 +104,7 @@ func replyEngine(t testing.TB, addr netip.Addr, seq sequence, payload int, resid
 		}
 	}
 	if resident {
-		pushOver(e.queue, entry(seq+1))
+		pushOver(e.shards[0].queue, entry(seq+1))
 	}
 	p := entry(seq)
 	armed := false
@@ -118,7 +118,7 @@ func replyEngine(t testing.TB, addr netip.Addr, seq sequence, payload int, resid
 		}
 		armed = true
 		// Not pushOver: BenchmarkHandleReply times this.
-		if !e.queue.tryPush(p) {
+		if !e.shards[0].queue.tryPush(p) {
 			t.Fatal("the entry of the previous ping is still there")
 		}
 	}
@@ -154,7 +154,10 @@ func TestHotPathAllocs(t *testing.T) {
 	var sinkLen int
 
 	sender := sendEngine(t)
-	ps := pingSend{addr: v4, proto: proto4, timeout: time.Hour, pending: make([]pending, 1)}
+	ps := pingSend{addr: v4, shard: sender.shardFor(v4), proto: proto4, timeout: time.Hour, pending: make([]pending, 1)}
+
+	shardedEngine, sharded := sendEngine(t, WithSockets(4), WithFakeSuccess(true)), newBenchPing(v4)
+	sharded.roundTrip(t, shardedEngine) // the address's sequence map
 
 	var pace sleepTimer
 	pace.sleepOrWake(context.Background(), time.Nanosecond, nil) // makes the timer
@@ -248,10 +251,14 @@ func TestHotPathAllocs(t *testing.T) {
 			description: "positive: sendPacket registers a packet, then it is removed",
 			fn: func() {
 				_, _, _ = sender.sendPacket(&ps, 0, true)
-				sender.mu.Lock()
-				removeKey(sender.queue, v4, 0)
-				sender.mu.Unlock()
+				sender.shards[0].mu.Lock()
+				removeKey(sender.shards[0].queue, v4, 0)
+				sender.shards[0].mu.Unlock()
 			},
+		},
+		{
+			description: "positive: 4 shards: sendPacket registers a packet, then handleBatch takes its reply",
+			fn:          func() { sharded.roundTrip(t, shardedEngine) },
 		},
 		{
 			description: "boundary: sleepTimer wait of 0",

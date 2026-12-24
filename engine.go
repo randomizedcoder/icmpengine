@@ -24,7 +24,6 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
-	mrand "math/rand/v2"
 	"net/netip"
 	"os"
 	"slices"
@@ -177,7 +176,7 @@ func WithSockets(n int) Option { return func(c *config) { c.nSockets = n } }
 
 // WithReceiveBatch sets how many replies a receiver reads per system call
 // (recvmmsg), from 1 to 1024. Replies are then matched to their requests in
-// batches, taking the engine's lock once per batch. With kernel timestamps
+// batches, taking the tracker's lock once per batch. With kernel timestamps
 // (WithKernelTimestamps) the RTTs are unaffected by the batching. 1 reads one
 // reply per call. Linux only; elsewhere replies are read one at a time.
 // Defaults to 32.
@@ -286,38 +285,28 @@ type Engine struct {
 	closeOnce sync.Once
 	closeErr  error
 
+	// started is set once Pings may start, and cleared when all have ended.
+	started atomic.Bool
+
 	// ctx/cancel are set by Start and drive shutdown of all goroutines.
 	ctx    context.Context
 	cancel context.CancelFunc
 
-	// expiryTimer is the expirer's sleep timer. At most one expirer runs at a
-	// time (expirerRun), and one that stops has finished with the timer before
-	// it clears the flag, so the next one can reuse it.
-	expiryTimer sleepTimer
-	// wake tells a sleeping expirer that a request was pushed that expires
-	// before sleepUntil. It holds one signal, and a push never blocks on it.
-	wake chan struct{}
+	// shards hold the outstanding requests, one shard per socket index; see
+	// shardFor. No packet takes Engine.mu.
+	shards []*trackerShard
+	// onBatchLock, if set, is called each time handleBatch takes a shard's
+	// lock. Tests set it, before Start.
+	onBatchLock func()
 
-	// mu guards every field below. A single mutex is intentional: sharding
-	// per-address state is possible (and the -pprof mutex profile would show
-	// if it is ever needed) but the global "soonest expiry" invariant does not
-	// shard cleanly, so it is deliberately left as future work.
+	// mu guards the fields below in Start and Close. A Ping reads sockets and
+	// available without it: they are written before started is set, and cleared
+	// after the last Ping has ended; see registerPing.
 	mu          sync.Mutex
-	started     bool
 	socketsOpen bool
-	expirerRun  bool
-	// sleepUntil is the expiry the expirer last went to sleep for.
-	sleepUntil time.Time
 	// sockets holds each open family's sockets, nSockets of them; a target
 	// uses the one socketIndex picks.
 	sockets map[protocol][]*icmp.PacketConn
-	queue   expiryTracker
-	// nonces makes the nonce of each echo request. ChaCha8 is
-	// cryptographically strong; the seed comes from crypto/rand in New.
-	nonces *mrand.ChaCha8
-	// active counts the Pings in flight per address. The tracker forgets an
-	// address when its last Ping ends.
-	active map[netip.Addr]int
 	// available holds the families usable by Ping: those whose socket opened
 	// at Start (or every enabled family in fake-success mode).
 	available map[protocol]bool
@@ -404,14 +393,16 @@ func New(opts ...Option) (*Engine, error) {
 
 	// The nonces, and the first sequence number, must not be guessable from
 	// outside: a reply is matched on them.
-	var seed [32]byte
-	if _, err := crand.Read(seed[:]); err != nil {
-		return nil, fmt.Errorf("icmpengine: seeding the nonce generator: %w", err)
+	shards := make([]*trackerShard, c.nSockets)
+	for i := range shards {
+		var seed [32]byte
+		if _, err := crand.Read(seed[:]); err != nil {
+			return nil, fmt.Errorf("icmpengine: seeding the nonce generator: %w", err)
+		}
+		shards[i] = newTrackerShard(c.backend, seed)
 	}
-	nonces := mrand.NewChaCha8(seed)
 
 	e := &Engine{
-		nonces: nonces,
 		// Start replaces ctx with the engine's own; until then it only has to
 		// be usable.
 		ctx:          context.Background(),
@@ -433,12 +424,10 @@ func New(opts ...Option) (*Engine, error) {
 		writeDelays:  [2][]readDelayHist{make([]readDelayHist, c.receivers4*c.nSockets), make([]readDelayHist, c.receivers6*c.nSockets)},
 		pid:          os.Getpid() & 0xffff,
 		sockets:      make(map[protocol][]*icmp.PacketConn),
-		queue:        newExpiryTracker(c.backend),
-		wake:         make(chan struct{}, 1),
-		active:       make(map[netip.Addr]int),
+		shards:       shards,
 		available:    make(map[protocol]bool),
 	}
-	e.seqNext.Store(uint32(nonces.Uint64())) //nolint:gosec // any 32 bits will do
+	e.seqNext.Store(uint32(shards[0].nonces.Uint64())) //nolint:gosec // any 32 bits will do
 	return e, nil
 }
 
@@ -464,8 +453,8 @@ func (e *Engine) Start(ctx context.Context) error {
 			for _, p := range e.protocols {
 				e.available[p] = true
 			}
-			e.started = true
 			e.mu.Unlock()
+			e.started.Store(true)
 			e.logger.Debug("engine started in fake-success mode")
 			err = nil
 			return
@@ -477,9 +466,7 @@ func (e *Engine) Start(ctx context.Context) error {
 		}
 		e.startReceivers()
 
-		e.mu.Lock()
-		e.started = true
-		e.mu.Unlock()
+		e.started.Store(true)
 		e.logger.Debug("engine started")
 		err = nil
 	})
@@ -532,6 +519,14 @@ func (e *Engine) Close() error {
 		}
 		e.mu.Unlock()
 
+		// A Ping counts itself in pingersWG under its shard's lock, after
+		// checking the context. Once every lock was held after the cancel, each
+		// Ping either is counted already or will see the cancellation.
+		for _, s := range e.shards {
+			s.mu.Lock()
+			s.mu.Unlock() //nolint:staticcheck // the empty section is the point
+		}
+
 		e.pingersWG.Wait()
 		e.expirerWG.Wait()
 		e.receiversWG.Wait()
@@ -540,9 +535,7 @@ func (e *Engine) Close() error {
 			e.logger.Warn("closing sockets", "err", cerr)
 		}
 
-		e.mu.Lock()
-		e.started = false
-		e.mu.Unlock()
+		e.started.Store(false)
 
 		e.closeErr = e.Err()
 		e.logger.Debug("engine closed")
@@ -573,13 +566,6 @@ func (e *Engine) setErr(err error) {
 // handler then discards the record.
 func (e *Engine) debugOn() bool {
 	return e.logger.Enabled(e.ctx, slog.LevelDebug)
-}
-
-// isStarted reports whether the engine is currently started.
-func (e *Engine) isStarted() bool {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	return e.started
 }
 
 // protocolFor returns the internal protocol selector for addr.
