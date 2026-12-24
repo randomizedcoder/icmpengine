@@ -9,7 +9,8 @@
 # params.env. OVERRIDE="KTS=false" times replies when read, not by the
 # kernel's receive timestamp; OVERRIDE="BATCH=1" reads one reply per system
 # call; OVERRIDE="SOCKETS=4" opens four sockets per address family, each with
-# RECEIVERS receivers.
+# RECEIVERS receivers; OVERRIDE="BUILD=old" uses the engine that
+# BUILD=old ./build.sh built.
 
 source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
 
@@ -27,7 +28,10 @@ OUT_ROOT="${OUT_ROOT:-$HERE/results/$(date +%F)}"
 row_env="$("$BIN/ieload" matrix -row "$ROW_ID")"
 eval "$row_env"
 OVERRIDE="${OVERRIDE:-}"
+BUILD=""
 [[ -z "$OVERRIDE" ]] || eval "$OVERRIDE"
+build_env="$BIN/build${BUILD:+-$BUILD}.env"
+[[ -f "$build_env" ]] || die "no build \"$BUILD\": run BUILD=$BUILD ENGINE_REF=... ./build.sh"
 
 out="$OUT_ROOT/$ROW_ID/$RUN"
 mkdir -p "$out"
@@ -41,7 +45,7 @@ rm -f "$out/done"
   echo "WARMUP_S=$WARMUP_S"
   echo "ISOLATED=\"$(on "$ENGINE" cat /sys/devices/system/cpu/isolated)\""
   echo "KERNEL=$(on "$ENGINE" uname -r)"
-  cat "$BIN/build.env"
+  cat "$build_env"
 } > "$out/params.env"
 
 trap reset_run EXIT
@@ -92,7 +96,7 @@ prof_flags=""
 on "$ENGINE" "
   rm -f $REMOTE_DIR/summary.json
   systemd-run -q --unit=ieload --collect -p LimitNOFILE=65536 -E GOMAXPROCS=$CPUS \
-    $REMOTE_DIR/ieload run -live $LIVE -dead $DEAD -targets $TARGETS -dead-pct $DEAD_PCT -family $FAMILY \
+    $REMOTE_DIR/ieload${BUILD:+-$BUILD} run -live $LIVE -dead $DEAD -targets $TARGETS -dead-pct $DEAD_PCT -family $FAMILY \
       -count $COUNT -interval ${INTERVAL_US}us -timeout ${TIMEOUT_MS}ms -payload $PAYLOAD \
       -warmup ${WARMUP_S}s -measure ${MEASURE_S}s -receivers $RECEIVERS -backend $BACKEND ${KTS:+-kernel-timestamps=$KTS} ${BATCH:+-receive-batch $BATCH} ${SOCKETS:+-sockets $SOCKETS} \
       ${MIX:+-mix $MIX} -delay-ms $DELAY_MS -jitter-ms $JITTER_MS -listen 127.0.0.1:$METRICS_PORT $prof_flags ${extra[*]} \

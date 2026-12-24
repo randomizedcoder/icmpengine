@@ -4,6 +4,8 @@
 #   ./build.sh                        build and copy
 #   NO_COPY=1 ./build.sh              build only
 #   ENGINE_REF=origin/main ./build.sh this harness, that commit's engine
+#   BUILD=old ENGINE_REF=... ./build.sh   the same as ieload-old, next to the
+#                                     others; a run uses it with OVERRIDE="BUILD=old"
 #
 # ieload is built from the working tree, so it measures the engine as it is
 # checked out, including uncommitted changes; build.env records whether the
@@ -16,6 +18,9 @@ mkdir -p "$BIN"
 export CGO_ENABLED=0 GOOS=linux GOARCH=amd64
 
 ENGINE_REF="${ENGINE_REF:-}"
+BUILD="${BUILD:-}"
+[[ "$BUILD" =~ ^[A-Za-z0-9._-]*$ ]] || die "bad BUILD \"$BUILD\""
+ieload="ieload${BUILD:+-$BUILD}"; env_file="build${BUILD:+-$BUILD}.env"
 modfile=()
 if [[ -n "$ENGINE_REF" ]]; then
   commit="$(git -C "$HERE" rev-parse --short "$ENGINE_REF^{commit}")" || die "no commit $ENGINE_REF"
@@ -39,21 +44,21 @@ else
   commit="$(git -C "$HERE" rev-parse --short HEAD)$dirty"
 fi
 
-log "building ieload (engine $commit)"
-(cd "$HERE" && go build "${modfile[@]}" -trimpath -o "$BIN/ieload" .)
+log "building $ieload (engine $commit)"
+(cd "$HERE" && go build "${modfile[@]}" -trimpath -o "$BIN/$ieload" .)
 log "building bbcmp"
 (cd "$HERE/../blackbox" && go build -trimpath -o "$BIN/bbcmp" .)
 
 {
   echo "ICMPENGINE_COMMIT=$commit"
   echo "GO_VERSION=$(go env GOVERSION)"
-} > "$BIN/build.env"
-cat "$BIN/build.env" >&2
+} > "$BIN/$env_file"
+cat "$BIN/$env_file" >&2
 
 [[ "${NO_COPY:-0}" == 1 ]] && exit 0
 for h in "${HOSTS[@]}"; do
   log "copying to $h"
   on "$h" "mkdir -p $REMOTE_DIR && chmod 755 $REMOTE_DIR"
   # Root runs these on the hosts: root-owned, writable by nobody else.
-  rsync -a --chown=root:root --chmod=D755,F755 -e "ssh -o BatchMode=yes" "$BIN/ieload" "$BIN/bbcmp" "$BIN/build.env" "root@$h:$REMOTE_DIR/"
+  rsync -a --chown=root:root --chmod=D755,F755 -e "ssh -o BatchMode=yes" "$BIN/$ieload" "$BIN/bbcmp" "$BIN/$env_file" "root@$h:$REMOTE_DIR/"
 done

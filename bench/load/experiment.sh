@@ -63,8 +63,13 @@ if (( ! DRY )); then
     for row in $w; do "$BIN/ieload" matrix -row "$row" > /dev/null || die "no row $row in the matrix"; done
   done
   # Say what the results will be of, before spending the time.
-  cat "$BIN/build.env" >&2
-  grep -q 'COMMIT=.*-dirty' "$BIN/build.env" && log "warning: ieload was built from uncommitted changes; nobody else can repeat this"
+  for b in $(for o in "${overrides[@]}"; do [[ " $o " =~ \ BUILD=([^ ]*) ]] && echo "${BASH_REMATCH[1]:-.}" || echo .; done | sort -u); do
+    [[ "$b" == . ]] && b=""
+    env_file="$BIN/build${b:+-$b}.env"
+    [[ -f "$env_file" ]] || die "no build \"$b\": run ${b:+BUILD=$b ENGINE_REF=... }./build.sh"
+    log "build \"$b\": $(tr '\n' ' ' < "$env_file")"
+    ! grep -q 'COMMIT=.*-dirty' "$env_file" || log "warning: it is of uncommitted changes; nobody else can repeat this"
+  done
   isolated="$(on "$ENGINE" cat /sys/devices/system/cpu/isolated)"
   [[ -z "$isolated" ]] || log "warning: $ENGINE isolates CPUs $isolated; the engine will not have them all (see kexec.sh)"
 fi

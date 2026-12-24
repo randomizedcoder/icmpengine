@@ -57,6 +57,7 @@ A run takes about 80 s: 10 s to warm up, 60 s measured, the rest around it.
 | `OVERRIDE="TARGETS=4000" ./run.sh A2-8cpu 1` | one run, with one value of the row changed |
 | `./z0.sh` | what the responders can answer, with `trafgen`; once per test bed |
 | `ENGINE_REF=origin/main ./build.sh` | this harness with another commit's engine |
+| `BUILD=old ENGINE_REF=origin/main ./build.sh` | the same, kept next to the others as `old`; a variant picks it with `BUILD=old` in `OVERRIDE` |
 | `./bin/ieload matrix` | every row; `-row ID` for one |
 
 Report on a pass:
@@ -75,12 +76,13 @@ R=results/<date>
 | `OUT` | `experiment.sh` | the same; default `results/<date>-NAME` |
 | `WARMUP_S` | `run.sh` and those above | warm-up, default 10 |
 | `OVERRIDE` | `run.sh` and `pass.sh` | row values to change, in one string; kept in `params.env` |
-| `ENGINE_REF`, `NO_COPY=1` | `build.sh` | another commit's engine; build only |
+| `ENGINE_REF`, `BUILD`, `NO_COPY=1` | `build.sh` | another commit's engine; a name for the build; build only |
 
 In `OVERRIDE`, any value `ieload matrix -row ID` prints, and:
 
 | key | what | default |
 |---|---|---|
+| `BUILD=old` | the engine built with `BUILD=old ./build.sh` | the last build without a name |
 | `KTS=false` | time replies when read, not by the kernel's timestamp | on |
 | `BATCH=1` | replies read per system call | the engine's, 32 |
 | `SOCKETS=4` | sockets per address family | 1 |
