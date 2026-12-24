@@ -10,10 +10,21 @@ import "time"
 // (or one expiry per batch) would add parallelism if that ever becomes a
 // bottleneck.
 
-// ensureExpirer starts the expirer goroutine if it is not already running.
-// It must be called with e.mu held (Ping holds it while pushing a pending).
-func (e *Engine) ensureExpirer() {
+// ensureExpirer sees to it that a request pushed with this expiry times out
+// when it should: it starts the expirer goroutine if it is not running, and
+// wakes it if it sleeps for a later expiry. It must be called after the push,
+// with e.mu still held.
+func (e *Engine) ensureExpirer(expiry time.Time) {
 	if e.expirerRun {
+		// With one timeout for every Ping no push is sooner, and this is only
+		// a comparison. Between sleeps sleepUntil is out of date, but then the
+		// expirer looks at the queue again anyway.
+		if expiry.Before(e.sleepUntil) {
+			select {
+			case e.wake <- struct{}{}:
+			default: // already signaled, and it will see this push too
+			}
+		}
 		return
 	}
 	e.expirerRun = true
@@ -58,11 +69,18 @@ func (e *Engine) expirer() {
 			continue
 		}
 
+		// Set before the unlock, so that a sooner push either was seen by the
+		// peek above or sees what it has to be sooner than.
 		expiry := p.expiry
+		e.sleepUntil = expiry
 		e.mu.Unlock()
 
-		if !e.expiryTimer.sleep(e.ctx, time.Until(expiry)) {
+		switch e.expiryTimer.sleepOrWake(e.ctx, time.Until(expiry), e.wake) {
+		case sleepCanceled:
 			return
+		case sleepWoken:
+			continue // a sooner expiry was pushed
+		case sleepDone:
 		}
 
 		e.mu.Lock()

@@ -294,6 +294,9 @@ type Engine struct {
 	// time (expirerRun), and one that stops has finished with the timer before
 	// it clears the flag, so the next one can reuse it.
 	expiryTimer sleepTimer
+	// wake tells a sleeping expirer that a request was pushed that expires
+	// before sleepUntil. It holds one signal, and a push never blocks on it.
+	wake chan struct{}
 
 	// mu guards every field below. A single mutex is intentional: sharding
 	// per-address state is possible (and the -pprof mutex profile would show
@@ -303,6 +306,8 @@ type Engine struct {
 	started     bool
 	socketsOpen bool
 	expirerRun  bool
+	// sleepUntil is the expiry the expirer last went to sleep for.
+	sleepUntil time.Time
 	// sockets holds each open family's sockets, nSockets of them; a target
 	// uses the one socketIndex picks.
 	sockets map[protocol][]*icmp.PacketConn
@@ -429,6 +434,7 @@ func New(opts ...Option) (*Engine, error) {
 		pid:          os.Getpid() & 0xffff,
 		sockets:      make(map[protocol][]*icmp.PacketConn),
 		queue:        newExpiryTracker(c.backend),
+		wake:         make(chan struct{}, 1),
 		active:       make(map[netip.Addr]int),
 		available:    make(map[protocol]bool),
 	}

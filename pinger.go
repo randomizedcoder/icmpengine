@@ -435,7 +435,7 @@ func (e *Engine) sendPacket(ps *pingSend, i int, drop bool) (sendStatus, *ICMPEr
 	}
 	ps.sent = i + 1
 	e.queue.push(p)
-	e.ensureExpirer()
+	e.ensureExpirer(p.expiry)
 	e.mu.Unlock()
 
 	if simulateSuccess {
@@ -538,11 +538,26 @@ func finishResult(result Result, st rttStats, pc pingConfig, startTime time.Time
 // timer instead of one per wait. It belongs to one goroutine at a time. The zero value is ready to use.
 type sleepTimer struct{ t *time.Timer }
 
+// sleepResult is why a sleep ended.
+type sleepResult uint8
+
+const (
+	sleepDone     sleepResult = iota // the time passed
+	sleepCanceled                    // the context was canceled first
+	sleepWoken                       // the wake channel was signaled first
+)
+
 // sleep waits for d (if positive) or until pctx is done, reporting false if
 // pctx was canceled first.
 func (it *sleepTimer) sleep(pctx context.Context, d time.Duration) bool {
+	return it.sleepOrWake(pctx, d, nil) == sleepDone
+}
+
+// sleepOrWake is sleep that also ends when wake is signaled. A nil wake never
+// is.
+func (it *sleepTimer) sleepOrWake(pctx context.Context, d time.Duration, wake <-chan struct{}) sleepResult {
 	if d <= 0 {
-		return true
+		return sleepDone
 	}
 	if it.t == nil {
 		it.t = time.NewTimer(d)
@@ -553,10 +568,13 @@ func (it *sleepTimer) sleep(pctx context.Context, d time.Duration) bool {
 	}
 	select {
 	case <-it.t.C:
-		return true
+		return sleepDone
 	case <-pctx.Done():
 		it.t.Stop()
-		return false
+		return sleepCanceled
+	case <-wake:
+		it.t.Stop()
+		return sleepWoken
 	}
 }
 
