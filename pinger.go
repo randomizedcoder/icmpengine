@@ -267,7 +267,7 @@ func (e *Engine) registerPing(addr netip.Addr, proto protocol) (*icmp.PacketConn
 func (e *Engine) finishPing(ps *pingSend) {
 	e.mu.Lock()
 	for i := range ps.pending[:ps.sent] {
-		e.removeOwned(&ps.pending[i])
+		e.queue.removeEntry(&ps.pending[i])
 	}
 	if e.active[ps.addr]--; e.active[ps.addr] <= 0 {
 		delete(e.active, ps.addr)
@@ -275,19 +275,6 @@ func (e *Engine) finishPing(ps *pingSend) {
 	}
 	e.mu.Unlock()
 	e.pingersWG.Done()
-}
-
-// removeOwned removes p from the tracker if p itself is the entry there for
-// its (addr, seq), and reports whether it did. Sequence numbers wrap, so the
-// entry found by key can belong to another Ping to the same address; a caller
-// that holds a *pending from earlier must not remove that one. Callers hold
-// e.mu.
-func (e *Engine) removeOwned(p *pending) bool {
-	if q, ok := e.queue.get(p.addr, p.seq); !ok || q != p {
-		return false
-	}
-	e.queue.remove(p.addr, p.seq)
-	return true
 }
 
 // reserveSeqBlock reserves count consecutive ICMP sequence numbers (wrapping at
@@ -305,19 +292,18 @@ func (e *Engine) reserveSeqBlock(count int) sequence {
 // next number is almost always free.
 const seqRetries = 8
 
-// freeSeq returns seq, or another sequence number if another Ping has a packet
-// with seq outstanding for addr: the tracker holds one entry per (addr, seq),
-// and a second one would replace the first. It reports false if every try was
+// pushFree pushes p. If another Ping has a packet with p's sequence number
+// outstanding for the address, p gets another one: the tracker holds one entry
+// per (addr, seq). It reports false, with p not pushed, if every try was
 // taken. Callers hold e.mu.
-func (e *Engine) freeSeq(addr netip.Addr, seq sequence) (sequence, bool) {
+func (e *Engine) pushFree(p *pending) bool {
 	for range seqRetries {
-		if _, taken := e.queue.get(addr, seq); !taken {
-			return seq, true
+		if e.queue.tryPush(p) {
+			return true
 		}
-		seq = e.reserveSeqBlock(1)
+		p.seq = e.reserveSeqBlock(1)
 	}
-	_, taken := e.queue.get(addr, seq)
-	return seq, !taken
+	return e.queue.tryPush(p)
 }
 
 // sendStatus is the outcome of sendPacket.
@@ -419,11 +405,6 @@ func (e *Engine) sendPacket(ps *pingSend, i int, drop bool) (sendStatus, *ICMPEr
 		e.mu.Unlock()
 		return sendStopped, nil, nil
 	}
-	seq, free := e.freeSeq(addr, seq)
-	if !free {
-		e.mu.Unlock()
-		return sendFailed, &ICMPError{Kind: LocalError, Errno: syscall.EADDRINUSE}, nil
-	}
 	send := time.Now()
 	// Each packet has its own entry, and a sequence is sent once, so the entry
 	// is not in the queue (or in the expirer's hands) from an earlier packet.
@@ -433,8 +414,11 @@ func (e *Engine) sendPacket(ps *pingSend, i int, drop bool) (sendStatus, *ICMPEr
 	if int(ps.wire) >= echoHeaderLen+nonceLen {
 		p.nonce, p.hasNonce = e.nonces.Uint64(), true
 	}
+	if !e.pushFree(p) {
+		e.mu.Unlock()
+		return sendFailed, &ICMPError{Kind: LocalError, Errno: syscall.EADDRINUSE}, nil
+	}
 	ps.sent = i + 1
-	e.queue.push(p)
 	e.ensureExpirer(p.expiry)
 	e.mu.Unlock()
 
@@ -443,7 +427,7 @@ func (e *Engine) sendPacket(ps *pingSend, i int, drop bool) (sendStatus, *ICMPEr
 	}
 
 	if !e.fakeSuccess && !drop {
-		sawPacketErr, werr := writeWithRetry(ps.socket, ps.pkt.wire(seq, p.nonce), ps.dst)
+		sawPacketErr, werr := writeWithRetry(ps.socket, ps.pkt.wire(p.seq, p.nonce), ps.dst)
 		if werr == nil {
 			// The RTT counts from here: the time since send is spent
 			// waiting to write (the socket, the scheduler), not on the wire.
@@ -455,7 +439,7 @@ func (e *Engine) sendPacket(ps *pingSend, i int, drop bool) (sendStatus, *ICMPEr
 		}
 		if werr != nil {
 			e.mu.Lock()
-			owned := e.removeOwned(p)
+			owned := e.queue.removeEntry(p)
 			e.mu.Unlock()
 			if !owned {
 				// Already resolved (an ICMP error about it, or its timeout):
@@ -464,7 +448,7 @@ func (e *Engine) sendPacket(ps *pingSend, i int, drop bool) (sendStatus, *ICMPEr
 			}
 			if isPacketSendErr(werr) {
 				if e.debugOn() {
-					e.logger.Debug("echo request rejected by kernel", "addr", addr, "seq", seq, "err", werr)
+					e.logger.Debug("echo request rejected by kernel", "addr", addr, "seq", p.seq, "err", werr)
 				}
 				return sendFailed, e.localSendError(ps.proto, ps.socket, addr, werr), nil
 			}
@@ -506,7 +490,7 @@ func (e *Engine) localSendError(proto protocol, socket *icmp.PacketConn, addr ne
 func (e *Engine) scheduleFakeSuccess(p *pending, rtt time.Duration) {
 	time.AfterFunc(rtt, func() {
 		e.mu.Lock()
-		ok := e.removeOwned(p)
+		ok := e.queue.removeEntry(p)
 		e.mu.Unlock()
 		if !ok {
 			return

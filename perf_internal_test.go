@@ -104,7 +104,7 @@ func replyEngine(t testing.TB, addr netip.Addr, seq sequence, payload int, resid
 		}
 	}
 	if resident {
-		e.queue.push(entry(seq + 1))
+		pushOver(e.queue, entry(seq+1))
 	}
 	p := entry(seq)
 	armed := false
@@ -117,7 +117,10 @@ func replyEngine(t testing.TB, addr netip.Addr, seq sequence, payload int, resid
 			}
 		}
 		armed = true
-		e.queue.push(p)
+		// Not pushOver: BenchmarkHandleReply times this.
+		if !e.queue.tryPush(p) {
+			t.Fatal("the entry of the previous ping is still there")
+		}
 	}
 }
 
@@ -246,7 +249,7 @@ func TestHotPathAllocs(t *testing.T) {
 			fn: func() {
 				_, _, _ = sender.sendPacket(&ps, 0, true)
 				sender.mu.Lock()
-				sender.queue.remove(v4, 0)
+				removeKey(sender.queue, v4, 0)
 				sender.mu.Unlock()
 			},
 		},
@@ -322,15 +325,15 @@ func TestTrackerSteadyStateAllocs(t *testing.T) {
 			addrs := makeBenchAddrs(65)
 			// A resident population, so the measured entry lands mid-structure.
 			for i, a := range addrs[:64] {
-				q.push(&pending{addr: a, seq: 1, expiry: base.Add(time.Duration(i) * time.Millisecond)})
+				pushOver(q, &pending{addr: a, seq: 1, expiry: base.Add(time.Duration(i) * time.Millisecond)})
 			}
 			p := &pending{addr: addrs[0], seq: 2, expiry: base.Add(31500 * time.Microsecond)}
 			if tc.only {
 				p.addr = addrs[64]
 			}
 			got := testing.AllocsPerRun(200, func() {
-				q.push(p)
-				q.remove(p.addr, p.seq)
+				pushOver(q, p)
+				removeKey(q, p.addr, p.seq)
 			})
 			if got != tc.expected {
 				t.Errorf("%.1f allocations per push+remove, want %.1f", got, tc.expected)
@@ -560,13 +563,13 @@ func FuzzExpiryTrackers(f *testing.F) {
 				exp := base.Add(time.Duration(int8(x)>>3) * units[int(x&7)%len(units)])
 				model[key] = exp
 				for _, q := range trackers {
-					q.push(&pending{addr: addr, seq: seq, send: base, expiry: exp})
+					pushOver(q, &pending{addr: addr, seq: seq, send: base, expiry: exp})
 				}
 			case 2: // remove
 				want, wok := model[key]
 				delete(model, key)
 				for i, q := range trackers {
-					p, ok := q.remove(addr, seq)
+					p, ok := removeKey(q, addr, seq)
 					if ok != wok || (ok && (!p.expiry.Equal(want) || p.addr != addr || p.seq != seq)) {
 						t.Fatalf("step %d: %v remove(%v, %d) = %+v, %t; want expiry %v, %t",
 							step/4, trackerBackends[i], addr, seq, p, ok, want, wok)

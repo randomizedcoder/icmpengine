@@ -143,14 +143,13 @@ func (q *wheelExpiry) removeNode(node *wnode) {
 	q.free.put(node)
 }
 
-func (q *wheelExpiry) push(p *pending) {
+func (q *wheelExpiry) tryPush(p *pending) bool {
 	m, ok := q.index[p.addr]
 	if !ok {
 		m = make(map[sequence]*wnode)
 		q.index[p.addr] = m
-	} else if old, ok := m[p.seq]; ok {
-		q.removeNode(old)
-		q.n--
+	} else if _, taken := m[p.seq]; taken {
+		return false
 	}
 	if !q.hasBase {
 		q.base = p.expiry.UnixNano()
@@ -168,6 +167,7 @@ func (q *wheelExpiry) push(p *pending) {
 	}
 	m[p.seq] = node
 	q.n++
+	return true
 }
 
 func (q *wheelExpiry) peek() (*pending, bool) {
@@ -201,20 +201,16 @@ func (q *wheelExpiry) get(addr netip.Addr, seq sequence) (*pending, bool) {
 	return node.p, true
 }
 
-func (q *wheelExpiry) remove(addr netip.Addr, seq sequence) (*pending, bool) {
-	m, ok := q.index[addr]
-	if !ok {
-		return nil, false
+func (q *wheelExpiry) removeEntry(p *pending) bool {
+	m := q.index[p.addr]
+	node, ok := m[p.seq]
+	if !ok || node.p != p {
+		return false
 	}
-	node, ok := m[seq]
-	if !ok {
-		return nil, false
-	}
-	p := node.p
 	q.removeNode(node)
 	q.n--
-	delete(m, seq)
-	return p, true
+	delete(m, p.seq)
+	return true
 }
 
 func (q *wheelExpiry) deleteAddr(addr netip.Addr) {

@@ -165,7 +165,7 @@ func (e *Engine) handleICMPError(ev icmpErrorEvent) {
 		return
 	case errorVerified:
 	}
-	e.queue.remove(ev.dst, ev.seq)
+	e.queue.removeEntry(p)
 	e.mu.Unlock()
 
 	ie := ev.err

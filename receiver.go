@@ -282,7 +282,7 @@ func (e *Engine) handleReplyMsg(buf []byte, meta rxMeta, peer net.Addr, receiveT
 		}
 		return
 	}
-	e.queue.remove(ip, seq)
+	e.queue.removeEntry(p)
 	e.mu.Unlock()
 	if stamped {
 		e.recordReadDelay(proto, index, receiveTime.Sub(arrival))

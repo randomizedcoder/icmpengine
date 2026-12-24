@@ -3,6 +3,7 @@ package icmpengine
 import (
 	"math/rand/v2"
 	"net/netip"
+	"slices"
 	"testing"
 	"time"
 )
@@ -17,6 +18,18 @@ func mustAddr(s string) netip.Addr {
 
 func newPending(addr netip.Addr, seq sequence, expiry time.Time) *pending {
 	return &pending{addr: addr, seq: seq, send: expiry.Add(-time.Second), expiry: expiry}
+}
+
+// pushOver pushes p, replacing an entry with the same (addr, seq).
+func pushOver(q expiryTracker, p *pending) {
+	removeKey(q, p.addr, p.seq)
+	q.tryPush(p)
+}
+
+// removeKey removes and returns the entry for (addr, seq), if there is one.
+func removeKey(q expiryTracker, addr netip.Addr, seq sequence) (*pending, bool) {
+	p, ok := q.get(addr, seq)
+	return p, ok && q.removeEntry(p)
 }
 
 // trackerBackends is every runtime-selectable expiry backend. The correctness
@@ -52,9 +65,9 @@ func TestTrackerPeekOrder(t *testing.T) {
 		ip := mustAddr("127.0.0.1")
 
 		// Insert out of expiry order.
-		q.push(newPending(ip, 2, base.Add(200*time.Millisecond)))
-		q.push(newPending(ip, 0, base.Add(0)))
-		q.push(newPending(ip, 1, base.Add(100*time.Millisecond)))
+		pushOver(q, newPending(ip, 2, base.Add(200*time.Millisecond)))
+		pushOver(q, newPending(ip, 0, base.Add(0)))
+		pushOver(q, newPending(ip, 1, base.Add(100*time.Millisecond)))
 
 		if q.len() != 3 {
 			t.Fatalf("len = %d, want 3", q.len())
@@ -69,7 +82,7 @@ func TestTrackerPeekOrder(t *testing.T) {
 			if p.seq != want {
 				t.Fatalf("peek seq = %d, want %d", p.seq, want)
 			}
-			got, ok := q.remove(p.addr, p.seq)
+			got, ok := removeKey(q, p.addr, p.seq)
 			if !ok || got.seq != want {
 				t.Fatalf("remove seq = %d ok=%t, want %d", got.seq, ok, want)
 			}
@@ -90,13 +103,13 @@ func TestTrackerRemoveMiddle(t *testing.T) {
 		ip := mustAddr("::1")
 
 		for i := range sequence(5) {
-			q.push(newPending(ip, i, base.Add(time.Duration(i)*time.Millisecond)))
+			pushOver(q, newPending(ip, i, base.Add(time.Duration(i)*time.Millisecond)))
 		}
 
-		if _, ok := q.remove(ip, 2); !ok {
+		if _, ok := removeKey(q, ip, 2); !ok {
 			t.Fatal("remove(seq=2) ok=false")
 		}
-		if _, ok := q.remove(ip, 2); ok {
+		if _, ok := removeKey(q, ip, 2); ok {
 			t.Fatal("double remove(seq=2) ok=true")
 		}
 
@@ -107,7 +120,7 @@ func TestTrackerRemoveMiddle(t *testing.T) {
 				break
 			}
 			got = append(got, p.seq)
-			q.remove(p.addr, p.seq)
+			removeKey(q, p.addr, p.seq)
 		}
 		want := []sequence{0, 1, 3, 4}
 		if len(got) != len(want) {
@@ -129,8 +142,8 @@ func TestTrackerDeleteAddr(t *testing.T) {
 		v6 := mustAddr("::1")
 
 		for i := range sequence(3) {
-			q.push(newPending(v4, i, base.Add(time.Duration(i)*time.Millisecond)))
-			q.push(newPending(v6, i, base.Add(time.Duration(i)*time.Millisecond)))
+			pushOver(q, newPending(v4, i, base.Add(time.Duration(i)*time.Millisecond)))
+			pushOver(q, newPending(v6, i, base.Add(time.Duration(i)*time.Millisecond)))
 		}
 		if q.len() != 6 {
 			t.Fatalf("len = %d, want 6", q.len())
@@ -140,10 +153,10 @@ func TestTrackerDeleteAddr(t *testing.T) {
 		if q.len() != 3 {
 			t.Fatalf("len = %d after deleteAddr(v4), want 3", q.len())
 		}
-		if _, ok := q.remove(v4, 0); ok {
+		if _, ok := removeKey(q, v4, 0); ok {
 			t.Fatal("v4 entry still present after deleteAddr")
 		}
-		if _, ok := q.remove(v6, 0); !ok {
+		if _, ok := removeKey(q, v6, 0); !ok {
 			t.Fatal("v6 entry missing after deleteAddr(v4)")
 		}
 
@@ -198,8 +211,8 @@ func TestTrackerDifferential(t *testing.T) {
 					seq := sequence(rng.IntN(12))
 					exp := base.Add(time.Duration(rng.Int64N(int64(2 * time.Hour))))
 					p := &pending{addr: addr, seq: seq, send: base, expiry: exp}
-					ref.push(clone(p))
-					got.push(clone(p))
+					pushOver(ref, clone(p))
+					pushOver(got, clone(p))
 					k := key{addr, seq}
 					if !live[k] {
 						live[k] = true
@@ -208,8 +221,8 @@ func TestTrackerDifferential(t *testing.T) {
 				case 2: // remove a random live key
 					idx := rng.IntN(len(liveList))
 					k := liveList[idx]
-					ref.remove(k.addr, k.seq)
-					got.remove(k.addr, k.seq)
+					removeKey(ref, k.addr, k.seq)
+					removeKey(got, k.addr, k.seq)
 					delete(live, k)
 					liveList[idx] = liveList[len(liveList)-1]
 					liveList = liveList[:len(liveList)-1]
@@ -242,8 +255,8 @@ func TestTrackerPushDuplicate(t *testing.T) {
 		base := time.Unix(1_700_000_000, 0)
 		ip := mustAddr("127.0.0.1")
 
-		q.push(newPending(ip, 7, base.Add(500*time.Millisecond)))
-		q.push(newPending(ip, 7, base.Add(10*time.Millisecond))) // overwrite, earlier expiry
+		pushOver(q, newPending(ip, 7, base.Add(500*time.Millisecond)))
+		pushOver(q, newPending(ip, 7, base.Add(10*time.Millisecond))) // overwrite, earlier expiry
 
 		if q.len() != 1 {
 			t.Fatalf("len = %d after duplicate push, want 1", q.len())
@@ -256,6 +269,177 @@ func TestTrackerPushDuplicate(t *testing.T) {
 			t.Fatalf("duplicate push did not overwrite expiry: got %s", p.expiry)
 		}
 	})
+}
+
+// TestTrackerTryPush checks that a push never replaces an entry.
+func TestTrackerTryPush(t *testing.T) {
+	var (
+		base = time.Unix(1_700_000_000, 0)
+		ip   = mustAddr("192.0.2.1")
+		ip2  = mustAddr("192.0.2.2")
+	)
+	type result struct {
+		pushed bool // the last push
+		found  bool // get returns the last entry pushed
+		first  bool // get returns the first entry pushed
+		length int
+	}
+	tests := []struct {
+		description string
+		entries     []*pending // pushed in this order
+		remove      bool       // remove the first before pushing the last
+		expected    result
+	}{
+		{"positive: an empty tracker", []*pending{newPending(ip, 7, base)}, false, result{true, true, true, 1}},
+		{"positive: same address, another sequence", []*pending{newPending(ip, 7, base), newPending(ip, 8, base)}, false, result{true, true, true, 2}},
+		{"negative: the same key is outstanding, later expiry", []*pending{newPending(ip, 7, base), newPending(ip, 7, base.Add(time.Second))}, false, result{false, false, true, 1}},
+		{"negative: the same key is outstanding, sooner expiry", []*pending{newPending(ip, 7, base), newPending(ip, 7, base.Add(-time.Second))}, false, result{false, false, true, 1}},
+		{"boundary: sequences 0 and 65535", []*pending{newPending(ip, 0, base), newPending(ip, 65535, base)}, false, result{true, true, true, 2}},
+		{"corner: the same key after its removal", []*pending{newPending(ip, 7, base), newPending(ip, 7, base)}, true, result{true, true, false, 1}},
+		{"corner: same sequence, another address", []*pending{newPending(ip, 7, base), newPending(ip2, 7, base)}, false, result{true, true, true, 2}},
+	}
+	for _, tc := range tests {
+		t.Run(tc.description, func(t *testing.T) {
+			forEachBackend(t, func(t *testing.T, q expiryTracker) {
+				first, last := tc.entries[0], tc.entries[len(tc.entries)-1]
+				var got result
+				for i, p := range tc.entries {
+					if tc.remove && i == len(tc.entries)-1 {
+						q.removeEntry(first)
+					}
+					got.pushed = q.tryPush(p)
+				}
+				has := func(p *pending) bool { x, ok := q.get(p.addr, p.seq); return ok && x == p }
+				got.found, got.first, got.length = has(last), has(first), q.len()
+				if got != tc.expected {
+					t.Errorf("got %+v, want %+v", got, tc.expected)
+				}
+				if soonest, ok := q.peek(); !ok || soonest.expiry != base {
+					t.Errorf("peek = %+v, %t; want the entry that expires at %s", soonest, ok, base)
+				}
+			})
+		})
+	}
+}
+
+// TestTrackerRemoveEntry checks that an entry is removed only through the
+// pointer that was pushed, so that one Ping cannot remove another's packet,
+// and that the others still leave in order.
+func TestTrackerRemoveEntry(t *testing.T) {
+	var (
+		base = time.Unix(1_700_000_000, 0)
+		ip   = mustAddr("192.0.2.1")
+	)
+	three := func(q expiryTracker) (ps [3]*pending) {
+		for i := range ps {
+			ps[i] = newPending(ip, sequence(i), base.Add(time.Duration(i)*time.Second)) //nolint:gosec // small
+			q.tryPush(ps[i])
+		}
+		return ps
+	}
+	tests := []struct {
+		description string
+		run         func(q expiryTracker) []bool // what each removeEntry reported
+		expected    []bool
+		left        []sequence // what the tracker still holds, soonest first
+	}{
+		{
+			description: "positive: the soonest of 3",
+			run:         func(q expiryTracker) []bool { return []bool{q.removeEntry(three(q)[0])} },
+			expected:    []bool{true},
+			left:        []sequence{1, 2},
+		},
+		{
+			description: "positive: the middle one of 3",
+			run:         func(q expiryTracker) []bool { return []bool{q.removeEntry(three(q)[1])} },
+			expected:    []bool{true},
+			left:        []sequence{0, 2},
+		},
+		{
+			description: "negative: never pushed, its key unknown",
+			run: func(q expiryTracker) []bool {
+				three(q)
+				return []bool{q.removeEntry(newPending(ip, 9, base))}
+			},
+			expected: []bool{false},
+			left:     []sequence{0, 1, 2},
+		},
+		{
+			description: "negative: never pushed, an empty tracker",
+			run:         func(q expiryTracker) []bool { return []bool{q.removeEntry(newPending(ip, 9, base))} },
+			expected:    []bool{false},
+		},
+		{
+			description: "negative: the same entry twice",
+			run: func(q expiryTracker) []bool {
+				p := three(q)[2]
+				return []bool{q.removeEntry(p), q.removeEntry(p)}
+			},
+			expected: []bool{true, false},
+			left:     []sequence{0, 1},
+		},
+		{
+			description: "boundary: the only entry",
+			run: func(q expiryTracker) []bool {
+				p := newPending(ip, 0, base)
+				q.tryPush(p)
+				return []bool{q.removeEntry(p)}
+			},
+			expected: []bool{true},
+		},
+		{
+			description: "corner: the key now belongs to another ping's entry",
+			run: func(q expiryTracker) []bool {
+				p := newPending(ip, 7, base)
+				q.tryPush(p)
+				first := q.removeEntry(p)
+				q.tryPush(newPending(ip, 7, base))
+				return []bool{first, q.removeEntry(p)}
+			},
+			expected: []bool{true, false},
+			left:     []sequence{7},
+		},
+		{
+			description: "corner: never pushed, another ping holds the key",
+			run: func(q expiryTracker) []bool {
+				q.tryPush(newPending(ip, 7, base))
+				return []bool{q.removeEntry(newPending(ip, 7, base))}
+			},
+			expected: []bool{false},
+			left:     []sequence{7},
+		},
+		{
+			description: "corner: after deleteAddr for its address",
+			run: func(q expiryTracker) []bool {
+				p := three(q)[1]
+				q.deleteAddr(ip)
+				return []bool{q.removeEntry(p)}
+			},
+			expected: []bool{false},
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.description, func(t *testing.T) {
+			forEachBackend(t, func(t *testing.T, q expiryTracker) {
+				if got := tc.run(q); !slices.Equal(got, tc.expected) {
+					t.Errorf("removeEntry = %v, want %v", got, tc.expected)
+				}
+				if q.len() != len(tc.left) {
+					t.Errorf("len = %d, want %d", q.len(), len(tc.left))
+				}
+				var left []sequence
+				for p, ok := q.peek(); ok; p, ok = q.peek() {
+					left = append(left, p.seq)
+					if !q.removeEntry(p) {
+						t.Fatalf("the soonest entry, %d, could not be removed", p.seq)
+					}
+				}
+				if !slices.Equal(left, tc.left) {
+					t.Errorf("left %v, want %v", left, tc.left)
+				}
+			})
+		})
+	}
 }
 
 // trackerIndexLen reports how many addresses q's index knows.
@@ -316,10 +500,10 @@ func TestTrackerIndexRetention(t *testing.T) {
 			description: "positive: push, remove, push the same (addr, seq) again",
 			run: func(t *testing.T, q expiryTracker) result {
 				first, second := newPending(ip, 7, base), newPending(ip, 7, base.Add(time.Second))
-				q.push(first)
-				q.remove(ip, 7)
-				q.push(second)
-				got, ok := q.remove(ip, 7)
+				pushOver(q, first)
+				removeKey(q, ip, 7)
+				pushOver(q, second)
+				got, ok := removeKey(q, ip, 7)
 				return result{found: ok, second: got == second, length: q.len(), indexed: trackerIndexLen(t, q)}
 			},
 			expected: result{found: true, second: true, indexed: 1},
@@ -327,10 +511,10 @@ func TestTrackerIndexRetention(t *testing.T) {
 		{
 			description: "positive: an emptied address is found again by peek after a new push",
 			run: func(t *testing.T, q expiryTracker) result {
-				q.push(newPending(ip, 7, base))
-				q.remove(ip, 7)
+				pushOver(q, newPending(ip, 7, base))
+				removeKey(q, ip, 7)
 				second := newPending(ip, 8, base.Add(time.Second))
-				q.push(second)
+				pushOver(q, second)
 				got, ok := q.peek()
 				return result{found: ok, second: got == second, length: q.len(), indexed: trackerIndexLen(t, q)}
 			},
@@ -339,9 +523,9 @@ func TestTrackerIndexRetention(t *testing.T) {
 		{
 			description: "negative: remove from an address whose entries were all removed",
 			run: func(t *testing.T, q expiryTracker) result {
-				q.push(newPending(ip, 7, base))
-				q.remove(ip, 7)
-				_, ok := q.remove(ip, 7)
+				pushOver(q, newPending(ip, 7, base))
+				removeKey(q, ip, 7)
+				_, ok := removeKey(q, ip, 7)
 				return result{found: ok, length: q.len(), indexed: trackerIndexLen(t, q)}
 			},
 			expected: result{indexed: 1},
@@ -349,9 +533,9 @@ func TestTrackerIndexRetention(t *testing.T) {
 		{
 			description: "negative: remove after deleteAddr",
 			run: func(t *testing.T, q expiryTracker) result {
-				q.push(newPending(ip, 7, base))
+				pushOver(q, newPending(ip, 7, base))
 				q.deleteAddr(ip)
-				_, ok := q.remove(ip, 7)
+				_, ok := removeKey(q, ip, 7)
 				return result{found: ok, length: q.len(), indexed: trackerIndexLen(t, q)}
 			},
 			expected: result{},
@@ -359,8 +543,8 @@ func TestTrackerIndexRetention(t *testing.T) {
 		{
 			description: "boundary: deleteAddr on an address with no entries left",
 			run: func(t *testing.T, q expiryTracker) result {
-				q.push(newPending(ip, 7, base))
-				q.remove(ip, 7)
+				pushOver(q, newPending(ip, 7, base))
+				removeKey(q, ip, 7)
 				q.deleteAddr(ip)
 				q.deleteAddr(ip) // and again, now that it is unknown
 				_, ok := q.peek()
@@ -373,10 +557,10 @@ func TestTrackerIndexRetention(t *testing.T) {
 			run: func(t *testing.T, q expiryTracker) result {
 				addrs := makeBenchAddrs(1000)
 				for i, a := range addrs {
-					q.push(newPending(a, 1, base.Add(time.Duration(i)*time.Millisecond)))
+					pushOver(q, newPending(a, 1, base.Add(time.Duration(i)*time.Millisecond)))
 				}
 				for _, a := range addrs {
-					q.remove(a, 1)
+					removeKey(q, a, 1)
 				}
 				kept := trackerIndexLen(t, q)
 				for _, a := range addrs {
@@ -393,10 +577,10 @@ func TestTrackerIndexRetention(t *testing.T) {
 			description: "corner: 2,000 distinct expiries pushed, then removed: the free lists stay capped",
 			run: func(t *testing.T, q expiryTracker) result {
 				for i := range 2000 {
-					q.push(newPending(ip, sequence(i), base.Add(time.Duration(i)*time.Hour))) //nolint:gosec // i < 2000
+					pushOver(q, newPending(ip, sequence(i), base.Add(time.Duration(i)*time.Hour))) //nolint:gosec // i < 2000
 				}
 				for i := range 2000 {
-					q.remove(ip, sequence(i)) //nolint:gosec // i < 2000
+					removeKey(q, ip, sequence(i)) //nolint:gosec // i < 2000
 				}
 				return result{length: q.len(), indexed: trackerIndexLen(t, q), freeOver: trackerFreeLen(q) > freeListCap}
 			},
@@ -407,13 +591,13 @@ func TestTrackerIndexRetention(t *testing.T) {
 			run: func(t *testing.T, q expiryTracker) result {
 				// Fill the free lists, then check order on a fresh population.
 				for i := range 100 {
-					q.push(newPending(ip, sequence(i), base.Add(time.Duration(100-i)*time.Hour))) //nolint:gosec // i < 100
+					pushOver(q, newPending(ip, sequence(i), base.Add(time.Duration(100-i)*time.Hour))) //nolint:gosec // i < 100
 				}
 				q.deleteAddr(ip)
 				second := newPending(ip, 2, base.Add(time.Minute))
-				q.push(newPending(ip, 1, base.Add(time.Hour)))
-				q.push(second)
-				q.push(newPending(ip, 3, base.Add(2*time.Hour)))
+				pushOver(q, newPending(ip, 1, base.Add(time.Hour)))
+				pushOver(q, second)
+				pushOver(q, newPending(ip, 3, base.Add(2*time.Hour)))
 				got, ok := q.peek()
 				return result{found: ok, second: got == second, length: q.len(), indexed: trackerIndexLen(t, q)}
 			},

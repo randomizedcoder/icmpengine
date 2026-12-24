@@ -59,7 +59,7 @@ func BenchmarkSendRegister(b *testing.B) {
 					b.Fatalf("sendPacket = %v, %v", st, err)
 				}
 				e.mu.Lock()
-				e.queue.remove(addr, sequence(i&0xff)) //nolint:gosec // masked to 8 bits
+				e.queue.removeEntry(&ps.pending[i&0xff])
 				e.mu.Unlock()
 			}
 		})

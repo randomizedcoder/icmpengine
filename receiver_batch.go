@@ -83,7 +83,7 @@ func (e *Engine) handleBatch(msgs []rxMsg, receiveTime time.Time, proto protocol
 				late++
 				break
 			}
-			e.queue.remove(k.ip, k.seq)
+			e.queue.removeEntry(p)
 			res.outcome, res.sink = batchSuccess, p.sink
 			sent, wrote := wireSend(p, arrival)
 			res.wrote, res.writeDelay = wrote, sent.Sub(p.send)

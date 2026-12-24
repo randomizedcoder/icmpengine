@@ -35,15 +35,16 @@ func (t *listExpiry) get(addr netip.Addr, seq sequence) (*pending, bool) {
 	return el.Value.(*pending), true
 }
 
-func (t *listExpiry) push(p *pending) {
-	if m, ok := t.index[p.addr]; ok {
-		if old, ok := m[p.seq]; ok {
-			t.l.Remove(old)
-		}
-	} else {
-		t.index[p.addr] = make(map[sequence]*list.Element)
+func (t *listExpiry) tryPush(p *pending) bool {
+	m, ok := t.index[p.addr]
+	if !ok {
+		m = make(map[sequence]*list.Element)
+		t.index[p.addr] = m
+	} else if _, taken := m[p.seq]; taken {
+		return false
 	}
-	t.index[p.addr][p.seq] = t.l.PushBack(p)
+	m[p.seq] = t.l.PushBack(p)
+	return true
 }
 
 func (t *listExpiry) peek() (*pending, bool) {
@@ -54,22 +55,15 @@ func (t *listExpiry) peek() (*pending, bool) {
 	return f.Value.(*pending), true
 }
 
-func (t *listExpiry) remove(addr netip.Addr, seq sequence) (*pending, bool) {
-	m, ok := t.index[addr]
-	if !ok {
-		return nil, false
+func (t *listExpiry) removeEntry(p *pending) bool {
+	m := t.index[p.addr]
+	el, ok := m[p.seq]
+	if !ok || el.Value.(*pending) != p {
+		return false
 	}
-	el, ok := m[seq]
-	if !ok {
-		return nil, false
-	}
-	p := el.Value.(*pending)
 	t.l.Remove(el)
-	delete(m, seq)
-	if len(m) == 0 {
-		delete(t.index, addr)
-	}
-	return p, true
+	delete(m, p.seq)
+	return true
 }
 
 func (t *listExpiry) deleteAddr(addr netip.Addr) {
@@ -143,12 +137,13 @@ func benchUniform(b *testing.B) {
 		for _, n := range sizes {
 			b.Run(fmt.Sprintf("%s/N=%d", bk.name, n), func(b *testing.B) {
 				addrs := makeBenchAddrs(n)
-				seqs := make([]sequence, n)
+				entries := make([]*pending, n)
 				q := bk.make()
 
 				var tick int64
 				for i := range n {
-					q.push(&pending{addr: addrs[i], send: base, expiry: base.Add(time.Duration(tick) * time.Millisecond)})
+					entries[i] = &pending{addr: addrs[i], send: base, expiry: base.Add(time.Duration(tick) * time.Millisecond)}
+					q.tryPush(entries[i])
 					tick++
 				}
 
@@ -156,9 +151,10 @@ func benchUniform(b *testing.B) {
 				i := 0
 				for b.Loop() {
 					idx := i % n
-					q.remove(addrs[idx], seqs[idx])
-					seqs[idx]++
-					q.push(&pending{addr: addrs[idx], seq: seqs[idx], send: base, expiry: base.Add(time.Duration(tick) * time.Millisecond)})
+					old := entries[idx]
+					q.removeEntry(old)
+					entries[idx] = &pending{addr: addrs[idx], seq: old.seq + 1, send: base, expiry: base.Add(time.Duration(tick) * time.Millisecond)}
+					q.tryPush(entries[idx])
 					tick++
 					q.peek()
 					i++
@@ -183,7 +179,7 @@ func benchMixed(b *testing.B) {
 func runMixed(b *testing.B, newTracker func() expiryTracker, n int) {
 	base := time.Unix(1_700_000_000, 0)
 	addrs := makeBenchAddrs(n)
-	seqs := make([]sequence, n)
+	entries := make([]*pending, n)
 	q := newTracker()
 	// Deterministic per size so every backend sees identical expiry sequences.
 	rng := rand.New(rand.NewPCG(0x9e3779b97f4a7c15, uint64(n)))
@@ -192,17 +188,19 @@ func runMixed(b *testing.B, newTracker func() expiryTracker, n int) {
 	// churns; the rest are near-term and constantly replaced.
 	resident := n / 2
 	for i := range n {
-		q.push(&pending{addr: addrs[i], send: base, expiry: base.Add(mixedExpiry(rng, i < resident))})
+		entries[i] = &pending{addr: addrs[i], send: base, expiry: base.Add(mixedExpiry(rng, i < resident))}
+		q.tryPush(entries[i])
 	}
 
 	churn := n - resident
 	b.ReportAllocs()
 	i := 0
 	for b.Loop() {
-		idx := resident + i%churn       // round-robin the near tail
-		q.remove(addrs[idx], seqs[idx]) // reply arrives out of expiry order
-		seqs[idx]++
-		q.push(&pending{addr: addrs[idx], seq: seqs[idx], send: base, expiry: base.Add(mixedExpiry(rng, false))})
+		idx := resident + i%churn // round-robin the near tail
+		old := entries[idx]
+		q.removeEntry(old) // reply arrives out of expiry order
+		entries[idx] = &pending{addr: addrs[idx], seq: old.seq + 1, send: base, expiry: base.Add(mixedExpiry(rng, false))}
+		q.tryPush(entries[idx])
 		q.peek() // expirer reads the soonest
 		i++
 	}

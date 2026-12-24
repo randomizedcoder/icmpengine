@@ -25,15 +25,15 @@ func TestTrackerGet(t *testing.T) {
 		seq         sequence
 		expected    bool
 	}{
-		{"positive: entry is found", func(q expiryTracker, p *pending) { q.push(p) }, addr, 7, true},
-		{"positive: found again, so get does not remove", func(q expiryTracker, p *pending) { q.push(p); q.get(addr, 7) }, addr, 7, true},
+		{"positive: entry is found", func(q expiryTracker, p *pending) { pushOver(q, p) }, addr, 7, true},
+		{"positive: found again, so get does not remove", func(q expiryTracker, p *pending) { pushOver(q, p); q.get(addr, 7) }, addr, 7, true},
 		{"negative: empty tracker", func(expiryTracker, *pending) {}, addr, 7, false},
-		{"negative: another sequence of the address", func(q expiryTracker, p *pending) { q.push(p) }, addr, 8, false},
-		{"negative: the sequence under another address", func(q expiryTracker, p *pending) { q.push(p) }, other, 7, false},
-		{"negative: removed entry", func(q expiryTracker, p *pending) { q.push(p); q.remove(addr, 7) }, addr, 7, false},
-		{"negative: address deleted", func(q expiryTracker, p *pending) { q.push(p); q.deleteAddr(addr) }, addr, 7, false},
-		{"boundary: sequence 0", func(q expiryTracker, _ *pending) { q.push(newPending(addr, 0, expiry)) }, addr, 0, true},
-		{"boundary: sequence 65535", func(q expiryTracker, _ *pending) { q.push(newPending(addr, 65535, expiry)) }, addr, 65535, true},
+		{"negative: another sequence of the address", func(q expiryTracker, p *pending) { pushOver(q, p) }, addr, 8, false},
+		{"negative: the sequence under another address", func(q expiryTracker, p *pending) { pushOver(q, p) }, other, 7, false},
+		{"negative: removed entry", func(q expiryTracker, p *pending) { pushOver(q, p); removeKey(q, addr, 7) }, addr, 7, false},
+		{"negative: address deleted", func(q expiryTracker, p *pending) { pushOver(q, p); q.deleteAddr(addr) }, addr, 7, false},
+		{"boundary: sequence 0", func(q expiryTracker, _ *pending) { pushOver(q, newPending(addr, 0, expiry)) }, addr, 0, true},
+		{"boundary: sequence 65535", func(q expiryTracker, _ *pending) { pushOver(q, newPending(addr, 65535, expiry)) }, addr, 65535, true},
 	}
 	for _, tc := range tests {
 		t.Run(tc.description, func(t *testing.T) {
@@ -55,55 +55,9 @@ func TestTrackerGet(t *testing.T) {
 	}
 }
 
-// TestRemoveOwned checks that an entry is removed only through the pointer
-// that was pushed, so that one Ping cannot remove another's packet.
-func TestRemoveOwned(t *testing.T) {
-	var (
-		addr   = mustAddr("192.0.2.1")
-		expiry = time.Unix(1_700_000_000, 0)
-	)
-	tests := []struct {
-		description string
-		queued      bool // the entry asked about is in the tracker
-		rival       bool // another entry with the same key replaced it
-		expected    bool
-		expectedLen int
-	}{
-		{"positive: own entry is removed", true, false, true, 0},
-		{"negative: entry is not in the tracker", false, false, false, 0},
-		{"negative: same key now belongs to another ping", true, true, false, 1},
-		{"corner: never queued, another ping holds the key", false, true, false, 1},
-	}
-	for _, tc := range tests {
-		t.Run(tc.description, func(t *testing.T) {
-			for _, bk := range []Backend{BackendHeap, BackendBTree, BackendDaryHeap, BackendRadix, BackendPairing, BackendTimingWheel} {
-				e := sendEngine(t, WithExpiryBackend(bk))
-				p := newPending(addr, 7, expiry)
-				rival := newPending(addr, 7, expiry)
-				if tc.queued {
-					e.queue.push(p)
-				}
-				if tc.rival {
-					e.queue.push(rival) // a duplicate key replaces the entry
-				}
-				e.mu.Lock()
-				got := e.removeOwned(p)
-				n := e.queue.len()
-				e.mu.Unlock()
-				if got != tc.expected || n != tc.expectedLen {
-					t.Errorf("%s: removeOwned = %t with %d left, want %t with %d", bk, got, n, tc.expected, tc.expectedLen)
-				}
-				if q, ok := e.queue.get(addr, 7); tc.rival && (!ok || q != rival) {
-					t.Errorf("%s: the other ping's entry is gone", bk)
-				}
-			}
-		})
-	}
-}
-
-// TestFreeSeq covers the choice of another sequence number when the wanted one
+// TestPushFree covers the choice of another sequence number when the wanted one
 // is outstanding for the address.
-func TestFreeSeq(t *testing.T) {
+func TestPushFree(t *testing.T) {
 	var (
 		addr   = mustAddr("192.0.2.1")
 		other  = mustAddr("192.0.2.2")
@@ -135,16 +89,23 @@ func TestFreeSeq(t *testing.T) {
 			e := sendEngine(t)
 			e.seqNext.Store(tc.next)
 			for _, s := range tc.taken {
-				e.queue.push(newPending(addr, s, expiry))
+				pushOver(e.queue, newPending(addr, s, expiry))
 			}
 			for _, s := range tc.takenOther {
-				e.queue.push(newPending(other, s, expiry))
+				pushOver(e.queue, newPending(other, s, expiry))
 			}
 			e.mu.Lock()
-			seq, free := e.freeSeq(addr, tc.want)
+			before := e.queue.len()
+			p := newPending(addr, tc.want, expiry)
+			free := e.pushFree(p)
+			q, _ := e.queue.get(addr, p.seq)
+			pushed := e.queue.len() - before
 			e.mu.Unlock()
-			if got := (result{seq, free}); got != tc.expected {
-				t.Errorf("freeSeq = %+v, want %+v", got, tc.expected)
+			if got := (result{p.seq, free}); got != tc.expected {
+				t.Errorf("pushFree = %+v, want %+v", got, tc.expected)
+			}
+			if (q == p) != free || (pushed == 1) != free {
+				t.Errorf("pushFree = %t, but %d entries were added, p among them: %t", free, pushed, q == p)
 			}
 		})
 	}
@@ -178,7 +139,7 @@ func TestSendPacketSeqCollision(t *testing.T) {
 			rivals := make(map[sequence]*pending)
 			for _, s := range tc.taken {
 				rivals[s] = newPending(addr, s, expiry)
-				e.queue.push(rivals[s])
+				pushOver(e.queue, rivals[s])
 			}
 			ps := pingSend{addr: addr, proto: proto4, timeout: time.Hour, base: 5, pending: make([]pending, 1)}
 

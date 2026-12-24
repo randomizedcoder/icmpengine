@@ -84,6 +84,16 @@ the table says so. They help with one socket too, which is what most users run.
 | d | **One result channel per Ping.** `success` and `failed` become one channel of `count + 1`; `context.AfterFunc` puts the cancellation in it too. A plain receive replaces a `select` over three | `selectgo` is 11 % of all CPU in that profile, though more than half of that may be the block profiler's own cost. The two channels are 28 % of a Ping's bytes | PingShort, EngineFleet |
 | e | **`started` as an `atomic.Bool`** | every Ping takes the lock once just to read it | PingShort |
 
+Results, on hp1 with `bench/load/microbench.sh` (10 runs of each, 8 threads):
+
+| # | kept | default backend (`dary`) | other backends | got worse |
+|---|---|---|---|---|
+| a | yes | SendRegister -27 %, HandleReply -10 %, HandleBatch -3 to -5 %, PingShort -2 % (sequential) and -8 % (parallel), ExpirerWake -12 to -14 %, Tracker (N=1000) -8 to -13 % | SendRegister -6 to -26 %, Tracker -11 to +1 % | Tracker/uniform/radix by 1.3 %. Two equal builds differed by up to 3 %, so this counts as noise |
+
+The SendRegister, HandleReply and Tracker benchmarks also time the entry's
+removal or its push, as their setup. In (a) that setup uses the new calls too,
+so part of their gain is there and not in the function they are named after.
+
 Looked at and left out:
 
 - **`finishPing`'s loop** over every packet sent, under the lock: it looks

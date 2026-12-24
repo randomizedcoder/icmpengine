@@ -2,7 +2,7 @@ package icmpengine
 
 // This file defines the expiry-tracking abstraction. The engine tracks every
 // outstanding ping so the expirer can find the soonest-to-expire one and the
-// receiver can remove one by (addr, seq) when a reply arrives. That is a
+// receiver can find one by (addr, seq), and remove it, when a reply arrives. That is a
 // priority-queue-with-arbitrary-removal, and several data structures can serve
 // it. expiryTracker is the seam that lets us swap and benchmark them.
 
@@ -45,16 +45,19 @@ type pending struct {
 // are NOT required to be safe for concurrent use: the Engine serializes every
 // call under its single mutex.
 type expiryTracker interface {
-	// push inserts p. A duplicate (addr, seq) overwrites the previous entry.
-	push(p *pending)
+	// tryPush inserts p, unless an entry with its (addr, seq) is there: then it
+	// reports false and changes nothing. p must not be in a tracker already.
+	tryPush(p *pending) bool
 	// peek returns the entry with the soonest expiry without removing it.
 	peek() (*pending, bool)
 	// get returns the entry for (addr, seq) without removing it.
 	get(addr netip.Addr, seq sequence) (*pending, bool)
-	// remove deletes and returns the entry for (addr, seq) if present. The
-	// address stays known to the tracker, so that the next push for it reuses
-	// its bookkeeping instead of allocating it again.
-	remove(addr netip.Addr, seq sequence) (*pending, bool)
+	// removeEntry removes p if p itself is in the tracker, and reports whether
+	// it was. Sequence numbers wrap, so another Ping may have an entry with
+	// the same (addr, seq) by now: that one stays. The address stays
+	// known to the tracker, so that the next push for it reuses its
+	// bookkeeping instead of allocating it again.
+	removeEntry(p *pending) bool
 	// deleteAddr removes every outstanding entry for addr and forgets the
 	// address. Every address that was pushed must end with a deleteAddr (Ping's
 	// cleanup does it), or its empty bookkeeping is kept for good.

@@ -61,7 +61,7 @@ func (e *Engine) expirer() {
 		}
 
 		if e.fakeSuccess && !p.fakeDrop {
-			e.queue.remove(p.addr, p.seq)
+			e.queue.removeEntry(p)
 			e.mu.Unlock()
 
 			now := time.Now()
@@ -87,7 +87,7 @@ func (e *Engine) expirer() {
 		// By pointer: a reply may have removed p during the sleep, and another
 		// Ping may since have pushed an entry with the same address and
 		// sequence, which has not expired.
-		ok = e.removeOwned(p)
+		ok = e.queue.removeEntry(p)
 		hint := p.hint // written under mu, and by nobody once p is removed
 		e.mu.Unlock()
 		if !ok {
