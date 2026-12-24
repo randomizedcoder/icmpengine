@@ -7,4 +7,6 @@
 /results/*/*/*
 !/results/*/*/results.csv
 !/results/*/*/summary.md
+# What microbench.sh concluded.
+!/results/microbench/*/benchstat.txt
 /load
