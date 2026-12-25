@@ -196,7 +196,7 @@ func (p *policy) next(s pressureSample) int {
 		return p.sockets
 	}
 
-	if false && s.fill > tryFill { // for an experiment only
+	if s.fill > tryFill {
 		p.calm, p.calmSend, p.calmReply = 0, 0, 0
 		return p.sockets
 	}
