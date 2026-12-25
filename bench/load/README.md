@@ -106,6 +106,9 @@ In `OVERRIDE`, any value `ieload matrix -row ID` prints, and:
 | `BATCH=1` | replies read per system call | the engine's, 32 |
 | `SOCKETS=4` | sockets per address family | 1 |
 | `AUTO_SOCKETS=4` | the engine chooses the sockets per address family, up to this many; not with `SOCKETS` | off |
+| `RXQ=1` | look at the receive queues every 5 ms too, into `rxq.csv`; read it with `bbcmp rises` or `bbcmp tries` | off |
+| `LOG=debug` | the engine's log level; its governor's lines go to `governor.log` | `warn` |
+| `SPECIAL=rmem-default` | Linux's default receive buffer, 212,992 bytes, for the run | the row's |
 | `RECEIVERS=8` | receivers per socket | the row's, 2 |
 | `MIX=` | no netem mix of delay and loss (F1 has one) | the row's |
 

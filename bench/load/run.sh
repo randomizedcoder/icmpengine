@@ -12,6 +12,8 @@
 # RECEIVERS receivers; OVERRIDE="AUTO_SOCKETS=4" lets the engine choose, up to
 # four; OVERRIDE="BACKEND=btree" uses that expiry backend;
 # OVERRIDE="RXQ=1" also looks at the receive queues every 5 ms (rxq.csv);
+# OVERRIDE="LOG=debug" sets the engine's log level, and keeps what its governor
+# logged (governor.log);
 # OVERRIDE="BUILD=old" uses the engine that BUILD=old ./build.sh built.
 
 source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
@@ -111,7 +113,7 @@ on "$ENGINE" "
     $REMOTE_DIR/ieload${BUILD:+-$BUILD} run -live $LIVE -dead $DEAD -targets $TARGETS -dead-pct $DEAD_PCT -family $FAMILY \
       -count $COUNT -interval ${INTERVAL_US}us $timeout -payload $PAYLOAD \
       -warmup ${WARMUP_S}s -measure ${MEASURE_S}s -receivers $RECEIVERS -backend $BACKEND ${KTS:+-kernel-timestamps=$KTS} ${BATCH:+-receive-batch $BATCH} ${SOCKETS:+-sockets $SOCKETS} ${AUTO_SOCKETS:+-auto-sockets $AUTO_SOCKETS} \
-      ${MIX:+-mix $MIX} -delay-ms $DELAY_MS -jitter-ms $JITTER_MS -listen 127.0.0.1:$METRICS_PORT $prof_flags ${extra[*]} \
+      ${MIX:+-mix $MIX} ${LOG:+-log $LOG} -delay-ms $DELAY_MS -jitter-ms $JITTER_MS -listen 127.0.0.1:$METRICS_PORT $prof_flags ${extra[*]} \
       -linger 2s -summary $REMOTE_DIR/summary.json
   for _ in \$(seq 50); do curl -sf -o /dev/null http://127.0.0.1:$METRICS_PORT/metrics && break; sleep 0.1; done
   pid=\$(systemctl show -p MainPID --value ieload)
@@ -155,7 +157,10 @@ done
 # Collect.
 on "$ENGINE" "
   systemctl stop ieload-collect
-  journalctl -u ieload --since '-$((WARMUP_S + MEASURE_S + 300))s' --no-pager -o cat | tail -n 300 > $REMOTE_DIR/ieload.log
+  journalctl -u ieload --since '-$((WARMUP_S + MEASURE_S + 300))s' --no-pager -o cat > $REMOTE_DIR/journal.txt
+  tail -n 300 $REMOTE_DIR/journal.txt > $REMOTE_DIR/ieload.log
+  grep 'sockets per family' $REMOTE_DIR/journal.txt > $REMOTE_DIR/governor.log || true
+  rm $REMOTE_DIR/journal.txt
 "
 fetch() { rsync -a -e "ssh -o BatchMode=yes" "root@$1:$REMOTE_DIR/$2" "$out/$3"; }
 fetch "$ENGINE" collect.jsonl collect-engine.jsonl
@@ -164,6 +169,7 @@ if [[ -n "${RXQ:-}" ]]; then
   fetch "$ENGINE" rxq.csv rxq.csv
 fi
 fetch "$ENGINE" ieload.log ieload.log
+[[ -z "${LOG:-}" ]] || fetch "$ENGINE" governor.log governor.log
 for h in $RESPONDERS; do
   on "$h" "systemctl stop ieload-collect"
   on "$h" "tc -s qdisc show dev ${RESP_IF[$h]}" > "$out/qdisc-$h.txt" || true

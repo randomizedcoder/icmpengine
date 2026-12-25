@@ -39,8 +39,9 @@ type SocketChange struct {
 // socketCounter is an engine that tells how many sockets it sends from.
 type socketCounter interface{ Sockets() int }
 
-// socketPoll is how often watchSockets looks.
-const socketPoll = 50 * time.Millisecond
+// socketPoll is how often watchSockets looks. An engine that watches its receive
+// buffers can take back a change within a few of these.
+const socketPoll = 10 * time.Millisecond
 
 // watchSockets follows p's number of sockets until measEnd or the end of ctx;
 // nil if p does not tell.
