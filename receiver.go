@@ -212,6 +212,16 @@ func arrivalTime(kernel, read, send time.Time) (arrival time.Time, ok bool) {
 	return kernel, true
 }
 
+// unknownDelay returns how long a reply to no outstanding request waited to be
+// read, 0 if the kernel did not say. When the receivers fall behind by more than
+// the timeout, every reply is one of these.
+func unknownDelay(kernel, read time.Time) time.Duration {
+	if kernel.IsZero() {
+		return 0
+	}
+	return max(read.Sub(kernel), 0)
+}
+
 // wireSend returns when p's request left: when its write returned, if that is
 // known and lies between its registration and the reply's arrival, else its
 // registration time. ok reports whether the write time was used.
@@ -253,6 +263,7 @@ func (e *Engine) handleReplyMsg(s *trackerShard, buf []byte, meta rxMeta, peer n
 	s.mu.Lock()
 	p, ok := s.queue.get(ip, seq)
 	if !ok {
+		s.replyWait += unknownDelay(meta.kernel, receiveTime)
 		s.mu.Unlock()
 		if e.debugOn() {
 			e.logger.Debug("reply for unknown ping", "ip", ip, "seq", seq)
@@ -274,6 +285,7 @@ func (e *Engine) handleReplyMsg(s *trackerShard, buf []byte, meta rxMeta, peer n
 	// report. One that arrived in time is a success however late it is read.
 	// The kernel time has no monotonic reading, so these compare wall clocks.
 	arrival, stamped := arrivalTime(meta.kernel, receiveTime, p.send)
+	s.replyWait += receiveTime.Sub(arrival)
 	if arrival.After(p.expiry) {
 		s.mu.Unlock()
 		e.late.Add(1)

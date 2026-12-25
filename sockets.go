@@ -74,7 +74,9 @@ var (
 // running gid being outside net.ipv4.ping_group_range.
 const pingGroupHint = `hint: sudo sysctl -w net.ipv4.ping_group_range="0 2147483647"`
 
-// openSockets opens nSockets non-privileged ICMP sockets per enabled protocol.
+// openSockets opens the first non-privileged ICMP sockets of each enabled
+// protocol: all of them, or one with WithAutoSockets, which opens more later
+// (see grow).
 // Each family is best-effort: a family whose sockets cannot be opened or configured
 // is logged and skipped (Ping to it returns ErrFamilyUnavailable), so a host
 // with IPv6 disabled still works for IPv4. It fails if no family opened, or if
@@ -113,19 +115,20 @@ func (e *Engine) openSockets() error {
 	return nil
 }
 
-// openFamily opens nSockets sockets for one protocol, or none: if one fails
-// it closes those before it. Assumes e.mu is held.
+// openFamily opens the sockets in use for one protocol, or none: if one fails it
+// closes those before it. The result has room for all nSockets, nil where not
+// opened. Assumes e.mu is held.
 func (e *Engine) openFamily(p protocol) ([]*icmp.PacketConn, error) {
-	socks := make([]*icmp.PacketConn, 0, e.nSockets)
-	for range e.nSockets {
+	socks := make([]*icmp.PacketConn, e.nSockets)
+	for i := range e.Sockets() {
 		sock, err := e.openSocket(p)
 		if err != nil {
-			for _, s := range socks {
+			for _, s := range socks[:i] {
 				_ = s.Close() // the open error is the one worth reporting
 			}
 			return nil, err
 		}
-		socks = append(socks, sock)
+		socks[i] = sock
 	}
 	return socks, nil
 }
@@ -197,6 +200,9 @@ func (e *Engine) closeSocketsLocked() error {
 	var errs []error
 	for _, p := range e.protocols {
 		for _, s := range e.sockets[p] {
+			if s == nil {
+				continue // never needed
+			}
 			if err := s.Close(); err != nil {
 				errs = append(errs, err)
 			}

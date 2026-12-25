@@ -107,6 +107,14 @@ to different sockets run in parallel. Each has its own receivers: `WithReceivers
 counts per socket. A target always uses the same socket, so more sockets help
 with many targets, not with many Pings to one. The default is 1.
 
+More sockets cost a few percent of CPU when one would do. `WithAutoSockets(max)`
+lets the engine choose: it starts with one socket per family, doubles them when
+packets queue for a socket, and halves them once the load has fallen for ten
+seconds. `Engine.Sockets()` tells how many it uses. When the number changes, a
+target can move to another socket between two packets. Its ICMP identifier then
+changes, and so may its path through routers that balance load by it. Use
+`WithSockets` where that matters. See [adaptive sockets](docs/adaptive-sockets.md).
+
 [docs/experiments](docs/experiments/README.md) has the measurements behind the
 defaults, and how to repeat them.
 

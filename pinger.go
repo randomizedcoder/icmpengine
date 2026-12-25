@@ -202,7 +202,9 @@ func (e *Engine) Ping(ctx context.Context, addr netip.Addr, count int, interval 
 			canceled = true
 			break
 		}
+		e.followSockets(&ps)
 		loopStart := time.Now()
+		ps.loopStart = loopStart
 		drop := pc.dropProb > 0 && fakeDrop(pc.dropProb)
 
 		status, sendErr, serr := e.sendPacket(&ps, i, drop)
@@ -260,7 +262,8 @@ func (e *Engine) Ping(ctx context.Context, addr netip.Addr, count int, interval 
 // it waits for the Pings. While the context is live here, Close has therefore
 // not cleared the sockets.
 func (e *Engine) registerPing(ps *pingSend) error {
-	i := socketIndex(ps.addr, len(e.shards))
+	ps.sockets = e.Sockets()
+	i := socketIndex(ps.addr, ps.sockets)
 	s := e.shards[i]
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -279,19 +282,25 @@ func (e *Engine) registerPing(ps *pingSend) error {
 	return nil
 }
 
-// finishPing removes what is left of a Ping from the tracker: its packet, if
-// one is still outstanding, and the address itself if no other Ping to it is in
-// flight.
+// finishPing ends what registerPing began.
 func (e *Engine) finishPing(ps *pingSend) {
+	e.leaveShard(ps)
+	e.pingersWG.Done()
+}
+
+// leaveShard removes what is left of a Ping from its shard: its packet, if one
+// is still outstanding, and the address itself if no other Ping to it is in
+// flight there.
+func (e *Engine) leaveShard(ps *pingSend) {
 	s := ps.shard
 	s.mu.Lock()
+	ps.countWait(s)
 	s.queue.removeEntry(&ps.pending) // does nothing if it is not in there
 	if s.active[ps.addr]--; s.active[ps.addr] <= 0 {
 		delete(s.active, ps.addr)
 		s.queue.deleteAddr(ps.addr)
 	}
 	s.mu.Unlock()
-	e.pingersWG.Done()
 }
 
 // reserveSeqBlock reserves count consecutive ICMP sequence numbers (wrapping at
@@ -397,6 +406,13 @@ type pingSend struct {
 	wire    uint16           // length of each echo request: header and payload
 	base    sequence         // wire sequence of packet 0, unless that one was taken
 	proto   protocol
+	sockets int // the number of sockets that shard and socket were chosen for
+
+	// loopStart is when the present packet's turn began, and sendWait how long
+	// packets waited from there to the end of their write, as far as the shard
+	// has not been told; see countWait.
+	loopStart time.Time
+	sendWait  time.Duration
 
 	// pending is the expiry-queue entry of the packet that was sent last. One is
 	// enough: a Ping sends a packet only after the one before has resolved. So
@@ -404,6 +420,13 @@ type pingSend struct {
 	// packet's result, but a pointer to it kept from an earlier look says nothing:
 	// the entry may be another packet's by now, even in another shard.
 	pending pending
+}
+
+// countWait tells s, the Ping's shard, how long the Ping's packets have waited to
+// be sent since the last time. It waits for a moment when s.mu is held anyway.
+func (ps *pingSend) countWait(s *trackerShard) {
+	s.sendWait += ps.sendWait
+	ps.sendWait = 0
 }
 
 // sendPacket registers echo request i (wire sequence base+i) in the expiry
@@ -433,6 +456,8 @@ func (e *Engine) sendPacket(ps *pingSend, i int, drop bool) (sendStatus, *ICMPEr
 		s.mu.Unlock()
 		return sendStopped, nil, nil
 	}
+	ps.countWait(s)
+	s.packets++
 	send := time.Now()
 	// The packet before has resolved, so nobody else has the entry.
 	p := &ps.pending
@@ -454,10 +479,12 @@ func (e *Engine) sendPacket(ps *pingSend, i int, drop bool) (sendStatus, *ICMPEr
 
 	if !e.fakeSuccess && !drop {
 		sawPacketErr, werr := writeWithRetry(ps.socket, ps.pkt.wire(p.seq, p.nonce), ps.dst)
+		written := time.Now()
+		ps.sendWait += written.Sub(ps.loopStart)
 		if werr == nil {
 			// The RTT counts from here: the time since send is spent
 			// waiting to write (the socket, the scheduler), not on the wire.
-			p.wrote.Store(time.Now().UnixNano())
+			p.wrote.Store(written.UnixNano())
 		}
 		if werr == nil && sawPacketErr && ps.socket != nil {
 			// The error was another probe's: deliver what it left queued.

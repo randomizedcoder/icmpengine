@@ -158,6 +158,9 @@ func TestHotPathAllocs(t *testing.T) {
 
 	shardedEngine, sharded := sendEngine(t, WithSockets(4), WithFakeSuccess(true)), newBenchPing(v4)
 	sharded.roundTrip(t, shardedEngine) // the address's sequence map
+	autoEngine, moving := sendEngine(t, WithAutoSockets(4), WithFakeSuccess(true)), newBenchPing(v4)
+	moving.ps.sockets = 1
+	moving.roundTrip(t, autoEngine)
 
 	var pace sleepTimer
 	pace.sleepOrWake(context.Background(), time.Nanosecond, nil) // makes the timer
@@ -259,6 +262,16 @@ func TestHotPathAllocs(t *testing.T) {
 		{
 			description: "positive: 4 shards: sendPacket registers a packet, then handleBatch takes its reply",
 			fn:          func() { sharded.roundTrip(t, shardedEngine) },
+		},
+		{
+			description: "positive: adaptive sockets: the same, after a look at their number",
+			fn:          func() { autoEngine.followSockets(&moving.ps); moving.roundTrip(t, autoEngine) },
+		},
+		{
+			description: "positive: the governor's sample and decision",
+			fn: func() {
+				sinkOK = decide(governorState{limit: 4, sockets: 1}, autoEngine.samplePressure(governorTick)).sockets == 1
+			},
 		},
 		{
 			description: "boundary: sleepTimer wait of 0",

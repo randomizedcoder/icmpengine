@@ -26,6 +26,7 @@ import (
 	"log/slog"
 	"net/netip"
 	"os"
+	"runtime"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -141,6 +142,7 @@ type config struct {
 	ipv4         bool
 	ipv6         bool
 	kernelTS     bool
+	autoSockets  bool // nSockets is the maximum
 }
 
 // Option configures an Engine created by New.
@@ -171,8 +173,26 @@ func WithReceivers(v4, v6 int) Option {
 // echo requests a second; writes to different sockets run in parallel. Each
 // target address always uses the same socket, so its requests keep one ICMP
 // identifier, and more sockets do not speed up pings to a single address.
-// Defaults to 1.
-func WithSockets(n int) Option { return func(c *config) { c.nSockets = n } }
+// Defaults to 1. It overrides an earlier WithAutoSockets.
+func WithSockets(n int) Option {
+	return func(c *config) { c.nSockets, c.autoSockets = n, false }
+}
+
+// WithAutoSockets lets the engine choose the number of ICMP sockets per address
+// family itself, from 1 up to maxSockets (1 to 64) or GOMAXPROCS, whichever is
+// lower. It starts with 1. When packets have to queue for the sockets and there
+// are enough target addresses to spread, it doubles the number, and it halves it
+// again once the load has fallen for some seconds. So a quiet engine does not pay
+// for sockets that only a busy one needs. Sockets tells the number in use.
+//
+// When the number changes, a target can move to another socket between two
+// packets of a Ping. Its requests then carry another ICMP identifier, and may
+// take another path through routers that balance load by it. Use WithSockets where
+// that matters. It overrides an earlier WithSockets, and has no effect with
+// WithFakeSuccess, which uses no sockets.
+func WithAutoSockets(maxSockets int) Option {
+	return func(c *config) { c.nSockets, c.autoSockets = maxSockets, true }
+}
 
 // WithReceiveBatch sets how many replies a receiver reads per system call
 // (recvmmsg), from 1 to 1024. Replies are then matched to their requests in
@@ -261,7 +281,7 @@ type Engine struct {
 	readDeadline time.Duration
 	protocols    []protocol       // enabled families, in open order
 	receivers    map[protocol]int // per socket
-	nSockets     int              // per family
+	nSockets     int              // per family, the most there can be
 	rxBatch      int
 	dscp         int
 	ttl          int
@@ -280,6 +300,11 @@ type Engine struct {
 	fakeSuccess  bool
 	dontFragment bool
 	kernelTS     bool
+	autoSockets  bool
+
+	// inUse is how many of the nSockets the Pings send from; see Sockets. The
+	// sockets below it are open. Only the governor changes it.
+	inUse atomic.Int32
 
 	startOnce sync.Once
 	closeOnce sync.Once
@@ -295,17 +320,21 @@ type Engine struct {
 	// onBatchLock, if set, is called each time handleBatch takes a shard's
 	// lock. Tests set it, before Start.
 	onBatchLock func()
+	// onMove, if set, is called when a Ping has joined another shard and not yet
+	// left its old one. Tests set it, before Start.
+	onMove func()
 
 	// started is set once Pings may start, and cleared when all have ended.
 	started atomic.Bool
 
-	// mu guards the fields below in Start and Close. A Ping reads sockets and
-	// available without it: they are written before started is set, and cleared
-	// after the last Ping has ended; see registerPing.
+	// mu guards the fields below in Start, grow and Close. A Ping reads sockets
+	// and available without it: they are written before started is set, and
+	// cleared after the last Ping has ended; see registerPing. A socket that grow
+	// adds is written before inUse, which the Ping reads first.
 	mu          sync.Mutex
 	socketsOpen bool
-	// sockets holds each open family's sockets, nSockets of them; a target
-	// uses the one socketIndex picks.
+	// sockets holds each open family's nSockets sockets, nil where not opened
+	// yet; a target uses the one socketIndex picks.
 	sockets map[protocol][]*icmp.PacketConn
 	// available holds the families usable by Ping: those whose socket opened
 	// at Start (or every enabled family in fake-success mode).
@@ -313,6 +342,7 @@ type Engine struct {
 
 	receiversWG sync.WaitGroup
 	expirerWG   sync.WaitGroup
+	governorWG  sync.WaitGroup
 	pingersWG   sync.WaitGroup
 
 	errMu sync.Mutex
@@ -371,6 +401,11 @@ func New(opts ...Option) (*Engine, error) {
 	if c.nSockets < 1 || c.nSockets > maxSockets {
 		return nil, fmt.Errorf("icmpengine: sockets per family must be in [1,%d], got %d", maxSockets, c.nSockets)
 	}
+	inUse := c.nSockets
+	if c.autoSockets {
+		inUse = 1
+		c.nSockets = min(c.nSockets, runtime.GOMAXPROCS(0))
+	}
 	if c.rxBatch < 1 || c.rxBatch > maxReceiveBatch {
 		return nil, fmt.Errorf("icmpengine: receive batch must be in [1,%d], got %d", maxReceiveBatch, c.rxBatch)
 	}
@@ -412,6 +447,7 @@ func New(opts ...Option) (*Engine, error) {
 		protocols:    protocols,
 		receivers:    map[protocol]int{proto4: c.receivers4, proto6: c.receivers6},
 		nSockets:     c.nSockets,
+		autoSockets:  c.autoSockets,
 		rxBatch:      c.rxBatch,
 		splay:        c.splay,
 		fakeSuccess:  c.fakeSuccess,
@@ -427,6 +463,7 @@ func New(opts ...Option) (*Engine, error) {
 		shards:       shards,
 		available:    make(map[protocol]bool),
 	}
+	e.inUse.Store(int32(inUse))                        //nolint:gosec // at most maxSockets
 	e.seqNext.Store(uint32(shards[0].nonces.Uint64())) //nolint:gosec // any 32 bits will do
 	return e, nil
 }
@@ -465,6 +502,10 @@ func (e *Engine) Start(ctx context.Context) error {
 			return
 		}
 		e.startReceivers()
+		if e.autoSockets && e.nSockets > 1 {
+			e.governorWG.Add(1)
+			go e.governor()
+		}
 
 		e.started.Store(true)
 		e.logger.Debug("engine started")
@@ -479,12 +520,13 @@ func (e *Engine) startReceivers() {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	for _, p := range e.protocols {
-		sockets := e.sockets[p] // none if disabled or failed to open
+		if len(e.sockets[p]) == 0 {
+			continue // disabled or failed to open
+		}
 		perSocket := e.receivers[p]
-		total := perSocket * len(sockets)
+		total := perSocket * e.Sockets()
 		for r := range total {
-			e.receiversWG.Add(1)
-			go e.receiver(p, r, newReceiverSocket(p, sockets[r/perSocket], e.rxBatch))
+			e.startReceiver(p, r/perSocket, r%perSocket)
 			if e.splay {
 				splay := time.Duration(float64(e.readDeadline) / float64(total))
 				select {
@@ -495,6 +537,13 @@ func (e *Engine) startReceivers() {
 			}
 		}
 	}
+}
+
+// startReceiver launches the r-th receiver of a family's socket i. Assumes e.mu
+// is held.
+func (e *Engine) startReceiver(p protocol, i, r int) {
+	e.receiversWG.Add(1)
+	go e.receiver(p, i*e.receivers[p]+r, newReceiverSocket(p, e.sockets[p][i], e.rxBatch))
 }
 
 // Close shuts the engine down: it cancels the engine context, waits for all
@@ -514,7 +563,9 @@ func (e *Engine) Close() error {
 		e.mu.Lock()
 		for _, socks := range e.sockets {
 			for _, s := range socks {
-				_ = s.SetReadDeadline(time.Now())
+				if s != nil {
+					_ = s.SetReadDeadline(time.Now())
+				}
 			}
 		}
 		e.mu.Unlock()
@@ -529,6 +580,7 @@ func (e *Engine) Close() error {
 
 		e.pingersWG.Wait()
 		e.expirerWG.Wait()
+		e.governorWG.Wait() // e.mu orders it with the rest; this leaves no goroutine
 		e.receiversWG.Wait()
 
 		if cerr := e.closeSockets(); cerr != nil {

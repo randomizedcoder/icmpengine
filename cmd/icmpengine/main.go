@@ -37,6 +37,7 @@ func main() {
 	r4 := flag.Int("rPP4", 2, "Receivers per IPv4 socket")
 	r6 := flag.Int("rPP6", 2, "Receivers per IPv6 socket")
 	sockets := flag.Int("sockets", 1, "ICMP sockets per address family (1-64)")
+	autoSockets := flag.Int("auto-sockets", 0, "Let the engine choose the number of sockets by its load, up to this many (1-64; 0 = off, use -sockets)")
 	splayReceivers := flag.Bool("splay", false, "Splay the receiver start times")
 	concurrency := flag.Int("concurrency", 0, "Max concurrent pingers (0 = one per destination)")
 	backend := flag.String("backend", "dary", "Expiry-tracking backend: heap, btree, dary, radix, pairing or wheel")
@@ -92,6 +93,9 @@ func main() {
 		icmpengine.WithDSCP(*dscp),
 		icmpengine.WithTTL(*ttl),
 		icmpengine.WithDontFragment(*df),
+	}
+	if *autoSockets != 0 {
+		opts = append(opts, icmpengine.WithAutoSockets(*autoSockets)) // after WithSockets: it wins
 	}
 	if *source != "" {
 		srcAddr, perr := netip.ParseAddr(*source)
