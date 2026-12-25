@@ -47,9 +47,9 @@ func TestStandingSample(t *testing.T) {
 		}
 		return 0
 	}
-	// real has the engine send a packet every millisecond that waited for 20, and
+	// engine has the real code send a packet every millisecond that waited for 20, and
 	// read its reply a millisecond after that, in a batch or alone.
-	real := func(stamped, batch bool) func(*Engine) {
+	engine := func(stamped, batch bool) func(*Engine) {
 		return func(e *Engine) {
 			p := newBenchPing(benchAddr(1))
 			for range 250 {
@@ -79,8 +79,8 @@ func TestStandingSample(t *testing.T) {
 		{"positive: 200 replies waiting all the time", 1, play(always(0), always(200)), result{0, 200}},
 		{"positive: 20 packets over 2 sockets", 2, play(always(20), always(0)), result{10, 0}},
 		{"negative: 60 wait for 8 ms of every 40, as in S1", 1, play(bunches, bunches), result{}},
-		{"positive: packets and replies of the engine", 1, real(true, true), result{20, 1}},
-		{"positive: the same, replies one by one", 1, real(true, false), result{20, 1}},
+		{"positive: packets and replies of the engine", 1, engine(true, true), result{20, 1}},
+		{"positive: the same, replies one by one", 1, engine(true, false), result{20, 1}},
 		{"negative: packets of the engine that nothing answers", 1, func(e *Engine) {
 			for i := range 250 {
 				p := newBenchPing(benchAddr(i))
@@ -90,7 +90,7 @@ func TestStandingSample(t *testing.T) {
 				time.Sleep(ms)
 			}
 		}, result{20, 0}},
-		{"negative: replies without a kernel timestamp", 1, real(false, true), result{20, 0}},
+		{"negative: replies without a kernel timestamp", 1, engine(false, true), result{20, 0}},
 		{"boundary: nothing in 2 slots of 25", 1, play(except(2, 20), except(2, 70)), result{20, 70}},
 		{"boundary: nothing in 3 slots", 1, play(except(3, 20), except(3, 70)), result{}},
 		{"corner: no packets", 1, func(*Engine) { time.Sleep(governorTick) }, result{}},

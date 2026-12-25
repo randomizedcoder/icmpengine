@@ -74,7 +74,7 @@ func (e *Engine) receiver(proto protocol, index int, socket socketReader) {
 	defer e.receiversWG.Done()
 
 	e.logger.Debug("receiver started", "proto", proto, "index", index)
-	shard := e.receiverShard(proto, index)
+	shard := e.receiverShard(proto, index) // bce:ok once per receiver
 
 	// With batching, read up to its size per system call.
 	br, _ := socket.(batchReader)

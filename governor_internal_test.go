@@ -34,9 +34,9 @@ func unopenedEngine(t *testing.T, opts ...Option) *Engine {
 func waited(e *Engine) (send, reply time.Duration) {
 	for _, s := range e.shards {
 		s.mu.Lock()
-		for _, slot := range s.waits.ring {
-			send += slot.send
-			reply += slot.reply
+		for i := range s.waits.ring {
+			send += s.waits.ring[i].send
+			reply += s.waits.ring[i].reply
 		}
 		s.mu.Unlock()
 	}
@@ -543,7 +543,7 @@ func TestPingMoves(t *testing.T) {
 		t.Run(tc.description, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				var e *Engine
-				e = quietEngine(t, func(_ netip.Addr, i int) (time.Duration, bool) {
+				e = quietEngine(t, func(_ netip.Addr, i int) (time.Duration, bool) { //nolint:contextcheck // the engine has its own
 					if n := tc.change[i]; n > 0 {
 						e.inUse.Store(int32(n)) //nolint:gosec // small
 					}
@@ -759,13 +759,11 @@ func TestCloseDuringGrow(t *testing.T) {
 					t.Fatalf("Start: %v", err)
 				}
 				// As the governor does, so that Close waits for it.
-				e.governorWG.Add(1)
-				go func() {
-					defer e.governorWG.Done()
+				e.governorWG.Go(func() {
 					if err := e.grow(4); err != nil && !errors.Is(err, context.Canceled) {
 						t.Errorf("grow: %v", err)
 					}
-				}()
+				})
 				time.Sleep(time.Duration(i%50) * 2 * time.Microsecond)
 				start := time.Now()
 				if err := e.Close(); err != nil {

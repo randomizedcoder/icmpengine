@@ -305,12 +305,12 @@ type Engine struct {
 	dontFragment bool
 	kernelTS     bool
 	autoSockets  bool
-
-	// policy chooses the number of sockets for the governor, which alone uses it.
-	policy *policy
 	// inUse is how many of the nSockets the Pings send from; see Sockets. The
 	// sockets below it are open. Only the governor changes it.
 	inUse atomic.Int32
+
+	// policy chooses the number of sockets for the governor, which alone uses it.
+	policy *policy
 
 	startOnce sync.Once
 	closeOnce sync.Once
