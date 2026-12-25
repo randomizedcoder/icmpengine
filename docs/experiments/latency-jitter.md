@@ -134,7 +134,8 @@ Written before the run.
   many microseconds, so `dary` against `btree` may well be too small to see.
   That would be a result: the choice hardly matters to a user.
 - **Shards:** with 4 sockets, `shards` beats `cheap` in H6.
-- **Correct everywhere:** no impossible RTTs; at least 99.9 % success in H0 to
+- **Correct everywhere:** no impossible RTTs, but for a few in H1 and H6 that are
+  at most some 15 ms short ([seen in the pilot](latency-jitter-pilot.md#results)); at least 99.9 % success in H0 to
   H3; 50 % ± 5 in H4.
 
 What it decides: whether `dary` stays the default, and whether the shards hold
