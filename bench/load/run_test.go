@@ -186,7 +186,7 @@ func TestRun(t *testing.T) {
 				if math.Abs(s.RTT.P50-150) > 1.5 || !near(s.RTT.N, s.Live.OK, 0.02) {
 					t.Errorf("rtt %+v, expected p50 150 us over about %d replies", s.RTT, s.Live.OK)
 				}
-				if s.SentPerS <= 0 || s.Live.Impossible != 0 {
+				if s.SentPerS <= 0 || s.Live.Impossible != 0 || s.BelowFloor != nil {
 					t.Errorf("sent/s %g, impossible %d", s.SentPerS, s.Live.Impossible)
 				}
 				if !near(s.Live.Packets, uint64(s.Count)*s.Live.Pings, 0.02) {
@@ -253,6 +253,17 @@ func TestRun(t *testing.T) {
 			check: func(t *testing.T, s Summary, _ *fakePinger) {
 				if s.Offered != 200 || s.Live.Pings == 0 {
 					t.Errorf("offered %g, pings %d; expected 200 a second offered and some pings", s.Offered, s.Live.Pings)
+				}
+			},
+		},
+		{
+			// The Pings take 1 ms, not the 50 ms that their 5 intervals do.
+			description: "corner: open loop sends at the offered rate however soon the replies come",
+			pinger:      &fakePinger{rtt: rtt},
+			cfg:         RunConfig{Targets: targets(50, 0), Count: 5, Timeouts: []time.Duration{time.Second}, Interval: 10 * time.Millisecond},
+			check: func(t *testing.T, s Summary, _ *fakePinger) {
+				if s.Offered != 5000 || s.SentPerS > 1.25*s.Offered || s.SentPerS < 0.5*s.Offered {
+					t.Errorf("%g a second offered, %g sent; expected 5000 offered and about as many sent", s.Offered, s.SentPerS)
 				}
 			},
 		},
@@ -327,6 +338,10 @@ func TestRun(t *testing.T) {
 			check: func(t *testing.T, s Summary, _ *fakePinger) {
 				if s.Live.Impossible == 0 || s.Live.Impossible != s.RTT.N {
 					t.Errorf("impossible %d of %d replies, expected all", s.Live.Impossible, s.RTT.N)
+				}
+				// 150 us against a floor of 1 ms.
+				if b := s.BelowFloor; b == nil || b.N != s.Live.Impossible || math.Abs(b.P50-850) > 8.5 {
+					t.Errorf("below the floor by %+v, expected 850 us for all", b)
 				}
 			},
 		},

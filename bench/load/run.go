@@ -109,6 +109,7 @@ func milli(n int, share float64) uint64 { return uint64(float64(n)*share*1000 + 
 type shard struct {
 	c     counters
 	bands [mixBands]Hist
+	below Hist // how far impossible RTTs are below their floor
 }
 
 // series counts packets per second of the run, in thousandths, each Ping's
@@ -229,6 +230,7 @@ func Run(ctx context.Context, p Pinger, cfg RunConfig) (Summary, error) {
 						hist.Add(rtt)
 						if impossible(rtt, floor) {
 							imp++
+							sh.below.Add(floor - rtt)
 						}
 					}
 					c.impossible[kind].Add(imp)
@@ -245,6 +247,10 @@ func Run(ctx context.Context, p Pinger, cfg RunConfig) (Summary, error) {
 					if !sleepUntil(rctx, end.Add(10*time.Millisecond)) {
 						return
 					}
+				}
+				next := nextPing(begin, cfg.Count, cfg.Interval)
+				if !next.Before(measEnd) || !sleepUntil(rctx, next) {
+					return
 				}
 			}
 		})

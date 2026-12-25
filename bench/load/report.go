@@ -229,6 +229,9 @@ func loadRun(dir string) (RunResult, error) {
 	user, okU := rate(eng, t0, t1, "proc.utime_s")
 	sys, okS := rate(eng, t0, t1, "proc.stime_s")
 	check := Check{EngineSampled: okU && okS, Pings: s.Live.Pings + s.Dead.Pings}
+	if b := s.BelowFloor; b != nil {
+		v["below_floor_p50_us"], v["below_floor_max_us"] = b.P50, b.Max
+	}
 	netem, loss := netemOf(r.Params)
 	// Runs from before the queues were sampled say nothing about them.
 	check.Netem, check.Loss = netem && r.Params["QDISC_SAMPLED"] == "1", loss
@@ -319,7 +322,7 @@ var csvParams = []string{"ROW", "RUN", "TARGETS", "COUNT", "INTERVAL_US", "PAYLO
 var csvValues = []string{
 	"kernel_out_per_s", "kernel_in_per_s", "cpu_us_per_packet", "cpu_cores", "cpu_user_pct", "gc_cpu_pct", "heap_mb_max", "goroutines_max",
 	"sched_p99_us_max", "sock_drops", "engine_nic_drops", "resp_softirq_max_pct",
-	"netem_qlen_max", "netem_drops",
+	"netem_qlen_max", "netem_drops", "below_floor_p50_us", "below_floor_max_us",
 }
 
 func f2(v float64) string {

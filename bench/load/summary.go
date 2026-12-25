@@ -67,6 +67,11 @@ type Summary struct {
 
 	RTT   Quantiles           `json:"rtt"`
 	Bands [mixBands]Quantiles `json:"bands"`
+	// BelowFloor is how far the impossible RTTs are below their floor. A
+	// send time stamped late, by a thread that was preempted after the write,
+	// makes them a little short; a reply given to the wrong request makes
+	// them short by anything.
+	BelowFloor *Quantiles `json:"below_floor,omitempty"`
 	// PerSecond holds, for each second from the start, the packets sent in
 	// it and how many of them got a reply (each Ping's spread evenly over
 	// its duration).
@@ -93,9 +98,10 @@ func summarize(cfg RunConfig, shards []shard, ser *series, start, warmEnd, measE
 			s.TimeoutsMS = append(s.TimeoutsMS, d.Milliseconds())
 		}
 	}
-	var all Hist
+	var all, below Hist
 	var bands [mixBands]Hist
 	for i := range shards {
+		below.Merge(&shards[i].below)
 		c := &shards[i].c
 		for k, dst := range []*Counts{&s.Live, &s.Dead} {
 			dst.Pings += c.pings[k].Load()
@@ -116,6 +122,10 @@ func summarize(cfg RunConfig, shards []shard, ser *series, start, warmEnd, measE
 		s.Bands[b] = quantiles(&bands[b])
 	}
 	s.RTT = quantiles(&all)
+	if below.N() > 0 {
+		q := quantiles(&below)
+		s.BelowFloor = &q
+	}
 	secs := cfg.Measure.Seconds()
 	if secs > 0 {
 		s.SentPerS = float64(s.Live.Packets+s.Dead.Packets) / secs

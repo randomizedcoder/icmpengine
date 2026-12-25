@@ -103,7 +103,10 @@ How to use them: [`bench/load/README.md`](../bench/load/README.md).
 - **Open loop** (interval above 0): each target is pinged once per interval,
   starts spread over one interval, so the offered rate is targets ÷ interval
   as long as replies come back within the interval. This measures cost and
-  latency at a fixed rate.
+  latency at a fixed rate. Until the H rows were added, a target did not wait
+  out the interval after the last request of a Ping, so the open-loop rows sent
+  more than their description says, by up to one interval per Ping: F1 sent
+  55k a second, not 50k. All variants of an experiment did so alike.
 - Each target calls `Ping` with `count` echo requests, again and again. Rows
   keep one Ping under 2 s at its nominal RTT (checked by `Validate`).
 

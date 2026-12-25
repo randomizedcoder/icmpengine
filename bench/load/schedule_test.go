@@ -5,6 +5,27 @@ import (
 	"time"
 )
 
+func TestNextPing(t *testing.T) {
+	begin := time.Unix(1000, 0)
+	tests := []struct {
+		description string
+		count       int
+		interval    time.Duration
+		expected    time.Duration // after begin
+	}{
+		{description: "positive: 4 requests every 500 ms take 2 s, not 1.5 s and an RTT", count: 4, interval: 500 * time.Millisecond, expected: 2 * time.Second},
+		{description: "boundary: a Ping of one request", count: 1, interval: 500 * time.Millisecond, expected: 500 * time.Millisecond},
+		{description: "boundary: closed loop, due at once", count: 100, interval: 0, expected: 0},
+	}
+	for _, tt := range tests {
+		t.Run(tt.description, func(t *testing.T) {
+			if got := nextPing(begin, tt.count, tt.interval).Sub(begin); got != tt.expected {
+				t.Errorf("due after %s, expected %s", got, tt.expected)
+			}
+		})
+	}
+}
+
 func TestSchedule(t *testing.T) {
 	ms := time.Millisecond
 	tests := []struct {

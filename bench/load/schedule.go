@@ -41,3 +41,12 @@ func startOffset(i, n int, interval time.Duration) time.Duration {
 	// Cannot overflow for intervals under 39 hours with up to 65,536 targets.
 	return time.Duration(int64(interval) * int64(i) / int64(n))
 }
+
+// nextPing is when the Ping after one that began at begin is due: count
+// intervals later. Ping itself returns with the last reply, without waiting
+// out the last interval, so without this the rate would rise as the RTT falls.
+// A Ping that took longer than that is followed by the next at once, and what
+// it missed is not made up. In a closed loop the next is always due.
+func nextPing(begin time.Time, count int, interval time.Duration) time.Time {
+	return begin.Add(time.Duration(count) * interval)
+}
