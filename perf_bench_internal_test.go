@@ -52,14 +52,14 @@ func BenchmarkSendRegister(b *testing.B) {
 	for _, bk := range []Backend{BackendHeap, BackendBTree, BackendDaryHeap, BackendRadix, BackendPairing, BackendTimingWheel} {
 		b.Run(bk.String(), func(b *testing.B) {
 			e := sendEngine(b, WithExpiryBackend(bk))
-			ps := pingSend{addr: addr, shard: e.shardFor(addr), proto: proto4, timeout: time.Hour, pending: make([]pending, 256)}
+			ps := pingSend{addr: addr, shard: e.shardFor(addr), proto: proto4, timeout: time.Hour}
 			b.ReportAllocs()
 			for i := 0; b.Loop(); i++ {
 				if st, _, err := e.sendPacket(&ps, i&0xff, true); st != sendOK || err != nil {
 					b.Fatalf("sendPacket = %v, %v", st, err)
 				}
 				e.shards[0].mu.Lock()
-				e.shards[0].queue.removeEntry(&ps.pending[i&0xff])
+				e.shards[0].queue.removeEntry(&ps.pending)
 				e.shards[0].mu.Unlock()
 			}
 		})

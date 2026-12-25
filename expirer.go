@@ -65,29 +65,23 @@ func (e *Engine) expirer(s *trackerShard) {
 			continue
 		}
 
-		// Set before the unlock, so that a sooner push either was seen by the
-		// peek above or sees what it has to be sooner than.
-		expiry := p.expiry
-		s.sleepUntil = expiry
-		s.mu.Unlock()
-
-		switch s.expiryTimer.sleepOrWake(e.ctx, time.Until(expiry), s.wake) {
-		case sleepCanceled:
-			return
-		case sleepWoken:
-			continue // a sooner expiry was pushed
-		case sleepDone:
-		}
-
-		s.mu.Lock()
-		// By pointer: a reply may have removed p during the sleep, and another
-		// Ping may since have pushed an entry with the same address and
-		// sequence, which has not expired.
-		ok = s.queue.removeEntry(p)
-		s.mu.Unlock()
-		if !ok {
+		wait := time.Until(p.expiry)
+		if wait <= 0 {
+			s.queue.removeEntry(p)
+			s.mu.Unlock()
+			p.sink.results <- pingResult{Pkt: p.pkt, outcome: resultFailed}
 			continue
 		}
-		p.sink.results <- pingResult{Pkt: p.pkt, outcome: resultFailed}
+
+		// Set before the unlock, so that a sooner push either was seen by the
+		// peek above or sees what it has to be sooner than.
+		s.sleepUntil = p.expiry
+		s.mu.Unlock()
+
+		// After the sleep, look again rather than at p: a reply may have resolved
+		// its packet, and the entry may be a later packet's.
+		if s.expiryTimer.sleepOrWake(e.ctx, wait, s.wake) == sleepCanceled {
+			return
+		}
 	}
 }

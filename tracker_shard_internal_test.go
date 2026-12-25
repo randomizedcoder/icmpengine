@@ -191,7 +191,7 @@ func TestHandleBatchShards(t *testing.T) {
 				if st, _, err := e.sendPacket(&p.ps, 0, true); st != sendOK || err != nil {
 					t.Fatalf("sendPacket = %v, %v", st, err)
 				}
-				p.ps.pending[0].nonce = replyNonce
+				p.ps.pending.nonce = replyNonce
 				sends[i] = p
 			}
 			now := time.Now()
@@ -209,7 +209,7 @@ func TestHandleBatchShards(t *testing.T) {
 				case short:
 					b = b[:echoHeaderLen-1]
 				case late:
-					sends[m.target].ps.pending[0].expiry = now.Add(-time.Second)
+					sends[m.target].ps.pending.expiry = now.Add(-time.Second)
 				}
 				msgs[i] = rxMsg{b: b, addr: from}
 			}
@@ -362,7 +362,7 @@ func TestShardRaces(t *testing.T) {
 	}
 	// storm resolves requests by every means in resolve at the moment of
 	// their timeout: each packet must have exactly one result.
-	storm := func(t *testing.T, e *Engine, resolve ...func(p *pending, a netip.Addr)) {
+	storm := func(t *testing.T, e *Engine, resolve ...func(seq sequence, a netip.Addr)) {
 		const targets, count, timeout = 64, 20, 10 * ms
 		var wg sync.WaitGroup
 		for i := range targets {
@@ -387,27 +387,29 @@ func TestShardRaces(t *testing.T) {
 						p = q
 					}
 				}
-				s.mu.Unlock()
 				if p == nil {
+					s.mu.Unlock()
 					t.Errorf("target %d has no request outstanding", i)
 					continue
 				}
+				seq := p.seq // not p: the next packet reuses the entry
+				s.mu.Unlock()
 				for _, fn := range resolve {
-					wg.Go(func() { time.Sleep(timeout / 2); fn(p, a) })
+					wg.Go(func() { time.Sleep(timeout / 2); fn(seq, a) })
 				}
 			}
 			time.Sleep(timeout)
 		}
 		wg.Wait()
 	}
-	reply := func(e *Engine) func(*pending, netip.Addr) {
-		return func(p *pending, a netip.Addr) {
-			e.handleBatch([]rxMsg{{b: echoReply(p.seq, echoHeaderLen), addr: a}}, time.Now(), proto4, 0, newBatchScratch(1))
+	reply := func(e *Engine) func(sequence, netip.Addr) {
+		return func(seq sequence, a netip.Addr) {
+			e.handleBatch([]rxMsg{{b: echoReply(seq, echoHeaderLen), addr: a}}, time.Now(), proto4, 0, newBatchScratch(1))
 		}
 	}
-	icmpError := func(e *Engine) func(*pending, netip.Addr) {
-		return func(p *pending, a netip.Addr) {
-			e.handleICMPError(icmpErrorEvent{dst: a, seq: p.seq, hasSeq: true, err: ICMPError{Kind: Unreachable}})
+	icmpError := func(e *Engine) func(sequence, netip.Addr) {
+		return func(seq sequence, a netip.Addr) {
+			e.handleICMPError(icmpErrorEvent{dst: a, seq: seq, hasSeq: true, err: ICMPError{Kind: Unreachable}})
 		}
 	}
 	// pingUntilClosed pings from 64 goroutines until the engine refuses.
@@ -561,7 +563,7 @@ func TestShardRaces(t *testing.T) {
 						p := newBenchPing(benchAddr(g))
 						for range rounds {
 							m := p.register(t, e)
-							p.ps.pending[0].wrote.Store(time.Now().UnixNano())
+							p.ps.pending.wrote.Store(time.Now().UnixNano())
 							m.meta.kernel = time.Now().Round(0)
 							e.handleBatch([]rxMsg{m}, time.Now(), proto4, g%2, p.sc)
 							p.taken(t)

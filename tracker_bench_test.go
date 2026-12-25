@@ -32,8 +32,7 @@ func newBenchPing(addr netip.Addr) *benchPing {
 	return &benchPing{
 		ps: pingSend{
 			addr: addr, proto: proto4, timeout: time.Hour, wire: echoHeaderLen,
-			pending: make([]pending, 1),
-			sink:    newPingSink(),
+			sink: newPingSink(),
 		},
 		sc: newBatchScratch(1),
 	}
@@ -173,6 +172,29 @@ func BenchmarkPingShort(b *testing.B) {
 			}
 		})
 	})
+}
+
+// BenchmarkPing measures whole Pings of different lengths, whose packets succeed
+// at once. Its bytes show what is allocated per packet.
+func BenchmarkPing(b *testing.B) {
+	for _, count := range []int{1, 10, 1000} {
+		b.Run(fmt.Sprintf("count=%d", count), func(b *testing.B) {
+			e, err := New(WithFakeSuccess(true))
+			if err != nil {
+				b.Fatalf("New: %v", err)
+			}
+			if err := e.Start(context.Background()); err != nil {
+				b.Fatalf("Start: %v", err)
+			}
+			b.Cleanup(func() { _ = e.Close() })
+			b.ReportAllocs()
+			for b.Loop() {
+				if r, err := e.Ping(context.Background(), benchAddr(1), count, 0); err != nil || r.Successes != count {
+					b.Fatalf("Ping = %d successes, %v", r.Successes, err)
+				}
+			}
+		})
+	}
 }
 
 // BenchmarkExpirerWake measures registering a request while the expirer sleeps

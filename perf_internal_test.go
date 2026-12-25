@@ -154,7 +154,7 @@ func TestHotPathAllocs(t *testing.T) {
 	var sinkLen int
 
 	sender := sendEngine(t)
-	ps := pingSend{addr: v4, shard: sender.shardFor(v4), proto: proto4, timeout: time.Hour, pending: make([]pending, 1)}
+	ps := pingSend{addr: v4, shard: sender.shardFor(v4), proto: proto4, timeout: time.Hour}
 
 	shardedEngine, sharded := sendEngine(t, WithSockets(4), WithFakeSuccess(true)), newBenchPing(v4)
 	sharded.roundTrip(t, shardedEngine) // the address's sequence map

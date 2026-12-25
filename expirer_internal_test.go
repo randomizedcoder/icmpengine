@@ -163,7 +163,7 @@ func TestExpirerWakeSignal(t *testing.T) {
 				e := sendEngine(t, WithFakeSuccess(true))
 				e.shards[0].expirerRun, e.shards[0].sleepUntil = true, time.Now().Add(slept)
 				for i, d := range tc.timeouts {
-					ps := pingSend{addr: netip.AddrFrom4([4]byte{10, 0, 0, byte(i)}), shard: e.shards[0], proto: proto4, timeout: d, pending: make([]pending, 1)}
+					ps := pingSend{addr: netip.AddrFrom4([4]byte{10, 0, 0, byte(i)}), shard: e.shards[0], proto: proto4, timeout: d}
 					if st, _, err := e.sendPacket(&ps, 0, true); st != sendOK || err != nil {
 						t.Fatalf("sendPacket = %v, %v", st, err)
 					}

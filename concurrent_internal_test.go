@@ -141,7 +141,7 @@ func TestSendPacketSeqCollision(t *testing.T) {
 				rivals[s] = newPending(addr, s, expiry)
 				pushOver(e.shards[0].queue, rivals[s])
 			}
-			ps := pingSend{addr: addr, shard: e.shardFor(addr), proto: proto4, timeout: time.Hour, base: 5, pending: make([]pending, 1)}
+			ps := pingSend{addr: addr, shard: e.shardFor(addr), proto: proto4, timeout: time.Hour, base: 5}
 
 			status, ie, err := e.sendPacket(&ps, 0, true)
 			if err != nil {
@@ -149,7 +149,7 @@ func TestSendPacketSeqCollision(t *testing.T) {
 			}
 			got := result{status: status}
 			if status == sendOK {
-				got.seq = ps.pending[0].seq
+				got.seq = ps.pending.seq
 			}
 			if ie != nil {
 				got.errno = ie.Errno
@@ -162,8 +162,8 @@ func TestSendPacketSeqCollision(t *testing.T) {
 					t.Errorf("the other ping's entry for sequence %d was replaced", s)
 				}
 			}
-			if wantSent := map[bool]int{true: 1, false: 0}[status == sendOK]; ps.sent != wantSent {
-				t.Errorf("sent = %d, want %d", ps.sent, wantSent)
+			if got, want := e.shards[0].queue.removeEntry(&ps.pending), status == sendOK; got != want {
+				t.Errorf("the entry is in the tracker: %t, want %t", got, want)
 			}
 		})
 	}
@@ -327,7 +327,7 @@ func TestActiveAddressCount(t *testing.T) {
 			e.available = map[protocol]bool{proto4: true}
 			sends := make([]pingSend, tc.register)
 			for i := range sends {
-				sends[i] = pingSend{addr: addr, proto: proto4, timeout: time.Hour, base: sequence(i), pending: make([]pending, 1)} //nolint:gosec // small
+				sends[i] = pingSend{addr: addr, proto: proto4, timeout: time.Hour, base: sequence(i)} //nolint:gosec // small
 				if err := e.registerPing(&sends[i]); err != nil {
 					t.Fatalf("registerPing: %v", err)
 				}

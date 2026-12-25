@@ -449,24 +449,29 @@ func TestSendPacketNonce(t *testing.T) {
 		t.Run(tc.description, func(t *testing.T) {
 			e := sendEngine(t)
 			ps := pingSend{
-				addr: addr, shard: e.shardFor(addr), proto: proto4, timeout: time.Hour, pending: make([]pending, 2),
+				addr: addr, shard: e.shardFor(addr), proto: proto4, timeout: time.Hour,
 				pkt:  newEchoPacket(1, proto4, tc.payload),
 				wire: uint16(echoHeaderLen + tc.payload), //nolint:gosec // <= 65508
 			}
-			for i := range ps.pending {
+			p := &ps.pending
+			var nonces [2]uint64
+			for i := range nonces {
 				if st, _, err := e.sendPacket(&ps, i, true); st != sendOK || err != nil {
 					t.Fatalf("sendPacket = %v, %v", st, err)
 				}
+				if p.hasNonce != tc.expected {
+					t.Errorf("packet %d: hasNonce = %t, want %t", i, p.hasNonce, tc.expected)
+				}
+				if int(p.wire) != echoHeaderLen+tc.payload {
+					t.Errorf("packet %d: wire = %d, want %d", i, p.wire, echoHeaderLen+tc.payload)
+				}
+				nonces[i] = p.nonce
+				e.shards[0].mu.Lock()
+				e.shards[0].queue.removeEntry(p)
+				e.shards[0].mu.Unlock()
 			}
-			a, b := &ps.pending[0], &ps.pending[1]
-			if a.hasNonce != tc.expected || b.hasNonce != tc.expected {
-				t.Errorf("hasNonce = %t, %t; want %t", a.hasNonce, b.hasNonce, tc.expected)
-			}
-			if tc.expected && a.nonce == b.nonce {
-				t.Errorf("both packets have nonce %#x", a.nonce)
-			}
-			if int(a.wire) != echoHeaderLen+tc.payload {
-				t.Errorf("wire = %d, want %d", a.wire, echoHeaderLen+tc.payload)
+			if tc.expected && nonces[0] == nonces[1] {
+				t.Errorf("both packets have nonce %#x", nonces[0])
 			}
 		})
 	}

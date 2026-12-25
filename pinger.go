@@ -165,12 +165,11 @@ func (e *Engine) Ping(ctx context.Context, addr netip.Addr, count int, interval 
 
 	// Everything the packets share is built once, so that sending one
 	// allocates nothing: the destination, the wire bytes (patched per sequence)
-	// and the expiry-queue entries.
+	// and the expiry-queue entry, which the packets use in turn.
 	ps := pingSend{
 		addr:    addr,
 		proto:   proto,
 		timeout: timeout,
-		pending: make([]pending, count),
 		wire:    uint16(echoHeaderLen + pc.payloadSize), //nolint:gosec // payloadSize <= maxPayloadSize
 		sink:    newPingSink(),
 	}
@@ -223,7 +222,7 @@ func (e *Engine) Ping(ctx context.Context, addr netip.Addr, count int, interval 
 			case resultSuccess:
 				recordSuccess(&result, &st, r.RTT, r.HopLimit, r.Pkt != i)
 			case resultFailed:
-				recordFailure(&result, ps.pending[r.Pkt].icmpErr, r.Pkt)
+				recordFailure(&result, ps.pending.icmpErr, r.Pkt)
 			case resultCanceled:
 				canceled = true
 			}
@@ -280,15 +279,13 @@ func (e *Engine) registerPing(ps *pingSend) error {
 	return nil
 }
 
-// finishPing removes what is left of a Ping from the tracker: the packets it
-// sent that are still outstanding, and the address itself if no other Ping to
-// it is in flight.
+// finishPing removes what is left of a Ping from the tracker: its packet, if
+// one is still outstanding, and the address itself if no other Ping to it is in
+// flight.
 func (e *Engine) finishPing(ps *pingSend) {
 	s := ps.shard
 	s.mu.Lock()
-	for i := range ps.pending[:ps.sent] {
-		s.queue.removeEntry(&ps.pending[i])
-	}
+	s.queue.removeEntry(&ps.pending) // does nothing if it is not in there
 	if s.active[ps.addr]--; s.active[ps.addr] <= 0 {
 		delete(s.active, ps.addr)
 		s.queue.deleteAddr(ps.addr)
@@ -390,13 +387,18 @@ type pingSend struct {
 	socket  *icmp.PacketConn // of addr; nil in fake-success mode, which sends nothing
 	dst     *net.UDPAddr     // nil in fake-success mode
 	pkt     echoPacket       // unset in fake-success mode
-	pending []pending        // one expiry-queue entry per packet, indexed like the packets
 	sink    pingSink         // where this Ping's results arrive
 	timeout time.Duration    // per packet
-	sent    int              // packets registered so far: pending[:sent] are in use
 	wire    uint16           // length of each echo request: header and payload
 	base    sequence         // wire sequence of packet 0, unless that one was taken
 	proto   protocol
+
+	// pending is the expiry-queue entry of the packet that was sent last. One is
+	// enough: a Ping sends a packet only after the one before has resolved. So
+	// whoever finds the entry through the tracker may use it until it sends the
+	// packet's result, but a pointer to it kept from an earlier look says nothing:
+	// the entry may be another packet's by now, even in another shard.
+	pending pending
 }
 
 // sendPacket registers echo request i (wire sequence base+i) in the expiry
@@ -427,9 +429,8 @@ func (e *Engine) sendPacket(ps *pingSend, i int, drop bool) (sendStatus, *ICMPEr
 		return sendStopped, nil, nil
 	}
 	send := time.Now()
-	// Each packet has its own entry, and a sequence is sent once, so the entry
-	// is not in the queue (or in the expirer's hands) from an earlier packet.
-	p := &ps.pending[i]
+	// The packet before has resolved, so nobody else has the entry.
+	p := &ps.pending
 	*p = pending{addr: addr, seq: seq, send: send, expiry: send.Add(timeout), fakeDrop: drop, sink: &ps.sink, pkt: i, wire: ps.wire}
 	// Also when faking, where no packet carries it: the tests reply with it.
 	if int(ps.wire) >= echoHeaderLen+nonceLen {
@@ -439,7 +440,6 @@ func (e *Engine) sendPacket(ps *pingSend, i int, drop bool) (sendStatus, *ICMPEr
 		s.mu.Unlock()
 		return sendFailed, &ICMPError{Kind: LocalError, Errno: syscall.EADDRINUSE}, nil
 	}
-	ps.sent = i + 1
 	e.ensureExpirer(s, p.expiry)
 	s.mu.Unlock()
 
@@ -506,17 +506,22 @@ func (e *Engine) localSendError(proto protocol, socket *icmp.PacketConn, addr ne
 }
 
 // scheduleFakeSuccess (test-only, responder path) delivers a simulated success
-// for p after rtt of fake time, removing it so the expirer will not also time
-// it out. If p has resolved by then, nothing is delivered.
+// for p, just sent, after rtt of fake time, removing it so the expirer will not
+// also time it out. If that packet has resolved by then, nothing is delivered.
 func (e *Engine) scheduleFakeSuccess(s *trackerShard, p *pending, rtt time.Duration) {
+	addr, seq, pkt := p.addr, p.seq, p.pkt
 	time.AfterFunc(rtt, func() {
 		s.mu.Lock()
-		ok := s.queue.removeEntry(p)
-		s.mu.Unlock()
-		if !ok {
+		// The entry may be a later packet's by now. Only one that is found in
+		// this shard is safe to look at.
+		q, ok := s.queue.get(addr, seq)
+		if !ok || q != p || p.pkt != pkt {
+			s.mu.Unlock()
 			return
 		}
-		p.sink.results <- pingResult{Pkt: p.pkt, RTT: rtt, HopLimit: -1}
+		s.queue.removeEntry(p)
+		s.mu.Unlock()
+		p.sink.results <- pingResult{Pkt: pkt, RTT: rtt, HopLimit: -1}
 	})
 }
 
