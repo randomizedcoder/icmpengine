@@ -1,7 +1,8 @@
 // Command ieload is the load tool for docs/engine-load.md: it runs
 // icmpengine in its own process against many targets, with no HTTP or
 // metrics path in the way, and reports the rate, RTT and correctness. It
-// also prints the test matrix and builds the report over finished runs.
+// also prints the test matrix, builds the report over finished runs, and judges
+// the auto-sockets experiment.
 package main
 
 import (
@@ -38,6 +39,8 @@ func main() {
 		err = cmdRun(ctx, os.Args[2:])
 	case "matrix":
 		err = cmdMatrix(os.Args[2:])
+	case "judge":
+		err = cmdJudge(os.Args[2:])
 	case "report":
 		err = cmdReport(os.Args[2:])
 	default:
@@ -50,7 +53,7 @@ func main() {
 }
 
 func usage() {
-	fmt.Fprintln(os.Stderr, "usage: ieload run|matrix|report [flags]")
+	fmt.Fprintln(os.Stderr, "usage: ieload run|matrix|report|judge [flags]")
 	os.Exit(2)
 }
 

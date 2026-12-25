@@ -74,6 +74,8 @@ A run takes about 80 s: 10 s to warm up, 60 s measured, the rest around it.
 | `ENGINE_REF=origin/main ./build.sh` | this harness with another commit's engine |
 | `BUILD=old ENGINE_REF=origin/main ./build.sh` | the same, kept next to the others as `old`; a variant picks it with `BUILD=old` in `OVERRIDE` |
 | `./bin/ieload matrix` | every row; `-row ID` for one |
+| `./watch-sockets.sh > FILE` | until stopped: the number of ICMP sockets open on hp1, at each change |
+| `./bin/ieload judge -dir results/<date>-auto-sockets` | the rules of the [auto-sockets](../../docs/experiments/auto-sockets.md) experiment, applied |
 
 Report on a pass:
 

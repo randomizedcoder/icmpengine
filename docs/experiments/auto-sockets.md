@@ -60,42 +60,24 @@ It makes the builds itself. The variants are in
 8 fixed sockets are left out: the [sockets](sockets.md) experiment found little gain
 beyond 4.
 
-**Calibration.** Before it, every policy runs once on A1-100, A1-1k, F1, H0 and S1.
-These 15 runs are not results. After the builds are made, for `queue`, and likewise
-for the others:
+**Calibration.** Before it, every policy ran once on five rows, to correct a threshold
+that is off: [auto-sockets-calibration](auto-sockets-calibration.md). No threshold was
+changed, so the engine is `2f2b862`. From here on nothing changes; if something has to,
+all runs of that policy are repeated.
+
+**Judging.** The rules below are in code, with a test for each limit
+([`judge.go`](../../bench/load/judge.go)). It needs the raw run data, not only the CSV:
 
 ```sh
-OUT_ROOT=/tmp/calibrate/queue OVERRIDE="BUILD=queue AUTO_SOCKETS=4" \
-  ROWS="A1-100 A1-1k F1 H0 S1" RUNS=1 nix run .#load -- pass
+nix run .#load -- build          # an ieload that has the command
+nix run .#load -- ieload judge -dir bench/load/results/<date>-auto-sockets
 ```
 
-If a threshold is off, it is changed once, and the old
-and new values are noted here. After that nothing changes; if something has to, all
-runs of that policy are repeated.
-
-**Calibrated on 2026-12-24: no threshold was changed**, so the engine stays at `2f2b862`.
-The number of ICMP sockets open on hp1, read every 0.25 s, agreed with
-`Engine.Sockets()` at every growth that was compared. (A shrink does not show there,
-as sockets stay open.) One run each:
-
-| row | `queue` sockets | sent/s | `standing` sockets | sent/s | `climb` sockets | sent/s |
-|---|---|---|---|---|---|---|
-| A1-100 | 2 | 395,862 | 4 | 524,344 | 4, tries 2 | 516,663 |
-| A1-1k | 4 | 557,500 | 4 | 554,487 | 4, tries 2 | 544,697 |
-| F1 | 1, then 2 | 49,999 | 1 and 2 | 49,999 | 1, tries 2 | 49,999 |
-| H0 | 4 | 99,990 | 2, tries 1 | 99,545 | 1 to 4, 15 changes | 99,977 |
-| S1 | 2, 4, 2 | 100,569 | 1, 4, 1 | 99,538 | 1, 4, 2, 1; 8 changes | 99,281 |
-
-What was seen, and why nothing was changed:
-
-- `queue` stops at 2 sockets in A1-100, where 4 give a third more. Its send threshold
-  of 32 is too high there: at a median wait of about 64 µs and 198k a second per socket,
-  some 13 packets wait. But the light load of S1 passes 32 already, and keeps it at 2.
-  No single value is right for both; that is the weakness of the signal, not of the value.
-- `climb` makes 8 changes in S1, where the rule below allows 6. Its tries come from the
-  schedule, not from a threshold. The rule was set before and stays.
-- With 1 socket, H0 loses replies: the socket's buffer dropped 39,868 while `standing`
-  tried 1 socket for 4 s. A try with fewer sockets is not free.
+It prints the medians, which rules each policy missed, its regret in every row, and the
+winner. It asks for 3 valid runs of each row, so an invalid run has to be repeated.
+The rules were put in code on 2026-12-24 and 25 while the fixed variants were running,
+before the first run of a policy. One point was open and settled then: S1's growth and
+shrinking must be seen in each of the 3 runs, not in the median.
 
 ## Expect
 

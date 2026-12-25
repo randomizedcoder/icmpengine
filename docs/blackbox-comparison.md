@@ -486,6 +486,39 @@ CSV: [`results.csv`](../bench/blackbox/results/2026-12-20-mix/results.csv).
   commit. Same behaviour; D1 is 7 % higher, which two runs cannot tell from
   run-to-run difference.
 
+### Delay without delaying PTP, 2026-12-24
+
+A check of the harness, not a comparison: since `ee68da8` only echo replies go through
+`netem`, and PTP must not notice it. One run, with scripts of `7b07ed3`:
+
+```sh
+cd bench/blackbox
+MEASURE_S=60 OUT_ROOT=/tmp/ptp-check ./run.sh R1 E 1     # 20 ms, 10,000 targets every 15 s
+ssh root@hp2 tc -s qdisc show dev enp1s0f0np0            # during the run
+ssh root@hp2 journalctl -u ptp4l -u phc2sys --since -5min | grep offset
+```
+
+**Expected:** RTTs just above 20 ms, no `netem` drops, no clock offset larger than before
+the run.
+
+| what | result |
+|---|---|
+| probes | 40,000 of 40,000 succeeded |
+| RTT | p50 20.080 ms, p99 20.132 ms |
+| echo replies through `netem` | 60,000, warm-up included; none dropped |
+| other packets, past `netem` | 86 |
+
+| hp2's clock offset, once a second | 90 s before: mean, largest | 95 s during |
+|---|---|---|
+| `ptp4l` | 43 ns, 106 ns | 26 ns, 78 ns |
+| `phc2sys` | 33 ns, 173 ns | 21 ns, 80 ns |
+
+**It passes.** The delay and loss rows can be measured again when they are wanted; those
+from before 2026-12-24 have not been. The exporter and `bbcmp` on the hosts were the ones
+found there (blackbox `8ef45b8`, icmpengine v1.4.0), older than the scripts. `params.env`
+of this run names others, as it copies the last build on this machine: run `build.sh`
+first when the numbers are to be kept.
+
 ### What the profiles suggest, in order
 
 Not measured yet; each is one change against the same row.
