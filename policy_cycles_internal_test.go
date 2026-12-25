@@ -80,7 +80,7 @@ func TestPolicyGrowthRate(t *testing.T) {
 			for _, s := range tc.steps {
 				s(p)
 			}
-			var rates []float64
+			rates := make([]float64, 0, p.depth)
 			for _, g := range p.grown[:p.depth] {
 				rates = append(rates, g.rate)
 			}
