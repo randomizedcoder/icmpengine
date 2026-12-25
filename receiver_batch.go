@@ -94,6 +94,7 @@ func (e *Engine) handleBatch(s *trackerShard, msgs []rxMsg, receiveTime time.Tim
 				break
 			}
 			s.queue.removeEntry(p)
+			s.replies++
 			res.outcome, res.sink = batchSuccess, p.sink
 			sent, wrote := wireSend(p, arrival)
 			res.wrote, res.writeDelay = wrote, sent.Sub(p.send)

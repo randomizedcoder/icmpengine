@@ -214,6 +214,7 @@ func TestPressureSample(t *testing.T) {
 	type result struct {
 		send, reply float64
 		packets     uint64
+		replies     uint64
 	}
 	tests := []struct {
 		description string
@@ -223,15 +224,15 @@ func TestPressureSample(t *testing.T) {
 		run         func(t *testing.T, e *Engine)
 		expected    result
 	}{
-		{"positive: 100 packets wait 10 ms each", 1, 10 * ms, nil, ping(100), result{4, 0, 100}},
-		{"positive: the same over 2 sockets", 2, 10 * ms, nil, ping(100), result{2, 0, 100}},
-		{"positive: a batch of 32 replies, each read 1 ms late", 1, 0, nil, replies(32, ms, true, true, false), result{0, 32.0 / 250, 0}},
-		{"positive: 32 replies one by one, each read 1 ms late", 1, 0, nil, replies(32, ms, false, true, false), result{0, 32.0 / 250, 0}},
-		{"negative: replies without a kernel timestamp", 1, 0, nil, replies(32, ms, true, false, false), result{}},
+		{"positive: 100 packets wait 10 ms each", 1, 10 * ms, nil, ping(100), result{4, 0, 100, 0}},
+		{"positive: the same over 2 sockets", 2, 10 * ms, nil, ping(100), result{2, 0, 100, 0}},
+		{"positive: a batch of 32 replies, each read 1 ms late", 1, 0, nil, replies(32, ms, true, true, false), result{0, 32.0 / 250, 0, 32}},
+		{"positive: 32 replies one by one, each read 1 ms late", 1, 0, nil, replies(32, ms, false, true, false), result{0, 32.0 / 250, 0, 32}},
+		{"negative: replies without a kernel timestamp", 1, 0, nil, replies(32, ms, true, false, false), result{0, 0, 0, 32}},
 		{"negative: the same, to unknown requests", 1, 0, nil, replies(32, ms, true, false, true), result{}},
 		{"boundary: no packets", 1, 0, nil, func(*testing.T, *Engine) {}, result{}},
-		{"corner: replies read so late that their requests have timed out", 1, 0, nil, replies(32, 500*ms, true, true, true), result{0, 64, 0}},
-		{"corner: the same one by one", 1, 0, nil, replies(32, 500*ms, false, true, true), result{0, 64, 0}},
+		{"corner: replies read so late that their requests have timed out", 1, 0, nil, replies(32, 500*ms, true, true, true), result{0, 64, 0, 0}},
+		{"corner: the same one by one", 1, 0, nil, replies(32, 500*ms, false, true, true), result{0, 64, 0, 0}},
 		{"corner: sampled before", 1, 10 * ms, nil, func(t *testing.T, e *Engine) { ping(100)(t, e); e.samplePressure(ms) }, result{}},
 		{"corner: a packet waits longer than the interval", 1, 1000 * ms, nil, func(t *testing.T, e *Engine) {
 			var wg sync.WaitGroup
@@ -241,8 +242,8 @@ func TestPressureSample(t *testing.T) {
 				t.Errorf("while it waits: %+v, want 1 packet and no wait", s)
 			}
 			wg.Wait()
-		}, result{4, 0, 0}},
-		{"corner: the write fails, 3 times", 1, 10 * ms, syscall.EMSGSIZE, ping(1), result{30.0 / 250, 0, 1}},
+		}, result{4, 0, 0, 0}},
+		{"corner: the write fails, 3 times", 1, 10 * ms, syscall.EMSGSIZE, ping(1), result{30.0 / 250, 0, 1, 0}},
 	}
 	orig := writePacket
 	t.Cleanup(func() { writePacket = orig })
@@ -254,7 +255,7 @@ func TestPressureSample(t *testing.T) {
 				tc.run(t, e)
 				s := e.samplePressure(governorTick)
 				send, reply := s.queues(tc.sockets)
-				if got := (result{send, reply, s.packets}); got != tc.expected || s.active != 0 {
+				if got := (result{send, reply, s.packets, s.replies}); got != tc.expected || s.active != 0 {
 					t.Errorf("%+v and %d active, want %+v and none", got, s.active, tc.expected)
 				}
 			})

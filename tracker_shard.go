@@ -39,9 +39,9 @@ type trackerShard struct {
 	// address when its last Ping ends.
 	active map[netip.Addr]int
 	// packets, sendWait and replyWait count what the governor samples: the
-	// packets registered, how long packets waited to be sent, and how long
+	// packets registered, the replies that came in time for one, how long packets waited to be sent, and how long
 	// replies waited to be read. See samplePressure.
-	packets             uint64
+	packets, replies    uint64
 	sendWait, replyWait time.Duration
 	waits               waitSlots // the same waits, by time
 }

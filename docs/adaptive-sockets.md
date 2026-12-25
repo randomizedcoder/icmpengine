@@ -112,7 +112,7 @@ All table-driven, with `description` and `expected`, in
 
 | kind | description | expected |
 |---|---|---|
-| positive | `queue`, `standing` | accepted |
+| positive | `queue`, `standing`, `climb` | accepted |
 | corner | none | `queue` |
 | negative | `foo` | `New` fails |
 | boundary | `Queue` | `New` fails |
@@ -137,9 +137,9 @@ socket sends 110k a second, and what is offered beyond that waits.
 |---|---|---|
 | positive | closed loop, 1,000 targets | 4 at the end |
 | positive | S1: 25k a second in bunches, a burst from 30 to 60 s | up within 2 s, 1 at the end, at most 6 changes |
-| negative | 25k a second in bunches for 5 minutes | 1 at the end, at most 4 changes |
+| negative | 25k a second in bunches for 5 minutes | 1 at the end, at most 4 changes; climb 8, as it tries after 1, 30, 60 and 120 s |
 | negative | one target, closed loop | always 1 |
-| boundary | 105k a second, just below one socket | 1 at the end, at most 4 changes |
+| boundary | 105k a second, just below one socket | the same |
 | corner | S2: a burst every other 10 s | at most 18 changes |
 | corner | no socket can be opened | stays 1; one warning a minute |
 | corner | a burst after a minute without Pings | up within 2 s |
@@ -165,6 +165,28 @@ send and 64 to read, and
 | kind | description | expected |
 |---|---|---|
 | negative | a mean queue of 64 that does not stand | stays 1 |
+
+`TestClimbPolicy`: a try takes 5 samples, the one with the change in it and a second
+to measure.
+
+| kind | description | expected |
+|---|---|---|
+| positive | the rate doubles with each doubling | 4 |
+| positive | it rises to 2 sockets, not beyond | 2 |
+| positive | the load falls to a tenth, or ends, at 4 sockets | 1 |
+| negative | the rate stays the same, or falls with more sockets | back to 1 after the try |
+| negative | fewer than 1,000 replies a second; none at all | no try |
+| boundary | a gain of exactly 5 %; just below | kept; undone |
+| boundary | with fewer, a loss of just below 2 %; exactly 2 % | kept; undone |
+| boundary | at the maximum | only fewer are tried |
+| boundary | 3 addresses; 4 addresses | no try; 2, and no try of 4 |
+| corner | the maximum is 3 | 3 |
+| corner | the rate swings by 3 % for 100 samples | no growth is kept |
+| corner | the load doubles during a try | the try is void; the next a second later |
+| corner | 6 or 7 wrong tries | the next after 16 minutes, never later |
+| corner | another load after wrong tries | climbed at once |
+| corner | 59 s after a failed open; 60 s | no try; a try |
+| corner | a sample over no time | nothing changes |
 
 `TestSampleRaces`: every policy decides on samples taken while 8 Pings send and move
 between shards; the samples hold every packet once.
@@ -250,5 +272,7 @@ shard, or not count down there; growth that publishes the number before the
 sockets, leaks sockets on failure or ignores the context; a policy without the
 reply queue, the two samples, the wait after a failure, or a longer wait after a
 wrong try; a governor that does not tell it of a failure; the shortest or the fourth shortest slot;
-slots without their number, or a wait in the wrong one; replies to unknown
+slots without their number, or a wait in the wrong one; climbing that keeps every
+growth, ignores another load, counts packets sent, measures the change itself or never
+waits longer; replies to unknown
 requests left out of the reply queue.

@@ -156,6 +156,12 @@ They differ in this:
 | grow | above 32 to send or 256 to read, 2 samples | above 8 to send or 64 to read, 2 samples | keep a try that gains 5 % or more |
 | shrink | rate below half for 10 s; trial after calm | the same | keep a try that loses less than 2 % |
 
+Climbing needs two more rules. A rate that doubles or halves from one sample to the next
+is another load: a try in progress is void, and the first try comes after 1 s instead of
+30 s. And below 1,000 replies a second it uses 1 socket without a try, as so few replies
+are too uneven to compare. It counts replies that came in time, so losing some counts
+against a number of sockets.
+
 A standing threshold is lower than a mean one because a standing queue of any length
 is a fault; a few packets are left for noise. The numbers may be changed once, by the
 calibration runs, before the experiment starts.

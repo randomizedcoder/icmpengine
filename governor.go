@@ -26,6 +26,7 @@ type pressureSample struct {
 	interval time.Duration
 	active   int // addresses with a Ping in flight, at the end
 	packets  uint64
+	replies  uint64 // that ended a packet's wait in time
 	// sendWait and replyWait are how long all packets together waited to be
 	// sent, and all replies to be read.
 	sendWait, replyWait time.Duration
@@ -89,9 +90,10 @@ func (e *Engine) samplePressure(interval time.Duration) pressureSample {
 		s.mu.Lock()
 		sum.active += len(s.active)
 		sum.packets += s.packets
+		sum.replies += s.replies
 		sum.sendWait += s.sendWait
 		sum.replyWait += s.replyWait
-		s.packets, s.sendWait, s.replyWait = 0, 0, 0
+		s.packets, s.replies, s.sendWait, s.replyWait = 0, 0, 0, 0
 		s.waits.take(now, &slots)
 		s.mu.Unlock()
 	}

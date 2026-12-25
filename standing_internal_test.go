@@ -81,6 +81,15 @@ func TestStandingSample(t *testing.T) {
 		{"negative: 60 wait for 8 ms of every 40, as in S1", 1, play(bunches, bunches), result{}},
 		{"positive: packets and replies of the engine", 1, real(true, true), result{20, 1}},
 		{"positive: the same, replies one by one", 1, real(true, false), result{20, 1}},
+		{"negative: packets of the engine that nothing answers", 1, func(e *Engine) {
+			for i := range 250 {
+				p := newBenchPing(benchAddr(i))
+				p.ps.sendWait = 20 * ms
+				p.register(t, e)
+				e.leaveShard(&p.ps)
+				time.Sleep(ms)
+			}
+		}, result{20, 0}},
 		{"negative: replies without a kernel timestamp", 1, real(false, true), result{20, 0}},
 		{"boundary: nothing in 2 slots of 25", 1, play(except(2, 20), except(2, 70)), result{20, 70}},
 		{"boundary: nothing in 3 slots", 1, play(except(3, 20), except(3, 70)), result{}},

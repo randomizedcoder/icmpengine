@@ -298,6 +298,7 @@ func (e *Engine) handleReplyMsg(s *trackerShard, buf []byte, meta rxMeta, peer n
 		return
 	}
 	s.queue.removeEntry(p)
+	s.replies++
 	s.mu.Unlock()
 	if stamped {
 		e.recordReadDelay(proto, index, receiveTime.Sub(arrival)) // bce:ok the receiver's own index

@@ -15,7 +15,7 @@ import (
 )
 
 // policyNames are the policies that the tests of all of them run.
-var policyNames = []string{"queue", "standing"}
+var policyNames = []string{"queue", "standing", "climb"}
 
 // usePolicy makes New use a policy until the test ends.
 func usePolicy(t testing.TB, name string) {
@@ -33,6 +33,7 @@ func TestPolicyName(t *testing.T) {
 	}{
 		{"positive: queue", "queue", true},
 		{"positive: standing", "standing", true},
+		{"positive: climb", "climb", true},
 		{"corner: none is queue", "", true},
 		{"negative: unknown", "foo", false},
 		{"boundary: a capital letter", "Queue", false},
@@ -129,6 +130,7 @@ func (m *modelLoad) step(e *Engine, at time.Duration) {
 		s.active[benchAddr(i)] = 1
 	}
 	s.packets += uint64(math.Round(sent))
+	s.replies += uint64(math.Round(sent))
 	wait := time.Duration(waiting * float64(modelStep))
 	s.sendWait += wait
 	s.waits.at(time.Now()).send += wait
@@ -138,6 +140,8 @@ func (m *modelLoad) step(e *Engine, at time.Duration) {
 // synctest's time.
 func TestPolicies(t *testing.T) {
 	const second = time.Second
+	// A policy that has to try to know may do so after 1, 30, 60 and 120 s.
+	const climbs = 8
 	steady := func(rate float64) func(time.Duration) float64 {
 		return func(time.Duration) float64 { return rate }
 	}
@@ -231,8 +235,12 @@ func TestPolicies(t *testing.T) {
 							t.Errorf("still %d socket 2 s after the burst began", sockets)
 						}
 					}
-					if changes > tc.changes {
-						t.Errorf("%d changes, want at most %d", changes, tc.changes)
+					limit := tc.changes
+					if name == "climb" && tc.took == 5*time.Minute {
+						limit = climbs
+					}
+					if changes > limit {
+						t.Errorf("%d changes, want at most %d", changes, limit)
 					}
 					if tc.expected.sockets == 0 { // any number
 						sockets = 0
