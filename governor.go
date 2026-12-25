@@ -19,6 +19,10 @@ const (
 	// often while no Ping is active.
 	governorTick = 250 * time.Millisecond
 	governorIdle = time.Second
+	// watchTick is how often the receive buffers are looked at in the first watchFor
+	// after a change to fewer sockets. Later it is with each sample.
+	watchTick = 10 * time.Millisecond
+	watchFor  = 10 * time.Second
 )
 
 // pressureSample is what the shards counted during one interval.
@@ -29,43 +33,95 @@ type pressureSample struct {
 	// sendQueue and replyQueue are the packets that stood to be sent, and the
 	// replies that stood to be read, during the last governorTick, of all sockets.
 	sendQueue, replyQueue float64
+	// fill is how full the fullest receive buffer in use was at any look, from 0 to 1.
+	// It is 0 if that is not known, or if there never was more than one socket.
+	fill float64
 }
 
-// governor adapts the number of sockets to the load until the engine closes.
+// governor adapts the number of sockets to the load until the engine closes. It
+// samples the pressure every governorTick, and looks at the receive buffers more often
+// when fewer sockets are being tried.
 func (e *Engine) governor() {
 	defer e.governorWG.Done()
-	var timer sleepTimer
+	var (
+		timer    sleepTimer
+		buffers  bufferGauges // none until there is more than one socket
+		fill     float64      // the most since the last sample
+		last     = time.Now() // the last sample
+		looked   = last
+		due      = last.Add(governorTick) // the next one
+		watching time.Time                // until when
+	)
 	defer timer.stop()
-	last, wait := time.Now(), governorTick
-	for timer.sleepOrWake(e.ctx, wait, nil) == sleepDone {
+	for wait := governorTick; timer.sleepOrWake(e.ctx, wait, nil) == sleepDone; {
 		now := time.Now()
-		s := e.samplePressure(now.Sub(last))
-		last = now
-		wait = governorTick
-		if s.active == 0 {
-			wait = governorIdle
-		}
 		have := e.Sockets()
-		want := e.policy.next(s)
-		if want > have {
-			if err := e.grow(want); err != nil {
-				if e.ctx.Err() != nil {
-					return
+		full, dropped := buffers.look(have)
+		if full > backFill {
+			if n := e.policy.goBack(); n != have {
+				e.inUse.Store(int32(n)) //nolint:gosec // at most maxSockets
+				watching = time.Time{}
+				if e.debugOn() {
+					e.logger.Debug("receive buffer too full, back to more sockets per family", "from", have, "to", n,
+						"fill", full, "dropped", dropped, "sinceLastLook", now.Sub(looked))
 				}
-				e.logger.Warn("opening more sockets", "sockets", have, "wanted", want, "retry", growBackoff, "err", err)
-				e.policy.growFailed()
-				continue
+				have = n
 			}
-		} else if want < have {
-			// The sockets stay open: replies to them still come, and growing
-			// again costs nothing.
-			e.inUse.Store(int32(want)) //nolint:gosec // at most maxSockets
 		}
-		if want != have && e.debugOn() {
-			e.logger.Debug("sockets per family changed", "from", have, "to", want,
-				"sendQueue", s.sendQueue, "replyQueue", s.replyQueue, "active", s.active, "packets", s.packets)
+		fill, looked = max(fill, full), now
+
+		active := true
+		if !now.Before(due) {
+			s := e.samplePressure(now.Sub(last))
+			s.fill = fill
+			last, fill, active = now, 0, s.active > 0
+			next := governorTick
+			if !active {
+				next = governorIdle
+			}
+			due = now.Add(next)
+			want, ok := e.follow(s, have)
+			if !ok {
+				return
+			}
+			switch {
+			case want > have:
+				buffers.add(e)
+				watching = time.Time{}
+			case want < have:
+				watching = now.Add(watchFor)
+			}
+		}
+		wait = due.Sub(now)
+		if active && now.Before(watching) {
+			wait = min(wait, watchTick)
 		}
 	}
+}
+
+// follow asks the policy what to do about a sample, with have sockets per family in use,
+// and does it. It returns how many are in use then, and false if the engine is closing.
+func (e *Engine) follow(s pressureSample, have int) (int, bool) {
+	want := e.policy.next(s)
+	if want > have {
+		if err := e.grow(want); err != nil {
+			if e.ctx.Err() != nil {
+				return have, false
+			}
+			e.logger.Warn("opening more sockets", "sockets", have, "wanted", want, "retry", growBackoff, "err", err)
+			e.policy.growFailed()
+			return have, true
+		}
+	} else if want < have {
+		// The sockets stay open: replies to them still come, and growing
+		// again costs nothing.
+		e.inUse.Store(int32(want)) //nolint:gosec // at most maxSockets
+	}
+	if want != have && e.debugOn() {
+		e.logger.Debug("sockets per family changed", "from", have, "to", want,
+			"sendQueue", s.sendQueue, "replyQueue", s.replyQueue, "fill", s.fill, "active", s.active, "packets", s.packets)
+	}
+	return want, true
 }
 
 // samplePressure takes what the shards counted since the last call, interval ago.

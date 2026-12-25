@@ -240,6 +240,7 @@ func TestGovernor(t *testing.T) {
 	origListen, origConfigure := listenPacket, configure
 	t.Cleanup(func() { listenPacket, configure = origListen, origConfigure })
 	configure = func(*icmp.PacketConn, protocol, int, int, bool) error { return nil }
+	fakeBuffers(t, nil)
 	for _, tc := range tests {
 		t.Run(tc.description, func(t *testing.T) {
 			defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(4))

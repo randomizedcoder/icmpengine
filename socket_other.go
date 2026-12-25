@@ -15,6 +15,11 @@ type rxState struct{}
 // replies are stamped when they are read.
 func enableTimestamps(*icmp.PacketConn, protocol) error { return nil }
 
+// socketBufferReader returns a bufferReader that knows nothing.
+func socketBufferReader(*icmp.PacketConn, protocol) bufferReader {
+	return func() (bufferState, bool) { return bufferState{}, false }
+}
+
 // newReceiverSocket returns the socket one receiver reads from.
 // Batching (recvmmsg) is Linux only.
 func newReceiverSocket(p protocol, c *icmp.PacketConn, _ int) icmpSocket {

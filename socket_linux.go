@@ -52,6 +52,40 @@ func enableTimestamps(sock *icmp.PacketConn, p protocol) error {
 	return nil
 }
 
+// The values of SO_MEMINFO that are used, and how many there are; see
+// include/uapi/linux/sock_diag.h.
+const (
+	memInfoRmemAlloc = 0
+	memInfoRcvBuf    = 1
+	memInfoDrops     = 8
+	memInfoVars      = 9
+)
+
+// socketBufferReader returns a bufferReader that asks the kernel (SO_MEMINFO, since
+// Linux 4.12). A look allocates nothing.
+func socketBufferReader(sock *icmp.PacketConn, p protocol) bufferReader {
+	rc, err := socketRawConn(sock, p)
+	if err != nil {
+		return func() (bufferState, bool) { return bufferState{}, false }
+	}
+	var (
+		mem [memInfoVars]uint32
+		ok  bool
+	)
+	ask := func(fd uintptr) {
+		n := uint32(unsafe.Sizeof(mem))
+		_, _, errno := unix.Syscall6(unix.SYS_GETSOCKOPT, fd, unix.SOL_SOCKET, unix.SO_MEMINFO, uintptr(unsafe.Pointer(&mem)), uintptr(unsafe.Pointer(&n)), 0) // #nosec G103 -- getsockopt has no wrapper for this option
+		ok = errno == 0 && n == uint32(unsafe.Sizeof(mem))
+	}
+	return func() (bufferState, bool) {
+		ok = false
+		if err := rc.Control(ask); err != nil || !ok { // an error: the socket is closed
+			return bufferState{}, false
+		}
+		return bufferState{used: mem[memInfoRmemAlloc], size: mem[memInfoRcvBuf], drops: mem[memInfoDrops]}, true
+	}
+}
+
 // rxState is one receiver's read state: its own control buffer, the read
 // callback (made once, so a read allocates no closure) and its results.
 type rxState struct {

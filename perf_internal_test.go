@@ -161,6 +161,12 @@ func TestHotPathAllocs(t *testing.T) {
 	autoEngine, moving := sendEngine(t, WithAutoSockets(4), WithFakeSuccess(true)), newBenchPing(v4)
 	moving.ps.sockets = 1
 	moving.roundTrip(t, autoEngine)
+	// A real socket where that is allowed; else a look that finds nothing.
+	gauges := bufferGauges{{read: func() (bufferState, bool) { return bufferState{}, false }}}
+	if sock, err := icmp.ListenPacket("udp4", "0.0.0.0"); err == nil {
+		t.Cleanup(func() { _ = sock.Close() })
+		gauges[0].read = socketBufferReader(sock, proto4)
+	}
 
 	var pace sleepTimer
 	pace.sleepOrWake(context.Background(), time.Nanosecond, nil) // makes the timer
@@ -271,6 +277,13 @@ func TestHotPathAllocs(t *testing.T) {
 			description: "positive: the governor's sample and decision",
 			fn: func() {
 				sinkOK = autoEngine.policy.next(autoEngine.samplePressure(governorTick)) == 1
+			},
+		},
+		{
+			description: "positive: the governor's look at the receive buffers",
+			fn: func() {
+				fill, _ := gauges.look(1)
+				sinkOK = fill < 1
 			},
 		},
 		{

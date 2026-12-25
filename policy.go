@@ -26,6 +26,13 @@ const (
 	probeFirst  = 30 * time.Second
 	probeMost   = 16 * time.Minute
 	probeRegret = 10 * time.Second
+
+	// tryFill is how full a receive buffer may have been, as a share of its size, for a
+	// trial with fewer sockets, and backFill above which fewer sockets are too few. A
+	// buffer took at least 60 ms from a quarter to full: see
+	// docs/experiments/shrink-loss-calibration.md.
+	tryFill  = 1.0 / 16
+	backFill = 1.0 / 4
 )
 
 // growth is one step up: the number of sockets before it, and the packets per
@@ -71,15 +78,22 @@ func (t *trial) grew() {
 // on the sockets before the last growth. A light load can cause a growth by chance,
 // and its rate never falls. But short queues may be what the growth achieved, so
 // only a trial can tell.
+//
+// Both kinds of short queues can hide pulses that nearly fill a receive buffer. So there
+// is no trial if a buffer was more than tryFill full, and the governor calls goBack
+// if one gets too full with fewer sockets than there were.
 type policy struct {
 	limit   int // the most sockets
 	sockets int // now
+	most    int // that there were, and so are open
 	// grown holds the growths that have not been undone, the last one at
 	// depth-1. Doubling from 1 to maxSockets takes 6.
 	grown   [8]growth
 	depth   int
 	backoff time.Duration // how long not to grow
 	trial   trial
+	tried   bool    // the last change was to fewer sockets
+	rate    float64 // packets per second in the last sample
 
 	pressed int           // samples of pressure in a row
 	low     time.Duration // how long the rate has been below half that of the last growth
@@ -92,7 +106,7 @@ type policy struct {
 
 // newPolicy returns a policy for at most limit sockets.
 func newPolicy(limit int) *policy {
-	return &policy{limit: limit, sockets: 1, trial: newTrial()}
+	return &policy{limit: limit, sockets: 1, most: 1, trial: newTrial()}
 }
 
 // up returns the number of sockets after growing, and whether that is possible
@@ -106,6 +120,8 @@ func (p *policy) grow(to int, rate float64) {
 	p.grown[p.depth] = growth{from: p.sockets, rate: rate}
 	p.depth++
 	p.sockets = to
+	p.most = max(p.most, to)
+	p.tried = false
 	p.changed()
 }
 
@@ -126,7 +142,23 @@ func (p *policy) changed() {
 // before, and stays that for growBackoff.
 func (p *policy) growFailed() {
 	p.undo()
+	p.most = p.sockets // more than before were wanted, as those before are open
 	p.backoff = growBackoff
+}
+
+// goBack says that a receive buffer is too full, and returns the number of sockets to use
+// from now on: that before the last step down, if there was one. That step was wrong.
+// It needs no socket opened, so growBackoff does not matter, and no more addresses.
+func (p *policy) goBack() int {
+	if p.sockets == p.most {
+		return p.sockets
+	}
+	tried := p.tried
+	p.grow(min(2*p.sockets, p.most), p.rate)
+	if tried {
+		p.trial.wrong()
+	}
+	return p.sockets
 }
 
 // next returns the number of sockets to use from now on.
@@ -137,6 +169,7 @@ func (p *policy) next(s pressureSample) int {
 	p.backoff = max(p.backoff-s.interval, 0)
 	p.trial.pass(s.interval)
 	rate := float64(s.packets) / s.interval.Seconds()
+	p.rate = rate
 
 	n := float64(p.sockets)
 	if s.sendQueue > growSendQueue*n || s.replyQueue > growReplyQueue*n {
@@ -158,10 +191,15 @@ func (p *policy) next(s pressureSample) int {
 		p.low = 0
 	} else if p.low += s.interval; p.low >= shrinkAfter {
 		p.undo()
+		p.tried = true
 		p.trial = newTrial() // it is another load now
 		return p.sockets
 	}
 
+	if s.fill > tryFill {
+		p.calm, p.calmSend, p.calmReply = 0, 0, 0
+		return p.sockets
+	}
 	p.calm += s.interval
 	p.calmSend += s.sendQueue * float64(s.interval)
 	p.calmReply += s.replyQueue * float64(s.interval)
@@ -173,6 +211,7 @@ func (p *policy) next(s pressureSample) int {
 	p.calm, p.calmSend, p.calmReply = 0, 0, 0
 	if short {
 		p.undo()
+		p.tried = true
 		p.trial.shrunk()
 	}
 	return p.sockets

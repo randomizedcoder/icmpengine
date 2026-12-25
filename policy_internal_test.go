@@ -6,6 +6,7 @@ import (
 	"math"
 	"runtime"
 	"slices"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"testing"
@@ -143,6 +144,79 @@ func TestPolicy(t *testing.T) {
 	}
 }
 
+// TestPolicyBuffers checks what the policy makes of full receive buffers. The maximum is
+// 4 sockets, and the queues are short.
+func TestPolicyBuffers(t *testing.T) {
+	const (
+		tick = governorTick
+		sec  = time.Second
+		busy = 100_000 // packets per second
+	)
+	// step is samples that are alike, or something else to do.
+	type step func(p *policy)
+	sample := func(d time.Duration, fill, rate, send float64) step {
+		return func(p *policy) {
+			for range d / tick {
+				p.next(pressureSample{interval: tick, active: 1000, packets: uint64(rate * tick.Seconds()), sendQueue: send * float64(p.sockets), fill: fill})
+			}
+		}
+	}
+	calm := func(d time.Duration, fill float64) step { return sample(d, fill, busy, 1) }
+	pressed := sample(2*tick, 0, busy, 1000)
+	back := step(func(p *policy) { p.goBack() })
+	failed := step(func(p *policy) { p.growFailed() })
+	start := func(grown ...int) *policy {
+		p := newPolicy(4)
+		for _, n := range grown {
+			p.grow(n, busy)
+		}
+		return p
+	}
+	wrong := make([]step, 0, 12) // 6 tries that were
+	for i := range 6 {
+		wrong = append(wrong, calm(min(probeFirst<<i, probeMost), 0), back)
+	}
+	type result struct {
+		sockets int
+		wait    time.Duration // until the next try
+	}
+	tests := []struct {
+		description string
+		policy      *policy
+		steps       []step
+		expected    result
+	}{
+		{"positive: buffers 1 % full", start(2), []step{calm(30*sec, 0.01)}, result{1, 30 * sec}},
+		{"positive: back from a try", start(2), []step{calm(30*sec, 0), back}, result{2, 60 * sec}},
+		{"positive: the next try is not sooner than that", start(2), []step{calm(30*sec, 0), back, calm(60*sec-tick, 0)}, result{2, 60 * sec}},
+		{"positive: and then it comes", start(2), []step{calm(30*sec, 0), back, calm(60*sec, 0)}, result{1, 60 * sec}},
+		{"positive: back to 4, after the rate had fallen", start(2, 4), []step{sample(10*sec, 0, busy/10, 1), back}, result{4, 60 * sec}},
+		{"negative: one sample with a buffer 10 % full", start(2), []step{calm(15*sec, 0), calm(tick, 0.1), calm(15*sec, 0)}, result{2, 30 * sec}},
+		{"negative: a rate that falls is no try, and the buffers do not matter", start(2, 4), []step{sample(10*sec, 1, busy/10, 1)}, result{2, 30 * sec}},
+		{"boundary: exactly 1/16 full", start(2), []step{calm(30*sec, 1.0/16)}, result{1, 30 * sec}},
+		{"boundary: just above 1/16", start(2), []step{calm(60*sec, 1.0/16+1e-9)}, result{2, 30 * sec}},
+		{"boundary: 30 s after a full buffer", start(2), []step{calm(tick, 1), calm(30*sec, 0)}, result{1, 30 * sec}},
+		{"boundary: one sample less", start(2), []step{calm(tick, 1), calm(30*sec-tick, 0)}, result{2, 30 * sec}},
+		{"corner: back after each of 6 tries", start(2), wrong, result{2, 16 * time.Minute}},
+		{"corner: back when no sockets were given up", start(2), []step{back}, result{2, 30 * sec}},
+		{"corner: back when there never was more than one", start(), []step{back}, result{1, 30 * sec}},
+		{"corner: back twice after one try", start(2), []step{calm(30*sec, 0), back, back}, result{2, 60 * sec}},
+		{"corner: two tries, and back twice: only the last was wrong", start(2, 4), []step{calm(60*sec, 0), back, back}, result{4, 60 * sec}},
+		{"corner: back after a growth that failed", start(2), []step{calm(30*sec, 0), pressed, pressed, failed, func(p *policy) { p.undo() }, back}, result{2, 60 * sec}},
+		{"corner: a growth that failed gave nothing up", start(2), []step{failed, back}, result{1, 30 * sec}},
+	}
+	for _, tc := range tests {
+		t.Run(tc.description, func(t *testing.T) {
+			for _, s := range tc.steps {
+				s(tc.policy)
+			}
+			if got := (result{tc.policy.sockets, tc.policy.trial.wait}); got != tc.expected {
+				t.Errorf("%+v, want %+v", got, tc.expected)
+			}
+		})
+	}
+}
+
 func TestTrial(t *testing.T) {
 	// again is a try with fewer sockets, and a growth so long after it.
 	again := func(after time.Duration) func(*trial) {
@@ -196,6 +270,64 @@ type modelLoad struct {
 	wait   func(at time.Duration) float64 // packets waiting apart from an overload, if set
 	// backlog is what waits, up to one packet a target.
 	backlog float64
+
+	// pulse is how many replies per second come at a time, if set, all told. A socket's
+	// replies are read at socketRate, and what is not read yet is in its buffer, of
+	// modelBuffer replies.
+	pulse func(at time.Duration) float64
+	late  time.Duration // how long a look at the buffers takes
+	mu    *sync.Mutex   // guards the fields below
+	fills [4]float64
+	drops [4]float64
+}
+
+// set makes m another load, from its start.
+func (m *modelLoad) set(to *modelLoad) {
+	m.active, m.closed, m.offers, m.wait, m.backlog = to.active, to.closed, to.offers, to.wait, 0
+	m.mu = new(sync.Mutex)
+	m.pulse, m.late, m.fills, m.drops = to.pulse, to.late, [4]float64{}, [4]float64{}
+}
+
+// modelBuffer is the replies that a receive buffer of modelLoad holds.
+const modelBuffer = 11_000
+
+// buffer is the bufferReader of socket i.
+func (m *modelLoad) buffer(i int) (bufferState, bool) {
+	if m.pulse == nil {
+		return bufferState{}, false
+	}
+	if i == 0 {
+		time.Sleep(m.late)
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return bufferState{used: uint32(m.fills[i]), size: modelBuffer, drops: uint32(m.drops[i])}, true
+}
+
+func (m *modelLoad) dropped() (sum int) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, d := range m.drops {
+		sum += int(d)
+	}
+	return sum
+}
+
+// stepReplies plays modelStep of the pulses over n sockets.
+func (m *modelLoad) stepReplies(at time.Duration, n int) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for i := range m.fills {
+		come := 0.0
+		if i < n {
+			come = m.pulse(at) * modelStep.Seconds() / float64(n)
+		}
+		m.fills[i] = max(m.fills[i]+come-socketRate*modelStep.Seconds(), 0)
+		if over := m.fills[i] - modelBuffer; over > 0 {
+			m.drops[i] += over
+			m.fills[i] = modelBuffer
+		}
+	}
 }
 
 const modelStep = time.Millisecond
@@ -214,6 +346,9 @@ func (m *modelLoad) step(e *Engine, at time.Duration) {
 		sent = min(most, m.backlog)
 		m.backlog = min(m.backlog-sent, float64(m.active))
 		waiting = m.backlog
+	}
+	if m.pulse != nil {
+		m.stepReplies(at, e.Sockets())
 	}
 	if m.wait != nil {
 		waiting += m.wait(at)
@@ -252,10 +387,36 @@ func TestPolicyLoads(t *testing.T) {
 			return 25_000
 		}
 	}
+	// chance makes the policy grow once, in the first second.
+	chance := func(at time.Duration) float64 {
+		if at < 700*time.Millisecond {
+			return 12
+		}
+		return 0
+	}
+	// pulses have 250k replies a second for so long, every 2.1 s: not a multiple of
+	// governorTick, so that the looks do not always miss them.
+	pulses := func(d time.Duration) func(time.Duration) float64 {
+		return func(at time.Duration) float64 {
+			if at%(2100*time.Millisecond) < d {
+				return 250_000
+			}
+			return 0
+		}
+	}
+	after := func(start time.Duration, f func(time.Duration) float64) func(time.Duration) float64 {
+		return func(at time.Duration) float64 {
+			if at < start {
+				return 0
+			}
+			return f(at)
+		}
+	}
 	type result struct {
 		sockets  int   // at the end
 		most     int   // the most there were
 		warnings int64 // about sockets that cannot be opened
+		dropped  int
 	}
 	tests := []struct {
 		description string
@@ -266,25 +427,32 @@ func TestPolicyLoads(t *testing.T) {
 		changes     int           // at most
 		expected    result
 	}{
-		{"positive: closed loop, 1,000 targets", modelLoad{active: 1000, closed: true}, false, 20 * second, 0, 2, result{4, 4, 0}},
-		{"positive: S1, a burst from 30 to 60 s", modelLoad{active: 1000, wait: bunches, offers: burst(func(at time.Duration) bool { return at >= 30*second && at < 60*second })}, false, 90 * second, 30 * second, 6, result{1, 4, 0}},
-		{"negative: 25k a second in bunches for 5 minutes", modelLoad{active: 1000, wait: bunches, offers: steady(25_000)}, false, 5 * time.Minute, 0, 4, result{1, 0, 0}},
-		{"negative: one target, closed loop", modelLoad{active: 1, closed: true}, false, 30 * second, 0, 0, result{1, 1, 0}},
-		{"boundary: 105k a second, just below one socket", modelLoad{active: 1000, offers: steady(105_000)}, false, 5 * time.Minute, 0, 4, result{1, 0, 0}},
-		{"corner: S2, a burst every other 10 s", modelLoad{active: 1000, wait: bunches, offers: burst(func(at time.Duration) bool { return at/(10*second)%2 == 1 })}, false, 90 * second, 10 * second, 18, result{0, 4, 0}},
-		{"corner: no socket can be opened", modelLoad{active: 1000, closed: true}, true, 150 * second, 0, 0, result{1, 1, 3}},
+		{"positive: closed loop, 1,000 targets", modelLoad{active: 1000, closed: true}, false, 20 * second, 0, 2, result{4, 4, 0, 0}},
+		{"positive: S1, a burst from 30 to 60 s", modelLoad{active: 1000, wait: bunches, offers: burst(func(at time.Duration) bool { return at >= 30*second && at < 60*second })}, false, 90 * second, 30 * second, 6, result{1, 4, 0, 0}},
+		{"negative: 25k a second in bunches for 5 minutes", modelLoad{active: 1000, wait: bunches, offers: steady(25_000)}, false, 5 * time.Minute, 0, 4, result{1, 0, 0, 0}},
+		{"negative: one target, closed loop", modelLoad{active: 1, closed: true}, false, 30 * second, 0, 0, result{1, 1, 0, 0}},
+		{"boundary: 105k a second, just below one socket", modelLoad{active: 1000, offers: steady(105_000)}, false, 5 * time.Minute, 0, 4, result{1, 0, 0, 0}},
+		{"corner: S2, a burst every other 10 s", modelLoad{active: 1000, wait: bunches, offers: burst(func(at time.Duration) bool { return at/(10*second)%2 == 1 })}, false, 90 * second, 10 * second, 18, result{0, 4, 0, 0}},
+		{"corner: no socket can be opened", modelLoad{active: 1000, closed: true}, true, 150 * second, 0, 0, result{1, 1, 3, 0}},
 		{"corner: a burst after a minute without Pings", modelLoad{active: 1000, offers: func(at time.Duration) float64 {
 			if at < time.Minute {
 				return 0
 			}
 			return 400_000
-		}}, false, 70 * second, time.Minute, 2, result{4, 4, 0}},
+		}}, false, 70 * second, time.Minute, 2, result{4, 4, 0, 0}},
+		{"positive: H0, 2 sockets by chance, and pulses that overflow 1 but not 2", modelLoad{active: 1000, wait: chance, offers: steady(100_000), pulse: after(2*second, pulses(100*time.Millisecond))}, false, 10 * time.Minute, 0, 1, result{2, 2, 0, 0}},
+		{"positive: the pulses begin when 1 socket is in use again", modelLoad{active: 1000, wait: chance, offers: steady(100_000), pulse: after(35*second, pulses(100*time.Millisecond))}, false, 10 * time.Minute, 0, 3, result{2, 2, 0, 0}},
+		{"negative: the pulses are small enough for 1 socket", modelLoad{active: 1000, wait: chance, offers: steady(100_000), pulse: pulses(5 * time.Millisecond)}, false, 10 * time.Minute, 0, 2, result{1, 2, 0, 0}},
+		{"corner: each look at the buffers comes 30 ms late", modelLoad{active: 1000, wait: chance, offers: steady(100_000), pulse: after(35*second, pulses(100*time.Millisecond)), late: 30 * time.Millisecond}, false, 10 * time.Minute, 0, 3, result{2, 2, 0, 0}},
 	}
+	var load modelLoad
 	origListen, origConfigure := listenPacket, configure
 	t.Cleanup(func() { listenPacket, configure = origListen, origConfigure })
 	configure = func(*icmp.PacketConn, protocol, int, int, bool) error { return nil }
 	for _, tc := range tests {
 		t.Run(tc.description, func(t *testing.T) {
+			load.set(&tc.load)
+			fakeBuffers(t, func(_ protocol, i int) (bufferState, bool) { return load.buffer(i) })
 			defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(4))
 			synctest.Test(t, func(t *testing.T) {
 				listenPacket = func(string, string) (*icmp.PacketConn, error) {
@@ -308,7 +476,6 @@ func TestPolicyLoads(t *testing.T) {
 				tc.fail = fail
 				defer func() { _ = e.Close() }()
 				sockets, changes, most := e.Sockets(), 0, e.Sockets()
-				load := tc.load
 				for at := time.Duration(0); at < tc.took; at += modelStep {
 					load.step(e, at)
 					time.Sleep(modelStep)
@@ -332,7 +499,7 @@ func TestPolicyLoads(t *testing.T) {
 				if tc.expected.most == 0 {
 					most = 0
 				}
-				if got := (result{sockets, most, warnings.Load()}); got != tc.expected {
+				if got := (result{sockets, most, warnings.Load(), load.dropped()}); got != tc.expected {
 					t.Errorf("%+v, want %+v", got, tc.expected)
 				}
 			})
