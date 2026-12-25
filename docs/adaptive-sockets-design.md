@@ -218,8 +218,15 @@ Against the requirements:
 6. *Never lose a reply because the number changed:* **not met.** A trial of 1 socket in H0
    overflowed the receive buffer in two of three runs, and lost 0.17 and 0.30 % of the
    pings. With 1 fixed socket it was 0.12 to 0.57 %.
+   **Met since `02e2db4`:** the engine watches its receive buffers after a step down. In
+   H0, 11 of 12 trials lost replies before, and none of 6 after:
+   [results](experiments/shrink-loss.md).
 
-**Next, if it is worth it:** cut a trial short at the first dropped packet or standing
-queue, instead of waiting for two samples, which concerns 6; and let the standing queue
+An earlier version of this page advised to cut a trial short at the first dropped packet.
+That is too late: the buffer goes from empty to full within a second, and the first drop is
+already an overflow. So the engine goes back when a buffer is a quarter full.
+
+**Next, if it is worth it:** grow also when a receive buffer fills, as 2 sockets sometimes
+overflow in H0 in pulses that the standing queue does not see; and let the standing queue
 decide when to grow, with one climbing step after it, which concerns 1. Neither has been
 tried. Each needs a plan and runs of its own.
