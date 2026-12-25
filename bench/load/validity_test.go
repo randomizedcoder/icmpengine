@@ -76,3 +76,34 @@ func TestNetemValidity(t *testing.T) {
 		})
 	}
 }
+
+func TestClockValidity(t *testing.T) {
+	at := func(ppm float64) ClockCheck { return ClockCheck{Sampled: true, PPM: ppm} }
+	tests := []struct {
+		description       string
+		unsampled         bool // a run from before the clocks were sampled
+		noNetem           bool
+		engine, responder ClockCheck
+		expectedWhy       string // "" for valid
+	}{
+		{description: "positive: both within a few ppm", engine: at(0.1), responder: at(-6)},
+		{description: "boundary: exactly 500 ppm", engine: at(500), responder: at(-500)},
+		{description: "boundary: just over, slow", engine: at(0), responder: at(-501), expectedWhy: "clock of hp2 ran -501 ppm off"},
+		{description: "negative: the responder's clock 7 % fast", engine: at(0), responder: at(72000), expectedWhy: "clock of hp2 ran +72000 ppm off"},
+		{description: "negative: the engine's clock off", engine: at(900), responder: at(0), expectedWhy: "clock of engine host ran +900 ppm off"},
+		{description: "negative: the engine's clock off without netem", noNetem: true, engine: at(900), expectedWhy: "clock of engine host"},
+		{description: "negative: responder not sampled", engine: at(0), expectedWhy: "clock not measured: hp2"},
+		{description: "negative: engine not sampled", responder: at(0), expectedWhy: "clock not measured: engine host"},
+		{description: "corner: without netem the responder's clock times nothing", noNetem: true, engine: at(0), responder: at(72000)},
+		{description: "corner: results from before the clocks were sampled", unsampled: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.description, func(t *testing.T) {
+			valid, why := validate(Check{EngineSampled: true, Pings: 1, Netem: !tt.noNetem, Clocks: !tt.unsampled, EngineClock: tt.engine,
+				Responders: []RespCheck{{Host: "hp2", Sampled: true, Queue: QueueCheck{Sampled: true, Limit: 100}, Clock: tt.responder}}})
+			if valid != (tt.expectedWhy == "") || !strings.Contains(why, tt.expectedWhy) {
+				t.Errorf("valid %t (%q), expected reason %q", valid, why, tt.expectedWhy)
+			}
+		})
+	}
+}

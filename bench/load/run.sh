@@ -49,6 +49,7 @@ rm -f "$out/done"
   echo "KERNEL=$(on "$ENGINE" uname -r)"
   echo "TC_VERSION=\"$(on "${RESPONDERS%% *}" tc -V)\""
   echo "QDISC_SAMPLED=1"
+  echo "CLOCK_SAMPLED=1"
   cat "$build_env"
 } > "$out/params.env"
 
@@ -65,7 +66,10 @@ for h in $RESPONDERS; do
   else
     # shellcheck disable=SC2153  # NETEM comes from the row
     netem="$(netem_tc "$dev" "$DELAY_MS" "$JITTER_MS" "$LOSS_PCT" "$NETEM")"
-    [[ -z "$netem" ]] || on "$h" "$netem"
+    if [[ -n "$netem" ]]; then
+      netem_nft "$dev" | on "$h" "nft -f -"
+      on "$h" "sh -e" <<< "$netem"
+    fi
   fi
   on "$h" "systemd-run -q --unit=ieload-collect --collect \
     $REMOTE_DIR/bbcmp collect -ifaces $dev -ethtool \$(command -v ethtool) -tc \$(command -v tc) -out $REMOTE_DIR/collect.jsonl"

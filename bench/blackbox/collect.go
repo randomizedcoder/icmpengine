@@ -152,6 +152,18 @@ func parseMeminfo(r io.Reader, into Sample) error {
 
 const keyMemAvailable = "mem.available_bytes"
 
+// keyClockRate is how far the system clock's rate is set off, in parts per
+// million. netem times its delays by that clock, so a clock being steered hard
+// (by phc2sys, for one) makes them longer or shorter than asked for.
+const keyClockRate = "clock.rate_ppm"
+
+// ratePPM turns adjtimex's two rate settings into one: the length of a tick,
+// 10,000 us at the normal rate, and a frequency offset in ppm with 16
+// fractional bits.
+func ratePPM(tick, freq int64) float64 {
+	return float64(tick-10000)*100 + float64(freq)/65536
+}
+
 // parseICMPSockets reads /proc/net/icmp or /proc/net/icmp6: one line per ping
 // socket, after a header. It stores, under prefix, the sum of the "drops"
 // column (the last; datagrams the socket's receive queue had no room for)
@@ -371,6 +383,11 @@ func (c *Collector) Sample(ctx context.Context) (Sample, error) {
 	withFile("net/icmp", func(r io.Reader) error { return parseICMPSockets(r, "icmp", s) })
 	withFile("net/icmp6", func(r io.Reader) error { return parseICMPSockets(r, "icmp6", s) })
 	withFile("stat", func(r io.Reader) error { return parseCPUSoftirq(r, s) })
+	if ppm, ok, err := clockRate(); err != nil {
+		note(fmt.Errorf("adjtimex: %w", err))
+	} else if ok {
+		s[keyClockRate] = ppm
+	}
 	for _, iface := range c.Ifaces {
 		note(c.sampleNIC(ctx, iface, s))
 		if c.Tc != "" {

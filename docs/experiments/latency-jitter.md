@@ -37,8 +37,11 @@ None to the engine. What changes is the load on its tracker, the expiry backend
 - hp1 runs the engine. hp2 and hp3 answer, each over its own 25 GbE link, and
   each takes half of the targets in every row. That halves the load on each
   netem queue.
-- netem sits on the responders' egress, so it delays the replies only. The
-  engine sees the same RTT as if both directions were delayed.
+- netem sits on the responders' egress, and only echo replies go through it. The
+  engine sees the same RTT as if both directions were delayed. PTP, which sets
+  the responders' clocks over the same links, must not be delayed: netem times
+  its delays by those clocks ([why](../engine-load.md#valid-runs)). A run in
+  which a clock is more than 500 ppm off is invalid (`clock_ppm_max`).
 - Jitter is one standard deviation of a normal distribution.
 
 #### No tail drops

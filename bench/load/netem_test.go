@@ -3,6 +3,7 @@ package main
 import (
 	"fmt"
 	"os/exec"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -22,7 +23,8 @@ func lib(t *testing.T, snippet string) string {
 }
 
 func TestNetemCommand(t *testing.T) {
-	const tc = "tc qdisc replace dev eth0 root netem limit 100000 "
+	const tc = "tc qdisc replace dev eth0 root handle 1: prio bands 2 priomap 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0\n" +
+		"tc qdisc add dev eth0 parent 1:2 handle 20: netem limit 100000 "
 	tests := []struct {
 		description string
 		row         Row
@@ -54,5 +56,38 @@ func TestNetemCommand(t *testing.T) {
 func TestNetemLimitAgrees(t *testing.T) {
 	if got := lib(t, "unset NETEM_LIMIT; source ./lib.sh; echo $NETEM_LIMIT"); got != fmt.Sprint(netemLimit) {
 		t.Errorf("lib.sh has a limit of %s, matrix.go %d", got, netemLimit)
+	}
+}
+
+// Only echo replies may be delayed: everything else, PTP above all, has to
+// stay in band 1:1, which has no netem.
+func TestReplyRules(t *testing.T) {
+	fakeMix := "BIN=$(mktemp -d); trap 'rm -r $BIN' EXIT; printf '#!/bin/sh\nprintf \"0 20 3 0\\\\n1 50 0 2\\\\n\"\n' > $BIN/ieload; chmod +x $BIN/ieload; "
+	tests := []struct {
+		description string
+		snippet     string
+		expected    []string // the rules, in order
+	}{
+		{description: "positive: one netem, all echo replies to its band", snippet: "netem_nft eth0", expected: []string{
+			`oifname "eth0" icmp type echo-reply meta priority set 1:2`,
+			`oifname "eth0" icmpv6 type echo-reply meta priority set 1:2`,
+		}},
+		{description: "positive: a mix, by the source address", snippet: fakeMix + "mix_nft any eth0", expected: []string{
+			`oifname "eth0" icmp type echo-reply meta priority set ip saddr & 0.0.0.7 map { 0.0.0.0 : 1:2, 0.0.0.1 : 1:3 }`,
+			`oifname "eth0" icmpv6 type echo-reply meta priority set ip6 saddr & ::7 map { ::0 : 1:2, ::1 : 1:3 }`,
+		}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.description, func(t *testing.T) {
+			var got []string
+			for line := range strings.Lines(lib(t, tt.snippet)) {
+				if strings.Contains(line, "priority set") {
+					got = append(got, strings.TrimSpace(line))
+				}
+			}
+			if !slices.Equal(got, tt.expected) {
+				t.Errorf("got\n%s\nwant\n%s", strings.Join(got, "\n"), strings.Join(tt.expected, "\n"))
+			}
+		})
 	}
 }

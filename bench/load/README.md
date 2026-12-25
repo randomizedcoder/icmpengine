@@ -119,6 +119,7 @@ In `OVERRIDE`, any value `ieload matrix -row ID` prints, and:
 | success % | `live_success_pct` | of targets that answer |
 | late | `late` | replies that arrived after their timeout |
 | | `netem_qlen_max`, `netem_drops` | the fullest netem queue, in packets, and what netem dropped, loss that was asked for included |
+| | `clock_ppm_max` | the furthest any host's system clock was off its normal rate, in ppm |
 
 - The delays are upper bounds of buckets that double, so 512 means 256–512 µs.
 - Only valid runs count. `runs (valid)` shows them, and `reason` in the CSV says
@@ -126,6 +127,10 @@ In `OVERRIDE`, any value `ieload matrix -row ID` prints, and:
   engine. Repeat it.
 - A netem queue holds 100,000 packets (`NETEM_LIMIT`). A run in which one gets to
   90 % of that, or drops a reply that the row did not ask it to, is not valid.
+- netem times its delays by the responder's system clock, which PTP sets over the
+  same links. A run with a clock more than 500 ppm off is not valid. Look at
+  `journalctl -u 'phc2sys*'` on that host, wait until its offset is back to well
+  under a microsecond, and repeat the run.
 - With 2 runs a row, take differences under about 2 % as noise. An experiment
   compares variants run in turns; a comparison with another day's is weaker.
 

@@ -162,6 +162,21 @@ func queueCheck(samples []Sample) QueueCheck {
 	return c
 }
 
+// clockCheck reads the clock rates sampled within [t0, t1].
+func clockCheck(samples []Sample, t0, t1 float64) ClockCheck {
+	var c ClockCheck
+	for _, s := range samples {
+		ppm, ok := s["clock.rate_ppm"]
+		if !ok || s["t"] < t0 || s["t"] > t1 {
+			continue
+		}
+		if !c.Sampled || math.Abs(ppm) > math.Abs(c.PPM) {
+			c = ClockCheck{Sampled: true, PPM: ppm}
+		}
+	}
+	return c
+}
+
 // netemOf says whether a run's settings ask for netem on the replies, and for
 // it to lose some.
 func netemOf(params map[string]string) (netem, loss bool) {
@@ -235,6 +250,14 @@ func loadRun(dir string) (RunResult, error) {
 	netem, loss := netemOf(r.Params)
 	// Runs from before the queues were sampled say nothing about them.
 	check.Netem, check.Loss = netem && r.Params["QDISC_SAMPLED"] == "1", loss
+	check.Clocks = r.Params["CLOCK_SAMPLED"] == "1"
+	noteClock := func(c ClockCheck) ClockCheck {
+		if c.Sampled {
+			v["clock_ppm_max"] = max(v["clock_ppm_max"], math.Abs(c.PPM))
+		}
+		return c
+	}
+	check.EngineClock = noteClock(clockCheck(eng, t0, t1))
 	if check.EngineSampled && s.SentPerS > 0 {
 		v["cpu_us_per_packet"] = (user + sys) / s.SentPerS * 1e6
 		v["cpu_user_pct"] = 100 * user / (user + sys)
@@ -271,6 +294,7 @@ func loadRun(dir string) (RunResult, error) {
 			rc.OutEchoReps = deltaMatching(rs, first, last, func(k string) bool { return k == "Icmp.OutEchoReps" || k == "Icmp6OutEchoReplies" })
 			rc.NICDrops = deltaMatching(rs, first, last, nicDropKey)
 			rc.SoftirqMaxPct = softirqMaxPct(rs, t0, t1)
+			rc.Clock = noteClock(clockCheck(rs, t0, t1))
 			rc.Queue = queueCheck(rs)
 			if rc.Queue.Sampled {
 				v["netem_qlen_max"] = max(v["netem_qlen_max"], rc.Queue.Peak)
@@ -322,7 +346,7 @@ var csvParams = []string{"ROW", "RUN", "TARGETS", "COUNT", "INTERVAL_US", "PAYLO
 var csvValues = []string{
 	"kernel_out_per_s", "kernel_in_per_s", "cpu_us_per_packet", "cpu_cores", "cpu_user_pct", "gc_cpu_pct", "heap_mb_max", "goroutines_max",
 	"sched_p99_us_max", "sock_drops", "engine_nic_drops", "resp_softirq_max_pct",
-	"netem_qlen_max", "netem_drops", "below_floor_p50_us", "below_floor_max_us",
+	"netem_qlen_max", "netem_drops", "below_floor_p50_us", "below_floor_max_us", "clock_ppm_max",
 }
 
 func f2(v float64) string {

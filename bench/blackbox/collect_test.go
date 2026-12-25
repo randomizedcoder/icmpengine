@@ -7,6 +7,7 @@ import (
 	"maps"
 	"net/http"
 	"net/http/httptest"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -221,6 +222,41 @@ func TestCollectorSample(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestRatePPM(t *testing.T) {
+	tests := []struct {
+		description string
+		tick, freq  int64
+		expected    float64
+	}{
+		{description: "positive: fast by the frequency alone", tick: 10000, freq: 100 << 16, expected: 100},
+		{description: "positive: tick and frequency together, as phc2sys sets a large offset", tick: 10720, freq: -(50 << 16), expected: 71950},
+		{description: "negative: slow", tick: 9930, freq: 0, expected: -7000},
+		{description: "boundary: the normal rate", tick: 10000, freq: 0, expected: 0},
+		{description: "corner: a fraction of a ppm", tick: 10000, freq: -(1 << 15), expected: -0.5},
+	}
+	for _, tt := range tests {
+		t.Run(tt.description, func(t *testing.T) {
+			if got := ratePPM(tt.tick, tt.freq); got != tt.expected {
+				t.Errorf("got %g ppm, expected %g", got, tt.expected)
+			}
+		})
+	}
+}
+
+// The collector must store the clock's rate, or every run is invalid.
+func TestCollectorSamplesClock(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("adjtimex is Linux only")
+	}
+	s, err := (&Collector{Root: "testdata/proc"}).Sample(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := s[keyClockRate]; !ok {
+		t.Errorf("no %s in the sample", keyClockRate)
 	}
 }
 

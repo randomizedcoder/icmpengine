@@ -2,6 +2,7 @@ package main
 
 import (
 	"fmt"
+	"math"
 	"strings"
 )
 
@@ -15,6 +16,14 @@ type RespCheck struct {
 	NICDrops      float64 // rx_out_of_buffer + rx_discards_phy
 	SoftirqMaxPct float64 // busiest CPU's softirq share in the measured time
 	Queue         QueueCheck
+	Clock         ClockCheck
+}
+
+// ClockCheck is how far a host's system clock was from its normal rate in the
+// measured time.
+type ClockCheck struct {
+	Sampled bool
+	PPM     float64 // the furthest, with its sign, in parts per million
 }
 
 // QueueCheck is what a responder's netem queues did over the whole run.
@@ -37,7 +46,14 @@ type Check struct {
 	Responders    []RespCheck
 	Netem         bool // the row delays or drops replies, and its queues were to be sampled
 	Loss          bool // some of the netem drops are asked for
+	Clocks        bool // the hosts' clock rates were to be sampled
+	EngineClock   ClockCheck
 }
+
+// maxClockPPM is the clock rate error above which a run's times are not to be
+// trusted. ntpd and chrony stay below it; at 500 ppm a delay of 200 ms is
+// 0.1 ms off.
+const maxClockPPM = 500
 
 // maxSoftirqPct is the softirq share of one responder CPU above which the
 // responder, not the engine, may be the limit.
@@ -56,6 +72,7 @@ func validate(c Check) (bool, string) {
 		// row's Pings are too long for the run.
 		why = append(why, "no Ping finished in the measured time")
 	}
+	why = append(why, clockFaults(c, c.EngineClock, "engine host")...) // it times the RTTs
 	for _, r := range c.Responders {
 		switch {
 		case !r.Sampled:
@@ -71,8 +88,24 @@ func validate(c Check) (bool, string) {
 			why = append(why, fmt.Sprintf("responder CPU %s: softirq %.0f %% on one CPU", r.Host, r.SoftirqMaxPct))
 		}
 		why = append(why, queueFaults(c, r)...)
+		if c.Netem { // netem times the delays by the responder's clock
+			why = append(why, clockFaults(c, r.Clock, r.Host)...)
+		}
 	}
 	return len(why) == 0, strings.Join(why, "; ")
+}
+
+// clockFaults says whether a host's clock ran too fast or too slow.
+func clockFaults(c Check, clock ClockCheck, host string) []string {
+	switch {
+	case !c.Clocks:
+		return nil
+	case !clock.Sampled:
+		return []string{"clock not measured: " + host}
+	case math.Abs(clock.PPM) > maxClockPPM:
+		return []string{fmt.Sprintf("clock of %s ran %+.0f ppm off", host, clock.PPM)}
+	}
+	return nil
 }
 
 // queueFaults says whether a responder's netem queue dropped replies that the

@@ -12,7 +12,8 @@ two equal runs?
 None to the engine: it runs the `shards` build (`a8dc8f9`) with 4 sockets and
 the default backend, `dary`. New in the harness, and tried here for the first
 time: several timeouts in one run (`-timeouts`), the H rows, `distribution
-normal` on a single delay, and the netem queues sampled once a second.
+normal` on a single delay, and the netem queues and clock rates sampled once a
+second.
 
 ## Run it
 
@@ -37,7 +38,7 @@ Written before the run. The long experiment starts only if all four hold:
 2. **H2-40:** the RTT's standard deviation is 40 ms ± 10 %, taken as
    (p90 − p50) / 1.2816.
 3. **H6:** no queue at 90,000 packets or more, and no responder CPU above 80 %
-   softirq. netem as the root qdisc has one lock for all six transmit queues, so
+   softirq. The root qdisc has one lock for all six transmit queues, so
    the responder could become the limit.
 4. **H3, three times:** the spread of CPU per packet between equal runs. A
    difference between backends below that spread will be reported as no

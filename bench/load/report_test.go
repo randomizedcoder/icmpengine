@@ -6,6 +6,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -267,6 +268,29 @@ func TestQueueCheck(t *testing.T) {
 	}
 }
 
+func TestClockCheck(t *testing.T) {
+	s := func(t, ppm float64) Sample { return Sample{"t": t, "clock.rate_ppm": ppm} }
+	tests := []struct {
+		description string
+		samples     []Sample
+		expected    ClockCheck
+	}{
+		{description: "positive: the furthest keeps its sign", samples: []Sample{s(10, 5), s(11, -900), s(12, 300)}, expected: ClockCheck{Sampled: true, PPM: -900}},
+		{description: "boundary: both ends of the window count", samples: []Sample{s(10, 7), s(20, 8)}, expected: ClockCheck{Sampled: true, PPM: 8}},
+		{description: "boundary: a rate of 0 is still sampled", samples: []Sample{s(15, 0)}, expected: ClockCheck{Sampled: true}},
+		{description: "negative: only outside the window", samples: []Sample{s(9.9, 900), s(20.1, 900)}},
+		{description: "negative: samples without the key", samples: []Sample{{"t": 15}}},
+		{description: "corner: no samples"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.description, func(t *testing.T) {
+			if got := clockCheck(tt.samples, 10, 20); got != tt.expected {
+				t.Errorf("got %+v, expected %+v", got, tt.expected)
+			}
+		})
+	}
+}
+
 func TestNetemOf(t *testing.T) {
 	tests := []struct {
 		description                 string
@@ -299,6 +323,7 @@ func TestLoadRunQueues(t *testing.T) {
 		params        string
 		qlen, drops   float64
 		noQueue       bool
+		clock         []float64 // clock rates of the engine host and the responder, if sampled
 		expectedValid bool
 		expectedWhy   string
 		expectedCSV   string
@@ -308,18 +333,25 @@ func TestLoadRunQueues(t *testing.T) {
 		{description: "negative: the queue was to be sampled and was not", params: sampled, noQueue: true, expectedWhy: "not measured: hp2"},
 		{description: "corner: results from before the queues were sampled", params: "DELAY_MS=200\n", noQueue: true, expectedValid: true},
 		{description: "corner: an override took the netem away", params: sampled + "DELAY_MS=0\n", noQueue: true, expectedValid: true},
+		{description: "positive: clocks steady", params: sampled + "CLOCK_SAMPLED=1\n", clock: []float64{1, -6}, expectedValid: true, expectedCSV: ",6.00,"},
+		{description: "negative: the responder's clock 5 % slow", params: sampled + "CLOCK_SAMPLED=1\n", clock: []float64{1, -50000}, expectedWhy: "clock of hp2 ran -50000 ppm", expectedCSV: ",50000.00,"},
+		{description: "negative: the clocks were to be sampled and were not", params: sampled + "CLOCK_SAMPLED=1\n", expectedWhy: "clock not measured: engine host; clock not measured: hp2"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.description, func(t *testing.T) {
 			root := t.TempDir()
 			dir := filepath.Join(root, "H1-200", "1")
-			resp := []Sample{{"t": 90}, {"t": 170}}
+			resp := []Sample{{"t": 90}, {"t": 130}, {"t": 170}}
 			if !tt.noQueue {
 				for _, s := range resp {
 					s["qdisc.eth0.8001.qlen"], s["qdisc.eth0.8001.limit"], s["qdisc.eth0.8001.drops"] = tt.qlen, 100000, tt.drops
 				}
 			}
 			engine := []Sample{{"t": 99, "proc.utime_s": 1, "proc.stime_s": 1}, {"t": 161, "proc.utime_s": 2, "proc.stime_s": 2}}
+			if tt.clock != nil {
+				engine = slices.Insert(engine, 1, Sample{"t": 130, "clock.rate_ppm": tt.clock[0]})
+				resp[1]["clock.rate_ppm"] = tt.clock[1]
+			}
 			writeRun(t, dir, resp, engine, Summary{WarmEndUnix: 100, MeasEndUnix: 160, SentPerS: 1, Live: Counts{Pings: 1}})
 			f, err := os.OpenFile(filepath.Join(dir, "params.env"), os.O_APPEND|os.O_WRONLY, 0)
 			if err != nil {

@@ -89,7 +89,7 @@ responder had 2 CPUs for its tasks; interrupts are not isolated.
 | `ieload run` | one engine, one goroutine per target, each calling `Ping` until the end of the measured time; `/metrics` and `/debug/pprof` on port 9116 |
 | `ieload matrix` | the test matrix (`matrix.go` is the single source; also the mixes and the 2 s limit per Ping) |
 | `ieload report` | run directories → CSV and a Markdown table of medians |
-| `bbcmp collect` (from `bench/blackbox`) | once a second: process CPU, `/metrics`, ICMP and IP counters, ping socket drops and queue (`/proc/net/icmp`, `icmp6`), softirq time per CPU, NIC counters from `ethtool -S`, and the length, limit and drops of each netem queue on the responders |
+| `bbcmp collect` (from `bench/blackbox`) | once a second: process CPU, `/metrics`, ICMP and IP counters, ping socket drops and queue (`/proc/net/icmp`, `icmp6`), softirq time per CPU, NIC counters from `ethtool -S`, and the length, limit and drops of each netem queue on the responders, and how far the system clock's rate is set off (`adjtimex`) |
 | `experiment.sh`, `experiments/*.conf` | a comparison of variants: every pass and report of [an experiment](./experiments/README.md) |
 | `build.sh`, `setup.sh`, `kexec.sh`, `run.sh`, `pass.sh`, `teardown.sh` | as in `bench/blackbox`; `teardown.sh` fails if a host is not left as it was found |
 
@@ -142,7 +142,21 @@ not the engine was the limit:
 - a responder CPU spent more than 80 % in softirq in the measured time;
 - a netem queue got to 90 % of its limit, or dropped a reply in a row without
   configured loss (netem counts loss and tail drops together);
-- the engine host, a responder or a row's netem queues were not sampled.
+- the system clock of the engine host, or in a row with netem that of a
+  responder, was set more than 500 ppm off its normal rate: the first times the
+  RTTs, the second netem's delays;
+- the engine host, a responder, a row's netem queues or a clock was not sampled.
+
+Runs from before the queues or clocks were sampled are not judged by them.
+
+**Only echo replies go through netem.** The test links also carry the PTP
+messages that set the responders' clocks, and netem times its delays by those
+clocks. Up to `fa743d8` a row with one delay had netem as the root qdisc. That
+delayed PTP too: phc2sys steered the clocks by up to 7 %, the delays went wrong
+with them, and up to half of the RTTs came out "impossible". Now an nft rule
+sends echo replies to a band with netem, and everything else takes a band
+without. The mixes always worked that way, so no result in the
+[experiments](experiments/README.md) up to 2026-12-24 is affected.
 
 Drops on hp1 itself (socket queue, NIC) are results, not faults of the test
 bed: they are not an input to the check at all.
