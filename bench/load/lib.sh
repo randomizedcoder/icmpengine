@@ -42,7 +42,36 @@ on() {
   ssh -o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=15 "root@$host" "$@"
 }
 
+# harness_commit: the last commit that changed the Go code of ieload or bbcmp,
+# with -dirty if it has changed since.
+harness_commit() {
+  local paths=(':(glob)*.go' ':(glob)go.*' ':(glob)../blackbox/*.go' ../blackbox/go.mod) dirty=""
+  [[ -z "$(git -C "$HERE" status --porcelain -- "${paths[@]}")" ]] || dirty="-dirty"
+  echo "$(git -C "$HERE" log -1 --format=%h -- "${paths[@]}")$dirty"
+}
+
+# Packets a netem queue holds: far more than are ever in one, so that it never
+# drops at the tail. netemLimit in matrix.go is the same number.
 NETEM_LIMIT="${NETEM_LIMIT:-100000}"
+
+# netem_args DELAY_MS JITTER_MS LOSS_PCT [MORE]: the options of one netem.
+# Jitter is one standard deviation of a normal distribution; without
+# "distribution" netem would take it as the half-width of a uniform one.
+netem_args() {
+  local args="limit $NETEM_LIMIT"
+  (( $1 > 0 ))     && args+=" delay ${1}ms"
+  (( $2 > 0 ))     && args+=" ${2}ms distribution normal"
+  [[ "$3" != 0 ]]  && args+=" loss ${3}%"
+  [[ -n "${4:-}" ]] && args+=" $4"
+  echo "$args"
+}
+
+# netem_tc IF DELAY_MS JITTER_MS LOSS_PCT [MORE]: the command that puts one
+# netem on an interface, or nothing if there is nothing for it to do.
+netem_tc() {
+  local dev="$1"; shift
+  [[ "$1" == 0 && "$3" == 0 && -z "${4:-}" ]] || echo "tc qdisc replace dev $dev root netem $(netem_args "$@")"
+}
 
 # mix_nft MIX IF: nft rules that sort echo replies into bands by the last
 # three bits of their source address. Feed them to "nft -f -".
@@ -69,14 +98,10 @@ NFT
 # mix_tc MIX IF: a prio qdisc with one netem per band. Band 1:1 has no netem
 # and takes everything else (ARP, neighbour discovery).
 mix_tc() {
-  local mix="$1" dev="$2" band delay jitter loss opts
+  local mix="$1" dev="$2" band delay jitter loss
   echo "tc qdisc replace dev $dev root handle 1: prio bands 9 priomap 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0"
   while read -r band delay jitter loss; do
-    opts="limit $NETEM_LIMIT"
-    (( delay > 0 ))       && opts+=" delay ${delay}ms"
-    (( jitter > 0 ))      && opts+=" ${jitter}ms distribution normal"
-    [[ "$loss" != 0 ]]    && opts+=" loss ${loss}%"
-    echo "tc qdisc add dev $dev parent 1:$((band + 2)) handle $((band + 2))0: netem $opts"
+    echo "tc qdisc add dev $dev parent 1:$((band + 2)) handle $((band + 2))0: netem $(netem_args "$delay" "$jitter" "$loss")"
   done < <("$BIN/ieload" matrix -mix "$mix")
 }
 

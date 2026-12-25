@@ -18,6 +18,7 @@ import (
 	"os"
 	"os/signal"
 	"runtime"
+	"slices"
 	"strings"
 	"syscall"
 	"time"
@@ -91,6 +92,7 @@ func cmdRun(ctx context.Context, args []string) error {
 		count     = fs.Int("count", 1000, "echo requests per Ping call")
 		interval  = fs.Duration("interval", 0, "interval between echo requests to one target; 0 for a closed loop")
 		timeout   = fs.Duration("timeout", 100*time.Millisecond, "timeout per echo request")
+		timeouts  = fs.String("timeouts", "", "comma-separated timeouts instead of -timeout: each Ping takes one at random, the same ones in every run")
 		payload   = fs.Int("payload", icmpengine.DefaultPayloadSize, "ICMP payload bytes")
 		warmup    = fs.Duration("warmup", 10*time.Second, "time before measuring starts")
 		measure   = fs.Duration("measure", 60*time.Second, "measured time")
@@ -115,6 +117,12 @@ func cmdRun(ctx context.Context, args []string) error {
 	livePrefixes, err := parsePrefixes(*live)
 	if err != nil {
 		return err
+	}
+	each := []time.Duration{*timeout}
+	if *timeouts != "" {
+		if each, err = parseTimeouts(*timeouts); err != nil {
+			return err
+		}
 	}
 	var deadPrefix netip.Prefix
 	if *dead != "" {
@@ -165,7 +173,7 @@ func cmdRun(ctx context.Context, args []string) error {
 	ktsOpts = append(append(ktsOpts, batchOpts...), sockOpts...)
 	eng, err := icmpengine.New(append([]icmpengine.Option{
 		icmpengine.WithLogger(logger),
-		icmpengine.WithTimeout(*timeout),
+		icmpengine.WithTimeout(slices.Max(each)),
 		icmpengine.WithReceivers(*receivers, *receivers),
 		icmpengine.WithExpiryBackend(b),
 		icmpengine.WithIPv4(has4),
@@ -193,7 +201,7 @@ func cmdRun(ctx context.Context, args []string) error {
 	}
 
 	cfg := RunConfig{
-		Targets: targets, Count: *count, Interval: *interval, Timeout: *timeout, Payload: *payload,
+		Targets: targets, Count: *count, Interval: *interval, Timeouts: each, Payload: *payload,
 		Warmup: *warmup, Measure: *measure, Floors: floors, CloseAfter: *closeAt, Close: eng.Close,
 	}
 	sum, runErr := Run(ctx, eng, cfg)

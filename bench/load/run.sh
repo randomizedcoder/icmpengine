@@ -9,8 +9,8 @@
 # params.env. OVERRIDE="KTS=false" times replies when read, not by the
 # kernel's receive timestamp; OVERRIDE="BATCH=1" reads one reply per system
 # call; OVERRIDE="SOCKETS=4" opens four sockets per address family, each with
-# RECEIVERS receivers; OVERRIDE="BUILD=old" uses the engine that
-# BUILD=old ./build.sh built.
+# RECEIVERS receivers; OVERRIDE="BACKEND=btree" uses that expiry backend;
+# OVERRIDE="BUILD=old" uses the engine that BUILD=old ./build.sh built.
 
 source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
 
@@ -22,14 +22,16 @@ ROW_ID="$1"; RUN="$2"; PROFILE=0
 WARMUP_S="${WARMUP_S:-10}"
 OUT_ROOT="${OUT_ROOT:-$HERE/results/$(date +%F)}"
 
-# Sets ROW, TARGETS, RESPONDERS, FAMILY, INTERVAL_US, COUNT, TIMEOUT_MS,
-# PAYLOAD, CPUS, RECEIVERS, BACKEND, DELAY_MS, JITTER_MS, LOSS_PCT, NETEM,
+# Sets ROW, TARGETS, RESPONDERS, FAMILY, INTERVAL_US, COUNT, TIMEOUT_MS or
+# TIMEOUTS, PAYLOAD, CPUS, RECEIVERS, BACKEND, DELAY_MS, JITTER_MS, LOSS_PCT, NETEM,
 # MIX, DEAD_PCT, SPECIAL, MEASURE_S, LIVE, DEAD.
 row_env="$("$BIN/ieload" matrix -row "$ROW_ID")"
 eval "$row_env"
 OVERRIDE="${OVERRIDE:-}"
 BUILD=""
 [[ -z "$OVERRIDE" ]] || eval "$OVERRIDE"
+# shellcheck disable=SC2153  # both come from the row
+[[ -z "$TIMEOUTS" || "$TIMEOUT_MS" == 0 ]] || die "both TIMEOUT_MS=$TIMEOUT_MS and TIMEOUTS=$TIMEOUTS; empty one"
 build_env="$BIN/build${BUILD:+-$BUILD}.env"
 [[ -f "$build_env" ]] || die "no build \"$BUILD\": run BUILD=$BUILD ENGINE_REF=... ./build.sh"
 
@@ -45,6 +47,8 @@ rm -f "$out/done"
   echo "WARMUP_S=$WARMUP_S"
   echo "ISOLATED=\"$(on "$ENGINE" cat /sys/devices/system/cpu/isolated)\""
   echo "KERNEL=$(on "$ENGINE" uname -r)"
+  echo "TC_VERSION=\"$(on "${RESPONDERS%% *}" tc -V)\""
+  echo "QDISC_SAMPLED=1"
   cat "$build_env"
 } > "$out/params.env"
 
@@ -58,16 +62,13 @@ for h in $RESPONDERS; do
   if [[ -n "$MIX" ]]; then
     mix_nft "$MIX" "$dev" | on "$h" "nft -f -"
     mix_tc "$MIX" "$dev" | on "$h" "sh -e"
-  elif (( DELAY_MS > 0 )) || [[ "$LOSS_PCT" != 0 || -n "$NETEM" ]]; then
-    netem="limit $NETEM_LIMIT"
-    (( DELAY_MS > 0 ))     && netem+=" delay ${DELAY_MS}ms"
-    (( JITTER_MS > 0 ))    && netem+=" ${JITTER_MS}ms"
-    [[ "$LOSS_PCT" != 0 ]] && netem+=" loss ${LOSS_PCT}%"
-    [[ -n "$NETEM" ]]      && netem+=" $NETEM"
-    on "$h" "tc qdisc replace dev $dev root netem $netem"
+  else
+    # shellcheck disable=SC2153  # NETEM comes from the row
+    netem="$(netem_tc "$dev" "$DELAY_MS" "$JITTER_MS" "$LOSS_PCT" "$NETEM")"
+    [[ -z "$netem" ]] || on "$h" "$netem"
   fi
   on "$h" "systemd-run -q --unit=ieload-collect --collect \
-    $REMOTE_DIR/bbcmp collect -ifaces $dev -ethtool \$(command -v ethtool) -out $REMOTE_DIR/collect.jsonl"
+    $REMOTE_DIR/bbcmp collect -ifaces $dev -ethtool \$(command -v ethtool) -tc \$(command -v tc) -out $REMOTE_DIR/collect.jsonl"
 done
 
 # The change to the test bed this row makes.
@@ -90,6 +91,8 @@ case "$SPECIAL" in
 esac
 
 # Engine.
+timeout="-timeout ${TIMEOUT_MS}ms"
+[[ -z "$TIMEOUTS" ]] || timeout="-timeouts $TIMEOUTS"
 prof_flags=""
 (( PROFILE )) && prof_flags="-mutex-fraction 100 -block-rate-ns 1000000"
 # shellcheck disable=SC2153  # LIVE and DEAD come from the row
@@ -97,7 +100,7 @@ on "$ENGINE" "
   rm -f $REMOTE_DIR/summary.json
   systemd-run -q --unit=ieload --collect -p LimitNOFILE=65536 -E GOMAXPROCS=$CPUS \
     $REMOTE_DIR/ieload${BUILD:+-$BUILD} run -live $LIVE -dead $DEAD -targets $TARGETS -dead-pct $DEAD_PCT -family $FAMILY \
-      -count $COUNT -interval ${INTERVAL_US}us -timeout ${TIMEOUT_MS}ms -payload $PAYLOAD \
+      -count $COUNT -interval ${INTERVAL_US}us $timeout -payload $PAYLOAD \
       -warmup ${WARMUP_S}s -measure ${MEASURE_S}s -receivers $RECEIVERS -backend $BACKEND ${KTS:+-kernel-timestamps=$KTS} ${BATCH:+-receive-batch $BATCH} ${SOCKETS:+-sockets $SOCKETS} \
       ${MIX:+-mix $MIX} -delay-ms $DELAY_MS -jitter-ms $JITTER_MS -listen 127.0.0.1:$METRICS_PORT $prof_flags ${extra[*]} \
       -linger 2s -summary $REMOTE_DIR/summary.json

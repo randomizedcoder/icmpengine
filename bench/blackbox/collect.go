@@ -255,6 +255,36 @@ func parseEthtool(r io.Reader, iface string, keep map[string]bool, into Sample) 
 	return nil
 }
 
+// parseQdiscs reads "tc -s -j qdisc show dev X" and stores, for every netem
+// queue, how many packets are in it, how many it holds, and how many it
+// dropped, as "qdisc.<iface>.<handle>.<name>". Without netem it stores
+// nothing.
+func parseQdiscs(r io.Reader, iface string, into Sample) error {
+	var qdiscs []struct {
+		Kind    string  `json:"kind"`
+		Handle  string  `json:"handle"`
+		Drops   float64 `json:"drops"`
+		Qlen    float64 `json:"qlen"`
+		Options struct {
+			Limit float64 `json:"limit"`
+		} `json:"options"`
+	}
+	if err := json.NewDecoder(r).Decode(&qdiscs); err != nil {
+		return fmt.Errorf("tc %s: %w", iface, err)
+	}
+	for _, q := range qdiscs {
+		if q.Kind != "netem" {
+			continue
+		}
+		if q.Options.Limit <= 0 {
+			return fmt.Errorf("tc %s: netem %s has no limit", iface, q.Handle)
+		}
+		key := "qdisc." + iface + "." + strings.TrimSuffix(q.Handle, ":") + "."
+		into[key+"qlen"], into[key+"limit"], into[key+"drops"] = q.Qlen, q.Options.Limit, q.Drops
+	}
+	return nil
+}
+
 // Guard stops a test that is about to run the host out of memory. A prober
 // that falls behind on raw sockets can fill the kernel with queued packets
 // faster than any limit on the process notices.
@@ -301,6 +331,7 @@ type Collector struct {
 	Guard      *Guard   // optional
 	Ifaces     []string // NICs whose ethtool -S counters are sampled
 	Ethtool    string   // ethtool binary; "ethtool" if empty
+	Tc         string   // tc binary, to sample the netem queues of Ifaces; empty for not
 	client     *http.Client
 }
 
@@ -342,6 +373,9 @@ func (c *Collector) Sample(ctx context.Context) (Sample, error) {
 	withFile("stat", func(r io.Reader) error { return parseCPUSoftirq(r, s) })
 	for _, iface := range c.Ifaces {
 		note(c.sampleNIC(ctx, iface, s))
+		if c.Tc != "" {
+			note(c.sampleQdiscs(ctx, iface, s))
+		}
 	}
 	if c.Pid > 0 {
 		pid := strconv.Itoa(c.Pid)
@@ -388,6 +422,17 @@ func (c *Collector) sampleNIC(ctx context.Context, iface string, into Sample) er
 		return fmt.Errorf("ethtool -S %s: %w", iface, err)
 	}
 	return parseEthtool(bytes.NewReader(out), iface, nicKeep, into)
+}
+
+// sampleQdiscs runs tc for one interface.
+func (c *Collector) sampleQdiscs(ctx context.Context, iface string, into Sample) error {
+	ctx, cancel := context.WithTimeout(ctx, 900*time.Millisecond)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, c.Tc, "-s", "-j", "qdisc", "show", "dev", iface).Output() // #nosec G204 -- the operator names the binary and interface
+	if err != nil {
+		return fmt.Errorf("tc qdisc show dev %s: %w", iface, err)
+	}
+	return parseQdiscs(bytes.NewReader(out), iface, into)
 }
 
 // Run writes one JSON sample per period to w until ctx is cancelled.

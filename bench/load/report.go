@@ -136,6 +136,43 @@ func softirqMaxPct(samples []Sample, t0, t1 float64) float64 {
 	return m
 }
 
+// queueCheck reads the netem queues in a responder's samples: the keys
+// "qdisc.<iface>.<handle>.qlen", ".limit" and ".drops". Every run makes new
+// queues, so the counters start at 0.
+func queueCheck(samples []Sample) QueueCheck {
+	var c QueueCheck
+	drops := map[string]float64{}
+	for _, s := range samples {
+		for k, qlen := range s {
+			queue, ok := strings.CutSuffix(k, ".qlen")
+			if !ok || !strings.HasPrefix(queue, "qdisc.") {
+				continue
+			}
+			limit := s[queue+".limit"]
+			if !c.Sampled || qlen*c.Limit > c.Peak*limit { // fuller than the fullest so far
+				c.Peak, c.Limit = qlen, limit
+			}
+			c.Sampled = true
+			drops[queue] = max(drops[queue], s[queue+".drops"])
+		}
+	}
+	for _, d := range drops {
+		c.Drops += d
+	}
+	return c
+}
+
+// netemOf says whether a run's settings ask for netem on the replies, and for
+// it to lose some.
+func netemOf(params map[string]string) (netem, loss bool) {
+	set := func(k string) bool { return params[k] != "" && params[k] != "0" }
+	if bands, ok := FindMix(params["MIX"]); ok {
+		return true, slices.ContainsFunc(bands, func(b Band) bool { return b.LossPct > 0 })
+	}
+	loss = set("LOSS_PCT") || strings.Contains(params["NETEM"], "loss")
+	return loss || set("DELAY_MS") || set("NETEM"), loss
+}
+
 // RunResult is one run directory, read and computed.
 type RunResult struct {
 	Dir     string
@@ -192,6 +229,9 @@ func loadRun(dir string) (RunResult, error) {
 	user, okU := rate(eng, t0, t1, "proc.utime_s")
 	sys, okS := rate(eng, t0, t1, "proc.stime_s")
 	check := Check{EngineSampled: okU && okS, Pings: s.Live.Pings + s.Dead.Pings}
+	netem, loss := netemOf(r.Params)
+	// Runs from before the queues were sampled say nothing about them.
+	check.Netem, check.Loss = netem && r.Params["QDISC_SAMPLED"] == "1", loss
 	if check.EngineSampled && s.SentPerS > 0 {
 		v["cpu_us_per_packet"] = (user + sys) / s.SentPerS * 1e6
 		v["cpu_user_pct"] = 100 * user / (user + sys)
@@ -228,6 +268,11 @@ func loadRun(dir string) (RunResult, error) {
 			rc.OutEchoReps = deltaMatching(rs, first, last, func(k string) bool { return k == "Icmp.OutEchoReps" || k == "Icmp6OutEchoReplies" })
 			rc.NICDrops = deltaMatching(rs, first, last, nicDropKey)
 			rc.SoftirqMaxPct = softirqMaxPct(rs, t0, t1)
+			rc.Queue = queueCheck(rs)
+			if rc.Queue.Sampled {
+				v["netem_qlen_max"] = max(v["netem_qlen_max"], rc.Queue.Peak)
+				v["netem_drops"] += rc.Queue.Drops
+			}
 		}
 		v["resp_softirq_max_pct"] = max(v["resp_softirq_max_pct"], rc.SoftirqMaxPct)
 		check.Responders = append(check.Responders, rc)
@@ -274,6 +319,7 @@ var csvParams = []string{"ROW", "RUN", "TARGETS", "COUNT", "INTERVAL_US", "PAYLO
 var csvValues = []string{
 	"kernel_out_per_s", "kernel_in_per_s", "cpu_us_per_packet", "cpu_cores", "cpu_user_pct", "gc_cpu_pct", "heap_mb_max", "goroutines_max",
 	"sched_p99_us_max", "sock_drops", "engine_nic_drops", "resp_softirq_max_pct",
+	"netem_qlen_max", "netem_drops",
 }
 
 func f2(v float64) string {
@@ -289,7 +335,7 @@ func WriteCSV(w io.Writer, runs []RunResult) {
 	for i := range head {
 		head[i] = strings.ToLower(head[i])
 	}
-	head = append(head, "offered_per_s", "sent_per_s", "ok_per_s", "live_success_pct", "rtt_p50_us", "rtt_p99_us", "rtt_p999_us",
+	head = append(head, "offered_per_s", "sent_per_s", "ok_per_s", "live_success_pct", "rtt_p50_us", "rtt_p90_us", "rtt_p99_us", "rtt_p999_us",
 		"impossible", "rejected", "late", "rd_p50_us", "rd_p99_us", "wd_p50_us", "wd_p99_us", "icmp_errors", "out_of_order", "ping_errors")
 	head = append(head, csvValues...)
 	head = append(head, "close_s", "valid", "reason", "icmpengine_commit")
@@ -300,7 +346,7 @@ func WriteCSV(w io.Writer, runs []RunResult) {
 		for _, p := range csvParams {
 			f = append(f, r.Params[p])
 		}
-		f = append(f, f2(s.Offered), f2(s.SentPerS), f2(s.OKPerS), f2(s.LiveSuccessPct), f2(s.RTT.P50), f2(s.RTT.P99), f2(s.RTT.P999),
+		f = append(f, f2(s.Offered), f2(s.SentPerS), f2(s.OKPerS), f2(s.LiveSuccessPct), f2(s.RTT.P50), f2(s.RTT.P90), f2(s.RTT.P99), f2(s.RTT.P999),
 			strconv.FormatUint(s.Live.Impossible+s.Dead.Impossible, 10), strconv.FormatUint(s.RejectedReplies, 10), strconv.FormatUint(s.LateReplies, 10),
 			f2(rdP50(s)), f2(rdP99(s)), f2(delayQ(s.WriteDelay, 50)), f2(delayQ(s.WriteDelay, 99)),
 			strconv.FormatUint(s.Live.ICMPErrors+s.Dead.ICMPErrors, 10), strconv.FormatUint(s.Live.OutOfOrder, 10),

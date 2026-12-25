@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -21,6 +22,8 @@ type Row struct {
 	IntervalUS int     // interval between echo requests to one target; 0 for a closed loop
 	Count      int     // echo requests per Ping call
 	TimeoutMS  int     // per echo request
+	TimeoutsMS []int   // instead of TimeoutMS: each Ping takes one of these at random
+	LateOK     bool    // replies may come after the shortest timeout: that is what the row tests
 	Payload    int     // ICMP payload bytes
 	CPUs       int     // GOMAXPROCS of ieload
 	Receivers  int     // receiver goroutines per family
@@ -49,6 +52,12 @@ const (
 	unreachV4   = "10.22.0.0/16"
 	perPrefix   = 65536 // addresses used per prefix
 	maxPingTime = 2 * time.Second
+
+	// netemLimit is the packets a netem queue holds: NETEM_LIMIT in lib.sh. A
+	// queue may fill to maxQueuePct of it; beyond that a run is not valid,
+	// as the next packets could be dropped at the tail.
+	netemLimit  = 100_000
+	maxQueuePct = 90
 
 	// perCoreRate and maxCores model the engine's closed-loop ceiling: on
 	// 2026-12-23, hp1 (8 CPUs, origin/main 84c8cfa) answered about 50k
@@ -165,6 +174,30 @@ func (r Row) DeadPrefix() string {
 	return deadV4
 }
 
+// timeouts are the timeouts a Ping can get, in milliseconds.
+func (r Row) timeouts() []int {
+	if len(r.TimeoutsMS) > 0 {
+		return r.TimeoutsMS
+	}
+	return []int{r.TimeoutMS}
+}
+
+// slowestDelay is the longest netem delay of the row, before jitter.
+func (r Row) slowestDelay() int {
+	slow := r.DelayMS
+	if bands, ok := FindMix(r.Mix); ok {
+		for _, b := range bands {
+			slow = max(slow, b.DelayMS)
+		}
+	}
+	return slow
+}
+
+// hasNetem says whether the replies go through a netem queue.
+func (r Row) hasNetem() bool {
+	return r.DelayMS > 0 || r.LossPct > 0 || r.Netem != "" || r.Mix != ""
+}
+
 // slowestRTT is an upper bound of the RTT of a live target.
 func (r Row) slowestRTT() time.Duration {
 	slow := time.Duration(r.DelayMS+2*r.JitterMS) * time.Millisecond
@@ -179,9 +212,12 @@ func (r Row) slowestRTT() time.Duration {
 // pingTime estimates how long one Ping call takes, for its slowest target:
 // a dead target waits out every timeout; a live one waits the interval or
 // the RTT, plus the timeout for each lost reply.
-func (r Row) pingTime() time.Duration {
+func (r Row) pingTime() time.Duration { return r.pingTimeOf(r.Count) }
+
+// pingTimeOf is pingTime for a Ping of count echo requests.
+func (r Row) pingTimeOf(count int) time.Duration {
 	interval := time.Duration(r.IntervalUS) * time.Microsecond
-	timeout := time.Duration(r.TimeoutMS) * time.Millisecond
+	timeout := time.Duration(slices.Max(r.timeouts())) * time.Millisecond
 	loss := r.LossPct
 	if bands, ok := FindMix(r.Mix); ok {
 		for _, b := range bands {
@@ -197,7 +233,7 @@ func (r Row) pingTime() time.Duration {
 		// turn behind all the others at the engine's ceiling.
 		perPacket = max(perPacket, time.Duration(r.Targets)*time.Second/time.Duration(ceiling(r.CPUs)))
 	}
-	return time.Duration(r.Count) * perPacket
+	return time.Duration(count) * perPacket
 }
 
 // ceiling is the closed-loop rate the engine is expected to reach on cpus
@@ -230,8 +266,19 @@ func (r Row) Validate() error {
 	if r.Count < 1 || r.Count > 65535 {
 		bad("count %d, want 1 to 65535", r.Count)
 	}
-	if r.IntervalUS < 0 || r.TimeoutMS < 1 || r.Payload < 0 || r.Payload > 65500 {
-		bad("interval %d us, timeout %d ms or payload %d out of range", r.IntervalUS, r.TimeoutMS, r.Payload)
+	if r.IntervalUS < 0 || slices.Min(r.timeouts()) < 1 || r.Payload < 0 || r.Payload > 65500 {
+		bad("interval %d us, timeouts %v ms or payload %d out of range", r.IntervalUS, r.timeouts(), r.Payload)
+	}
+	if r.TimeoutMS != 0 && len(r.TimeoutsMS) > 0 {
+		bad("both one timeout (%d ms) and several (%v)", r.TimeoutMS, r.TimeoutsMS)
+	}
+	if d := r.slowestDelay(); d > 0 && !r.LateOK && slices.Min(r.timeouts()) <= d {
+		bad("timeout %d ms is not above the delay, %d ms, and the row does not say it wants late replies", slices.Min(r.timeouts()), d)
+	}
+	if hosts := strings.Count(r.Responders, "+") + 1; r.hasNetem() && 100*r.Targets >= maxQueuePct*netemLimit*hosts {
+		// A target has one request out at a time, so its host's queue holds
+		// no more replies than targets (unless they are late or duplicated).
+		bad("%d targets per responder can fill its netem queue of %d", r.Targets/hosts, netemLimit)
 	}
 	if r.CPUs < 1 || r.Receivers < 1 || r.MeasureS < 10 {
 		bad("cpus %d, receivers %d, measure %d s: want 1, 1, 10 at least", r.CPUs, r.Receivers, r.MeasureS)
@@ -267,6 +314,11 @@ func (r Row) WriteEnv(w io.Writer) {
 	q := strconv.Quote
 	fmt.Fprintf(w, "ROW=%s\nTARGETS=%d\nRESPONDERS=%s\nFAMILY=%d\nINTERVAL_US=%d\nCOUNT=%d\nTIMEOUT_MS=%d\n",
 		q(r.ID), r.Targets, q(strings.ReplaceAll(r.Responders, "+", " ")), r.Family, r.IntervalUS, r.Count, r.TimeoutMS)
+	each := make([]string, len(r.TimeoutsMS))
+	for i, ms := range r.TimeoutsMS {
+		each[i] = strconv.Itoa(ms) + "ms"
+	}
+	fmt.Fprintf(w, "TIMEOUTS=%s\n", q(strings.Join(each, ",")))
 	fmt.Fprintf(w, "PAYLOAD=%d\nCPUS=%d\nRECEIVERS=%d\nBACKEND=%s\nDELAY_MS=%d\nJITTER_MS=%d\nLOSS_PCT=%g\n",
 		r.Payload, r.CPUs, r.Receivers, q(r.Backend), r.DelayMS, r.JitterMS, r.LossPct)
 	fmt.Fprintf(w, "NETEM=%s\nMIX=%s\nDEAD_PCT=%d\nSPECIAL=%s\nMEASURE_S=%d\nLIVE=%s\nDEAD=%s\n",
@@ -392,13 +444,17 @@ func Matrix() []Row {
 	// F1 and F2 are open loop, below the ceiling, so that only band 0 is late.
 	add(with(base("F1", "late replies, sequence numbers wrapping: 5 ms timeout, 1 in 8 targets 50 ms away, 50k a second",
 		"band 0 all timeouts; bands 1 to 7 all replies; no RTT above 5 ms; 0 impossible RTTs"),
-		func(r *Row) { r.Targets, r.Mix, r.TimeoutMS, r.IntervalUS, r.Count = 10000, "late", 5, 200000, 10 }))
+		func(r *Row) {
+			r.Targets, r.Mix, r.TimeoutMS, r.LateOK, r.IntervalUS, r.Count = 10000, "late", 5, true, 200000, 10
+		}))
 	add(with(base("F1-sat", "as F1, closed loop: past the ceiling, replies wait in the socket queue longer than the timeout",
 		"replies read after the timeout counted in LateReplies, not as successes; no RTT above 5 ms"),
-		func(r *Row) { r.Targets, r.Mix, r.TimeoutMS, r.Count = 10000, "late", 5, closedCount(10000, r.CPUs) }))
+		func(r *Row) {
+			r.Targets, r.Mix, r.TimeoutMS, r.LateOK, r.Count = 10000, "late", 5, true, closedCount(10000, r.CPUs)
+		}))
 	add(with(base("F2", "as F1 with payload 0, so no nonce", "as F1: late replies are not matched to newer requests"),
 		func(r *Row) {
-			r.Targets, r.Mix, r.TimeoutMS, r.IntervalUS, r.Count, r.Payload = 10000, "late", 5, 200000, 10, 0
+			r.Targets, r.Mix, r.TimeoutMS, r.LateOK, r.IntervalUS, r.Count, r.Payload = 10000, "late", 5, true, 200000, 10, 0
 		}))
 	add(with(base("F3", "1 % of replies duplicated", "successes never above requests sent"),
 		func(r *Row) { r.Netem = "duplicate 1%" }))
@@ -420,6 +476,45 @@ func Matrix() []Row {
 		"flat heap, goroutines and descriptors; 0 impossible RTTs"),
 		func(r *Row) {
 			r.Targets, r.Responders, r.Mix, r.IntervalUS, r.TimeoutMS, r.Count, r.MeasureS = 100000, "hp2+hp3", "internet", 500000, 500, 3, 3600
+		}))
+
+	// H: tens of thousands of requests in flight, with replies out of order.
+	// Three separate knobs for the tracker of outstanding requests: delay ×
+	// rate is how many it holds, jitter takes them out in another order than
+	// they expire, and mixed timeouts put them in out of order too. Open loop
+	// at 100k a second, below the ceiling, so that CPU per packet compares.
+	// Jitter stops at 40 ms: four standard deviations must stay above 0 for
+	// the RTT floor to mean anything.
+	mixed := []int{500, 1000, 2000, 5000, 10000}
+	h := func(id, description, expected string, f func(*Row)) {
+		add(with(base(id, description, expected), func(r *Row) {
+			r.Targets, r.Responders, r.IntervalUS, r.TimeoutMS = 50000, "hp2+hp3", 500000, 1000
+			f(r)
+			r.Count = min(4, int(maxPingTime/r.pingTimeOf(1)))
+		}))
+	}
+	h("H0", "100k a second, 50k targets over hp2 and hp3, no delay", "the control: few in flight",
+		func(*Row) {})
+	for _, ms := range []int{50, 200} {
+		h(fmt.Sprintf("H1-%d", ms), fmt.Sprintf("as H0, replies %d ms late", ms),
+			fmt.Sprintf("about %d in flight; CPU per packet less than 10 %% above H0", ms*100),
+			func(r *Row) { r.DelayMS = ms })
+	}
+	for _, ms := range []int{20, 40} {
+		h(fmt.Sprintf("H2-%d", ms), fmt.Sprintf("as H1-200, with %d ms of jitter", ms),
+			"about 20000 in flight, answered out of order; CPU per packet as H1-200",
+			func(r *Row) { r.DelayMS, r.JitterMS = 200, ms })
+	}
+	h("H3", "as H2-40, timeout 0.5, 1, 2, 5 or 10 s at random", "requests go into the tracker out of order too; btree loses more than dary",
+		func(r *Row) { r.DelayMS, r.JitterMS, r.TimeoutMS, r.TimeoutsMS = 200, 40, 0, mixed })
+	h("H4", "as H2-40 with a timeout of 200 ms", "half the replies late: 50 % success, no RTT above 200 ms, none impossible",
+		func(r *Row) { r.DelayMS, r.JitterMS, r.TimeoutMS, r.LateOK = 200, 40, 200, true })
+	h("H5", "as H0 with the internet mix, timeout 0.5, 1 or 2 s at random", "98 % success; RTT right in every band",
+		func(r *Row) { r.Mix, r.TimeoutMS, r.TimeoutsMS = "internet", 0, []int{500, 1000, 2000} })
+	add(with(base("H6", "as H3 in a closed loop with 60k targets", "the ceiling with up to 60000 in flight"),
+		func(r *Row) {
+			r.Targets, r.Responders, r.DelayMS, r.JitterMS, r.TimeoutMS, r.TimeoutsMS = 60000, "hp2+hp3", 200, 40, 0, mixed
+			r.Count = closedCount(60000, r.CPUs)
 		}))
 	return rows
 }

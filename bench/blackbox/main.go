@@ -124,6 +124,7 @@ func cmdCollect(ctx context.Context, args []string) error {
 		abort   = fs.String("abort-file", "", "file that records why -pid was killed")
 		ifaces  = fs.String("ifaces", "", "comma-separated NICs whose ethtool -S counters are sampled; empty for none")
 		ethtool = fs.String("ethtool", "ethtool", "ethtool binary")
+		tc      = fs.String("tc", "", "tc binary, to sample the netem queues of -ifaces; empty for not")
 	)
 	_ = fs.Parse(args)
 	w := os.Stdout
@@ -135,7 +136,7 @@ func cmdCollect(ctx context.Context, args []string) error {
 		defer f.Close()
 		w = f
 	}
-	c := &Collector{Pid: *pid, MetricsURL: *metrics, Ethtool: *ethtool}
+	c := &Collector{Pid: *pid, MetricsURL: *metrics, Ethtool: *ethtool, Tc: *tc}
 	if *ifaces != "" {
 		c.Ifaces = strings.Split(*ifaces, ",")
 	}

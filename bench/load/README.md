@@ -14,12 +14,26 @@ comparisons made so far, each repeatable with one command.
   25 GbE. Addresses and interfaces are at the top of `lib.sh`; `ENGINE` changes
   the engine host.
 - **Access:** `ssh root@hp1`, `hp2` and `hp3` without a password.
-- **On this machine:** Go, `jq`, `rsync`, `ssh`; `shellcheck` for the tests.
+- **On this machine:** Nix, which brings the rest at fixed versions. Without
+  it: Go, `git`, `jq`, `rsync`, `ssh`; `benchstat` for `microbench.sh` and
+  `shellcheck` for the tests.
 - **On the hosts:** `ethtool`, `nft`, `tc`, `curl`, `rsync`; on hp1 also `perf`,
   for profiled runs, and `kexec`. `net.ipv4.ping_group_range` must include
   root's group.
 
-On NixOS, a tool missing on this machine comes from `nix shell nixpkgs#jq`.
+## With Nix
+
+`nix run .#load -- COMMAND` runs the script of that name in this checkout, with
+the Go and the tools that `flake.lock` fixes, so that a repeat elsewhere builds
+the same binaries. Everything below works both ways: `./build.sh` is
+`nix run .#load -- build`, `./bin/ieload matrix` is
+`nix run .#load -- ieload matrix`. Settings go in front:
+`ROWS="H3" nix run .#load -- pass`. `nix run .#load -- list` names the
+experiments.
+
+An experiment whose conf file has `@build` lines makes those engines first and
+copies them to the hosts, unless they are there already. `params.env` of each run
+names the engine's commit, the harness's and the Go version.
 
 ## Step by step
 
@@ -84,6 +98,8 @@ In `OVERRIDE`, any value `ieload matrix -row ID` prints, and:
 |---|---|---|
 | `BUILD=old` | the engine built with `BUILD=old ./build.sh` | the last build without a name |
 | `KTS=false` | time replies when read, not by the kernel's timestamp | on |
+| `BACKEND=btree` | expiry backend: `dary`, `heap`, `pairing`, `btree`, `radix` or `wheel` | the row's, `dary` |
+| `TIMEOUTS=1s,5s TIMEOUT_MS=0` | several timeouts; each Ping takes one at random, the same ones in every run | the row's |
 | `BATCH=1` | replies read per system call | the engine's, 32 |
 | `SOCKETS=4` | sockets per address family | 1 |
 | `RECEIVERS=8` | receivers per socket | the row's, 2 |
@@ -102,11 +118,14 @@ In `OVERRIDE`, any value `ieload matrix -row ID` prints, and:
 | read delay | `rd_p50_us`, `rd_p99_us` | how long replies waited to be read |
 | success % | `live_success_pct` | of targets that answer |
 | late | `late` | replies that arrived after their timeout |
+| | `netem_qlen_max`, `netem_drops` | the fullest netem queue, in packets, and what netem dropped, loss that was asked for included |
 
 - The delays are upper bounds of buckets that double, so 512 means 256–512 µs.
 - Only valid runs count. `runs (valid)` shows them, and `reason` in the CSV says
   why one is not: the responders or the measuring were the limit, not the
   engine. Repeat it.
+- A netem queue holds 100,000 packets (`NETEM_LIMIT`). A run in which one gets to
+  90 % of that, or drops a reply that the row did not ask it to, is not valid.
 - With 2 runs a row, take differences under about 2 % as noise. An experiment
   compares variants run in turns; a comparison with another day's is weaker.
 
@@ -150,3 +169,6 @@ A profiled run is slower; take no rates from it.
 
 `go vet ./... && go test -race ./...` and `shellcheck -x *.sh`. It is its own Go
 module and uses the engine of this checkout (`replace ../..`).
+
+`nix build .#checks.x86_64-linux.load-test -L` runs all of that, and the
+collector's tests, in the sandbox.

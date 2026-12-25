@@ -4,13 +4,15 @@
 #
 #   vendoredSource     the library (root) module with vendor/ populated
 #   cmdVendoredSource  the same tree with cmd/icmpengine/vendor/ populated too
+#   loadVendoredSource the same tree with bench/load/vendor/ populated too, for
+#                      the load harness's tests
 #   goModules          the two modules, by the suffix their per-module checks
 #                      carry: where each is, and the tree that builds it
 #
-# cmd/icmpengine is its own module and reaches the library through
+# cmd/icmpengine and bench/load are their own modules and reach the library through
 # `replace => ../..`, so `go mod vendor` copies the library into the vendor
-# tree. That copy is dropped from the fixed-output derivation, so
-# cmdVendorHash moves only when the CLI's dependencies do, and the current
+# tree. That copy is dropped from the fixed-output derivation, so their
+# hashes move only when their dependencies do, and the current
 # library sources are copied in here instead. The binary (nix/package.nix),
 # the checks and the tests all build from these two trees.
 #
@@ -39,30 +41,40 @@ let
     pname = "icmpengine";
     inherit (settings) vendorHash;
   };
-  cmdModules = modules {
-    pname = "icmpengine-cmd";
-    vendorHash = settings.cmdVendorHash;
-    modRoot = "cmd/icmpengine";
-    overrideModAttrs = _: { postInstall = "rm -rf $out/${library}"; };
-  };
-in
-rec {
+  # A module that replaces the library with ../..
+  outerModules =
+    pname: modRoot: vendorHash:
+    modules {
+      inherit pname modRoot vendorHash;
+      overrideModAttrs = _: { postInstall = "rm -rf $out/${library}"; };
+    };
+  cmdModules = outerModules "icmpengine-cmd" "cmd/icmpengine" settings.cmdVendorHash;
+  loadModules = outerModules "icmpengine-load" "bench/load" settings.loadVendorHash;
+
+  # vendoredSource with one more module's vendor/ in it.
+  withVendor =
+    name: modRoot: outer:
+    runCommand name { } ''
+      cp -r ${vendoredSource}/. $out
+      chmod -R +w $out
+      vendor=$out/${modRoot}/vendor
+      cp -r ${outer} $vendor
+      chmod -R +w $vendor
+      mkdir -p $vendor/${library}
+      find ${goSrc} -maxdepth 1 -name '*.go' -not -name '*_test.go' \
+        -exec cp -t $vendor/${library} {} +
+    '';
+
   vendoredSource = runCommand "icmpengine-vendored-source" { } ''
     cp -r ${goSrc}/. $out
     chmod -R +w $out
     cp -r ${libModules} $out/vendor
   '';
-
-  cmdVendoredSource = runCommand "icmpengine-cmd-vendored-source" { } ''
-    cp -r ${vendoredSource}/. $out
-    chmod -R +w $out
-    vendor=$out/cmd/icmpengine/vendor
-    cp -r ${cmdModules} $vendor
-    chmod -R +w $vendor
-    mkdir -p $vendor/${library}
-    find ${goSrc} -maxdepth 1 -name '*.go' -not -name '*_test.go' \
-      -exec cp -t $vendor/${library} {} +
-  '';
+in
+rec {
+  inherit vendoredSource;
+  cmdVendoredSource = withVendor "icmpengine-cmd-vendored-source" "cmd/icmpengine" cmdModules;
+  loadVendoredSource = withVendor "icmpengine-load-vendored-source" "bench/load" loadModules;
 
   goModules = {
     "" = {

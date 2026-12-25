@@ -89,7 +89,7 @@ responder had 2 CPUs for its tasks; interrupts are not isolated.
 | `ieload run` | one engine, one goroutine per target, each calling `Ping` until the end of the measured time; `/metrics` and `/debug/pprof` on port 9116 |
 | `ieload matrix` | the test matrix (`matrix.go` is the single source; also the mixes and the 2 s limit per Ping) |
 | `ieload report` | run directories → CSV and a Markdown table of medians |
-| `bbcmp collect` (from `bench/blackbox`) | once a second: process CPU, `/metrics`, ICMP and IP counters, ping socket drops and queue (`/proc/net/icmp`, `icmp6`), softirq time per CPU, NIC counters from `ethtool -S` |
+| `bbcmp collect` (from `bench/blackbox`) | once a second: process CPU, `/metrics`, ICMP and IP counters, ping socket drops and queue (`/proc/net/icmp`, `icmp6`), softirq time per CPU, NIC counters from `ethtool -S`, and the length, limit and drops of each netem queue on the responders |
 | `experiment.sh`, `experiments/*.conf` | a comparison of variants: every pass and report of [an experiment](./experiments/README.md) |
 | `build.sh`, `setup.sh`, `kexec.sh`, `run.sh`, `pass.sh`, `teardown.sh` | as in `bench/blackbox`; `teardown.sh` fails if a host is not left as it was found |
 
@@ -137,7 +137,9 @@ not the engine was the limit:
   run; more replies than requests is fine, `netem duplicate` makes them);
 - a responder's NIC counted `rx_out_of_buffer` or `rx_discards_phy`;
 - a responder CPU spent more than 80 % in softirq in the measured time;
-- the engine host or a responder was not sampled.
+- a netem queue got to 90 % of its limit, or dropped a reply in a row without
+  configured loss (netem counts loss and tail drops together);
+- the engine host, a responder or a row's netem queues were not sampled.
 
 Drops on hp1 itself (socket queue, NIC) are results, not faults of the test
 bed: they are not an input to the check at all.
@@ -218,6 +220,15 @@ at 65k). The first pass used 1,000 for every row: A1-10k Pings took about
 | F8 | responder gone for 30 s | failures only in that window; memory back to its level before |
 | F9 | Close at full load | Close returns within the read deadline; no goroutines left |
 | G1 | soak: internet mix, 100k targets over hp2 and hp3, 200k a second, 1 hour | flat heap, goroutines and descriptors; 0 impossible RTTs |
+| H0 | 100k a second, 50k targets over hp2 and hp3, no delay | the control: few in flight |
+| H1-50 | as H0, replies 50 ms late | about 5000 in flight; CPU per packet less than 10 % above H0 |
+| H1-200 | as H0, replies 200 ms late | about 20000 in flight; CPU per packet less than 10 % above H0 |
+| H2-20 | as H1-200, with 20 ms of jitter | about 20000 in flight, answered out of order; CPU per packet as H1-200 |
+| H2-40 | as H1-200, with 40 ms of jitter | about 20000 in flight, answered out of order; CPU per packet as H1-200 |
+| H3 | as H2-40, timeout 0.5, 1, 2, 5 or 10 s at random | requests go into the tracker out of order too; btree loses more than dary |
+| H4 | as H2-40 with a timeout of 200 ms | half the replies late: 50 % success, no RTT above 200 ms, none impossible |
+| H5 | as H0 with the internet mix, timeout 0.5, 1 or 2 s at random | 98 % success; RTT right in every band |
+| H6 | as H3 in a closed loop with 60k targets | the ceiling with up to 60000 in flight |
 
 5 runs per row for the rows that compare changes, 2 for the first pass:
 45 rows × 2 × 75 s is about 2 hours, plus the 1-hour soak.
@@ -354,6 +365,7 @@ results and the conclusion; [the index](./experiments/README.md) lists them.
 
 ## Unit tests
 
+`nix build .#checks.x86_64-linux.load-test`, or
 `cd bench/load && go vet ./... && go test -race ./...`;
 `cd bench/blackbox && go test -race ./...`;
 `shellcheck -x *.sh` in each directory.

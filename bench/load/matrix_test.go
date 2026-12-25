@@ -22,7 +22,7 @@ func TestMatrix(t *testing.T) {
 			t.Errorf("%s: no description or expected outcome", r.ID)
 		}
 	}
-	for _, id := range []string{"A1-1k", "B1-400k", "C1-8972", "D3", "F1", "F9", "G1"} {
+	for _, id := range []string{"A1-1k", "B1-400k", "C1-8972", "D3", "F1", "F9", "G1", "H0", "H1-50", "H1-200", "H2-20", "H2-40", "H3", "H4", "H5", "H6"} {
 		if !seen[id] {
 			t.Errorf("row %s is missing", id)
 		}
@@ -31,6 +31,8 @@ func TestMatrix(t *testing.T) {
 
 func TestRowValidate(t *testing.T) {
 	ok := base("X", "d", "e")
+	// Enough prefixes for more targets than a netem queue has room for.
+	crowd := with(ok, func(r *Row) { r.Responders, r.Family, r.Count, r.LossPct = "hp2+hp3", 46, 1, 1 })
 	tests := []struct {
 		description string
 		row         Row
@@ -48,6 +50,20 @@ func TestRowValidate(t *testing.T) {
 		{description: "negative: unknown backend", row: with(ok, func(r *Row) { r.Backend = "list" }), expectedErr: "unknown backend"},
 		{description: "negative: reorder without a delay", row: with(ok, func(r *Row) { r.Netem = "reorder 25%" }), expectedErr: "reorder needs a delay"},
 		{description: "negative: family 5", row: with(ok, func(r *Row) { r.Family = 5 }), expectedErr: "family"},
+		{description: "positive: several timeouts", row: with(ok, func(r *Row) { r.TimeoutMS, r.TimeoutsMS = 0, []int{100, 200} })},
+		{description: "negative: one timeout and several", row: with(ok, func(r *Row) { r.TimeoutsMS = []int{100, 200} }), expectedErr: "both one timeout"},
+		{description: "negative: no timeout", row: with(ok, func(r *Row) { r.TimeoutMS = 0 }), expectedErr: "out of range"},
+		{description: "negative: one of several timeouts is 0", row: with(ok, func(r *Row) { r.TimeoutMS, r.TimeoutsMS = 0, []int{100, 0} }), expectedErr: "out of range"},
+		{description: "negative: targets per responder reach 90 % of the netem limit", row: with(crowd, func(r *Row) { r.Targets = 180000 }), expectedErr: "can fill its netem queue"},
+		{description: "boundary: targets per responder 1 below 90 %", row: with(crowd, func(r *Row) { r.Targets = 179998 })},
+		{description: "corner: as many targets without netem have no queue to fill", row: with(crowd, func(r *Row) { r.Targets, r.LossPct = 180000, 0 })},
+		{description: "boundary: shortest timeout 1 ms above the delay", row: with(ok, func(r *Row) { r.DelayMS, r.Count = 99, 10 })},
+		{description: "boundary: timeout equal to the delay", row: with(ok, func(r *Row) { r.DelayMS, r.Count = 100, 10 }), expectedErr: "wants late replies"},
+		{description: "corner: only the shortest timeout is below the delay", row: with(ok, func(r *Row) { r.DelayMS, r.TimeoutMS, r.TimeoutsMS, r.Count = 200, 0, []int{1000, 100}, 1 }), expectedErr: "wants late replies"},
+		{description: "corner: the same, late on purpose", row: with(ok, func(r *Row) {
+			r.DelayMS, r.TimeoutMS, r.TimeoutsMS, r.Count, r.LateOK = 200, 0, []int{1000, 100}, 1, true
+		})},
+		{description: "corner: a band of the mix slower than the timeout", row: with(ok, func(r *Row) { r.Mix, r.Count = "internet", 1 }), expectedErr: "wants late replies"},
 		{description: "corner: id with a slash would break the results path", row: with(ok, func(r *Row) { r.ID = "A/1" }), expectedErr: "slash"},
 	}
 	for _, tt := range tests {
@@ -142,16 +158,30 @@ func TestRowFloors(t *testing.T) {
 }
 
 func TestWriteEnv(t *testing.T) {
-	r, ok := FindRow("D1")
-	if !ok {
-		t.Fatal("no row D1")
+	tests := []struct {
+		description string
+		row         string
+		expected    []string
+	}{
+		{description: "positive: two responders", row: "D1",
+			expected: []string{`ROW="D1"`, `RESPONDERS="hp2 hp3"`, `LIVE="10.20.0.0/16,10.30.0.0/16"`, "TARGETS=1000", `DEAD="10.21.0.0/16"`}},
+		{description: "boundary: one timeout leaves the list empty", row: "H1-200", expected: []string{"TIMEOUT_MS=1000", `TIMEOUTS=""`, "DELAY_MS=200"}},
+		{description: "positive: several timeouts, as -timeouts takes them", row: "H5", expected: []string{"TIMEOUT_MS=0", `TIMEOUTS="500ms,1000ms,2000ms"`}},
 	}
-	var b bytes.Buffer
-	r.WriteEnv(&b)
-	for _, want := range []string{`ROW="D1"`, `RESPONDERS="hp2 hp3"`, `LIVE="10.20.0.0/16,10.30.0.0/16"`, "TARGETS=1000", `DEAD="10.21.0.0/16"`} {
-		if !strings.Contains(b.String(), want+"\n") {
-			t.Errorf("env lacks %s:\n%s", want, b.String())
-		}
+	for _, tt := range tests {
+		t.Run(tt.description, func(t *testing.T) {
+			r, ok := FindRow(tt.row)
+			if !ok {
+				t.Fatalf("no row %s", tt.row)
+			}
+			var b bytes.Buffer
+			r.WriteEnv(&b)
+			for _, want := range tt.expected {
+				if !strings.Contains(b.String(), want+"\n") {
+					t.Errorf("env lacks %s:\n%s", want, b.String())
+				}
+			}
+		})
 	}
 }
 

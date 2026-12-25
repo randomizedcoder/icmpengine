@@ -41,7 +41,8 @@ type Summary struct {
 	Targets    int     `json:"targets"`
 	Count      int     `json:"count"`
 	IntervalUS int64   `json:"interval_us"`
-	TimeoutMS  int64   `json:"timeout_ms"`
+	TimeoutMS  int64   `json:"timeout_ms"`            // 0 if the Pings had several
+	TimeoutsMS []int64 `json:"timeouts_ms,omitempty"` // then these
 	Payload    int     `json:"payload"`
 	Offered    float64 `json:"offered_per_s"` // 0 for a closed loop
 
@@ -82,8 +83,15 @@ func summarize(cfg RunConfig, shards []shard, ser *series, start, warmEnd, measE
 	s := Summary{
 		StartUnix: unix(start), WarmEndUnix: unix(warmEnd), MeasEndUnix: unix(measEnd),
 		Targets: len(cfg.Targets), Count: cfg.Count, Payload: cfg.Payload,
-		IntervalUS: cfg.Interval.Microseconds(), TimeoutMS: cfg.Timeout.Milliseconds(),
-		Offered: offeredRate(len(cfg.Targets), cfg.Interval),
+		IntervalUS: cfg.Interval.Microseconds(),
+		Offered:    offeredRate(len(cfg.Targets), cfg.Interval),
+	}
+	if len(cfg.Timeouts) == 1 {
+		s.TimeoutMS = cfg.Timeouts[0].Milliseconds()
+	} else {
+		for _, d := range cfg.Timeouts {
+			s.TimeoutsMS = append(s.TimeoutsMS, d.Milliseconds())
+		}
 	}
 	var all Hist
 	var bands [mixBands]Hist

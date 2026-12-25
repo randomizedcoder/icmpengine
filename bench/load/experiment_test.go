@@ -98,6 +98,40 @@ func TestExperimentDryRun(t *testing.T) {
 			}},
 		},
 		{
+			description: "positive: named builds are made first",
+			conf:        "@build old v1.0\na | BUILD=old SOCKETS=4 | A1-1 | 1\n",
+			name:        "x",
+			expected: outcome{cmds: []string{
+				`BUILD=old ENGINE_REF=v1.0 ./build.sh`,
+				`OUT_ROOT=OUT/a OVERRIDE="BUILD=old SOCKETS=4" ROWS="A1-1" RUNS=1 PROFILE=0 ./pass.sh`,
+				`./bin/ieload report -dir OUT/a -csv OUT/a/results.csv -summary OUT/a/summary.md`,
+			}},
+		},
+		{
+			description: "negative: a build without its commit",
+			conf:        "@build old\na | BUILD=old | A1-1 | 1\n",
+			name:        "x",
+			expected:    outcome{err: "x.conf:1: want @build NAME COMMIT"},
+		},
+		{
+			description: "negative: an unknown directive",
+			conf:        "@bulid old v1.0\na | BUILD=old | A1-1 | 1\n",
+			name:        "x",
+			expected:    outcome{err: "x.conf:1: want @build NAME COMMIT"},
+		},
+		{
+			description: "negative: a variant uses a build that is not named",
+			conf:        "@build old v1.0\na | BUILD=odl | A1-1 | 1\n",
+			name:        "x",
+			expected:    outcome{err: "no @build line for BUILD=odl"},
+		},
+		{
+			description: "corner: one name for two commits",
+			conf:        "@build old v1.0\n@build old v1.1\na | BUILD=old | A1-1 | 1\n",
+			name:        "x",
+			expected:    outcome{err: "x.conf:2: build old is named twice"},
+		},
+		{
 			description: "corner: two variants with one dir would mix their results",
 			conf:        "a | | A1-1 | 1\na | BATCH=1 | A1-1 | 1\n",
 			name:        "x",

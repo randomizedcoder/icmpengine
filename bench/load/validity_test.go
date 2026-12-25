@@ -45,3 +45,34 @@ func TestValidity(t *testing.T) {
 		})
 	}
 }
+
+func TestNetemValidity(t *testing.T) {
+	// queue is a responder whose fullest queue reached peak of 100,000.
+	queue := func(peak, drops float64) QueueCheck {
+		return QueueCheck{Sampled: true, Peak: peak, Limit: 100000, Drops: drops}
+	}
+	tests := []struct {
+		description string
+		netem, loss bool
+		queue       QueueCheck
+		expectedWhy string // "" for valid
+	}{
+		{description: "positive: no loss asked for, none seen, 20,000 queued", netem: true, queue: queue(20000, 0)},
+		{description: "boundary: 1 below 90 % of the limit", netem: true, queue: queue(89999, 0)},
+		{description: "boundary: 90 % of the limit", netem: true, queue: queue(90000, 0), expectedWhy: "nearly full on hp2: 90000 of 100000"},
+		{description: "negative: no loss asked for, 1 drop", netem: true, queue: queue(20000, 1), expectedWhy: "tail drop on hp2: 1 "},
+		{description: "corner: drops of a row with loss are its own", netem: true, loss: true, queue: queue(20000, 6000)},
+		{description: "corner: with loss, the length of the queue still counts", netem: true, loss: true, queue: queue(95000, 6000), expectedWhy: "nearly full"},
+		{description: "corner: netem but no samples of it", netem: true, expectedWhy: "not measured: hp2"},
+		{description: "corner: no netem, no samples needed"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.description, func(t *testing.T) {
+			valid, why := validate(Check{EngineSampled: true, Pings: 1, Netem: tt.netem, Loss: tt.loss,
+				Responders: []RespCheck{{Host: "hp2", Sampled: true, Queue: tt.queue}}})
+			if valid != (tt.expectedWhy == "") || !strings.Contains(why, tt.expectedWhy) {
+				t.Errorf("valid %t (%q), expected reason %q", valid, why, tt.expectedWhy)
+			}
+		})
+	}
+}

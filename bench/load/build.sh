@@ -10,7 +10,8 @@
 # ieload is built from the working tree, so it measures the engine as it is
 # checked out, including uncommitted changes; build.env records whether the
 # tree was clean. With ENGINE_REF, the harness is still the working tree's,
-# and the engine is that commit's, from a temporary worktree.
+# and the engine is that commit's, from a temporary worktree. HARNESS_COMMIT is
+# the last commit that changed the harness's own Go code.
 
 source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
 
@@ -51,7 +52,8 @@ log "building bbcmp"
 
 {
   echo "ICMPENGINE_COMMIT=$commit"
-  echo "GO_VERSION=$(go env GOVERSION)"
+  echo "HARNESS_COMMIT=$(harness_commit)"
+  echo "GO_VERSION=$(cd "$HERE" && go env GOVERSION)"
 } > "$BIN/$env_file"
 cat "$BIN/$env_file" >&2
 

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -411,6 +412,41 @@ func TestParseEthtool(t *testing.T) {
 				if _, ok := got[k]; ok {
 					t.Errorf("%s is present, expected it to be absent", k)
 				}
+			}
+		})
+	}
+}
+
+func TestParseQdiscs(t *testing.T) {
+	// From iproute2 7.1.0.
+	const netem = `{"kind":"netem","handle":"8001:","root":true,"refcnt":2,"options":{"limit":100000,"delay":{"delay":0.2,"jitter":0.04,"correlation":0},"seed":729841708199439115,"ecn":false,"gap":0},"bytes":0,"packets":0,"drops":4,"overlimits":0,"requeues":0,"backlog":1960,"qlen":20}`
+	const prio = `{"kind":"prio","handle":"1:","root":true,"options":{"bands":3},"drops":9,"backlog":0,"qlen":20}`
+	const band = `{"kind":"netem","handle":"20:","parent":"1:2","options":{"limit":1000},"drops":1,"qlen":7}`
+	tests := []struct {
+		description string
+		input       string
+		expected    Sample // nil for an error
+	}{
+		{description: "positive: netem at the root", input: "[" + netem + "]",
+			expected: Sample{"qdisc.eth0.8001.qlen": 20, "qdisc.eth0.8001.limit": 100000, "qdisc.eth0.8001.drops": 4}},
+		{description: "positive: a queue per band, without the prio above them", input: "[" + prio + "," + band + "," + netem + "]",
+			expected: Sample{"qdisc.eth0.20.qlen": 7, "qdisc.eth0.20.limit": 1000, "qdisc.eth0.20.drops": 1,
+				"qdisc.eth0.8001.qlen": 20, "qdisc.eth0.8001.limit": 100000, "qdisc.eth0.8001.drops": 4}},
+		{description: "boundary: no netem, as in most rows", input: "[" + prio + "]", expected: Sample{}},
+		{description: "boundary: no qdisc", input: "[]", expected: Sample{}},
+		{description: "negative: empty output", input: ""},
+		{description: "negative: cut short", input: "[" + netem},
+		{description: "corner: a netem without a limit cannot be judged", input: `[{"kind":"netem","handle":"8001:","options":{},"qlen":5}]`},
+	}
+	for _, tt := range tests {
+		t.Run(tt.description, func(t *testing.T) {
+			got := Sample{}
+			err := parseQdiscs(strings.NewReader(tt.input), "eth0", got)
+			if (err == nil) != (tt.expected != nil) {
+				t.Fatalf("error = %v, expected values %v", err, tt.expected)
+			}
+			if err == nil && !maps.Equal(got, tt.expected) {
+				t.Errorf("got %v, expected %v", got, tt.expected)
 			}
 		})
 	}

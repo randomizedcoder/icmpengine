@@ -14,13 +14,29 @@ type RespCheck struct {
 	OutEchoReps   float64 // echo replies sent
 	NICDrops      float64 // rx_out_of_buffer + rx_discards_phy
 	SoftirqMaxPct float64 // busiest CPU's softirq share in the measured time
+	Queue         QueueCheck
 }
+
+// QueueCheck is what a responder's netem queues did over the whole run.
+type QueueCheck struct {
+	Sampled bool
+	// Peak and Limit are of the queue that came closest to its limit, in
+	// packets. A mix has a queue per band, and each fills by itself.
+	Peak, Limit float64
+	Drops       float64 // of all queues: tail drops and configured loss alike
+}
+
+// nearlyFull says whether the queue may have dropped at the tail, or would
+// have with a few more packets.
+func (q QueueCheck) nearlyFull() bool { return q.Peak*100 >= q.Limit*maxQueuePct }
 
 // Check is what a run's validity needs.
 type Check struct {
 	EngineSampled bool
 	Pings         uint64 // whole Ping calls that ended in the measured time
 	Responders    []RespCheck
+	Netem         bool // the row delays or drops replies, and its queues were to be sampled
+	Loss          bool // some of the netem drops are asked for
 }
 
 // maxSoftirqPct is the softirq share of one responder CPU above which the
@@ -54,6 +70,27 @@ func validate(c Check) (bool, string) {
 		if r.SoftirqMaxPct > maxSoftirqPct {
 			why = append(why, fmt.Sprintf("responder CPU %s: softirq %.0f %% on one CPU", r.Host, r.SoftirqMaxPct))
 		}
+		why = append(why, queueFaults(c, r)...)
 	}
 	return len(why) == 0, strings.Join(why, "; ")
+}
+
+// queueFaults says whether a responder's netem queue dropped replies that the
+// row did not ask it to. netem has one counter for its random loss and its
+// tail drops, so with loss only the length of the queue can tell.
+func queueFaults(c Check, r RespCheck) []string {
+	if !c.Netem {
+		return nil
+	}
+	if !r.Queue.Sampled {
+		return []string{"netem queue not measured: " + r.Host}
+	}
+	var why []string
+	if r.Queue.nearlyFull() {
+		why = append(why, fmt.Sprintf("netem queue nearly full on %s: %.0f of %.0f", r.Host, r.Queue.Peak, r.Queue.Limit))
+	}
+	if !c.Loss && r.Queue.Drops > 0 {
+		why = append(why, fmt.Sprintf("netem tail drop on %s: %.0f replies", r.Host, r.Queue.Drops))
+	}
+	return why
 }

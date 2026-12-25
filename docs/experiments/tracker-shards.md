@@ -16,30 +16,20 @@ that the two parts are not credited with each other's gains:
 | build | commit | what |
 |---|---|---|
 | `base` | `d6bfc3f` | one tracker, one lock |
-| `cheap` | CHEAP_COMMIT | the same, with the fixes of step 2 |
-| `shards` | SHARDS_COMMIT | one tracker, lock and expirer per socket index |
-
-**Write delays are not quite comparable.** Since step 2b a request's write delay
-and timeout count from before its wait for the lock instead of after it. In
-`base` that wait is missing from the write delay, so the delay can look worse in
-the other two without being so.
+| `cheap` | `f8f67d8` | the same, with the fixes of step 2 that were kept: one lookup, one result channel, a faster address hash |
+| `shards` | `a8dc8f9` | one tracker, lock and expirer per socket index |
 
 ## Run it
 
 149 runs, a little over 3 hours. Prepare the hosts as in the
-[runbook](../../bench/load/README.md), then:
+[runbook](../../bench/load/README.md), then, from the top of the repository:
 
 ```sh
-cd bench/load
-./build.sh                                      # the harness's own build
-BUILD=base   ENGINE_REF=d6bfc3f ./build.sh
-BUILD=cheap  ENGINE_REF=CHEAP_COMMIT ./build.sh
-BUILD=shards ENGINE_REF=SHARDS_COMMIT ./build.sh
-./experiment.sh tracker-shards --dry-run        # what it will do
-./experiment.sh tracker-shards
+nix run .#load -- experiment tracker-shards --dry-run   # what it will do
+nix run .#load -- experiment tracker-shards
 ```
 
-The variants are in
+It makes the three builds itself. The variants are in
 [`tracker-shards.conf`](../../bench/load/experiments/tracker-shards.conf).
 Results go to `results/<date>-tracker-shards/<variant>/`; compare the
 `summary.md` of each.
@@ -67,5 +57,7 @@ Written before the run.
 - The gain is capped at about 40 %: with 4 sockets hp1 was 71 % busy.
 - With 1 socket, `shards` is within 2 % of `cheap`.
 - No row gets worse by more than 2 %.
+- `cheap` is where A1-1 and A1-100 need a look: one benchmark with few targets
+  got 7 % slower in wall time (not in CPU time) with the one result channel.
 
 It decides whether the shards stay, and the default for `WithSockets`.

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net/netip"
 	"runtime"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -37,7 +38,7 @@ type RunConfig struct {
 	Targets  []Target
 	Count    int
 	Interval time.Duration
-	Timeout  time.Duration
+	Timeouts []time.Duration // each Ping takes one, at random (see timeoutChoice)
 	Payload  int
 	Warmup   time.Duration
 	Measure  time.Duration
@@ -132,6 +133,9 @@ func Run(ctx context.Context, p Pinger, cfg RunConfig) (Summary, error) {
 	if err := validateSchedule(len(cfg.Targets), cfg.Interval); err != nil {
 		return Summary{}, err
 	}
+	if len(cfg.Timeouts) == 0 {
+		return Summary{}, errors.New("no timeout")
+	}
 	nShards := 4 * runtime.GOMAXPROCS(0)
 	shards := make([]shard, nShards)
 	total := cfg.Warmup + cfg.Measure
@@ -149,7 +153,7 @@ func Run(ctx context.Context, p Pinger, cfg RunConfig) (Summary, error) {
 	if grace == 0 {
 		grace = 10 * time.Second
 	}
-	rctx, cancel := context.WithDeadline(ctx, measEnd.Add(time.Duration(cfg.Count)*max(cfg.Timeout, cfg.Interval)+grace))
+	rctx, cancel := context.WithDeadline(ctx, measEnd.Add(time.Duration(cfg.Count)*max(slices.Max(cfg.Timeouts), cfg.Interval)+grace))
 	defer cancel()
 
 	var rejected, late [2]uint64
@@ -179,7 +183,11 @@ func Run(ctx context.Context, p Pinger, cfg RunConfig) (Summary, error) {
 		}
 	})
 
-	opts := []icmpengine.PingOption{icmpengine.PingTimeout(cfg.Timeout), icmpengine.PayloadSize(cfg.Payload)}
+	// The options of a Ping, for each timeout.
+	opts := make([][]icmpengine.PingOption, len(cfg.Timeouts))
+	for i, d := range cfg.Timeouts {
+		opts[i] = []icmpengine.PingOption{icmpengine.PingTimeout(d), icmpengine.PayloadSize(cfg.Payload)}
+	}
 	var wg sync.WaitGroup
 	for i, t := range cfg.Targets {
 		sh := &shards[i%nShards]
@@ -190,12 +198,13 @@ func Run(ctx context.Context, p Pinger, cfg RunConfig) (Summary, error) {
 		floor := cfg.Floors[t.Band]
 		hist := &sh.bands[t.Band]
 		wg.Go(func() {
+			choice := newTimeoutChoice(i, len(opts))
 			if !sleepUntil(rctx, start.Add(startOffset(i, len(cfg.Targets), cfg.Interval))) {
 				return
 			}
 			for time.Now().Before(measEnd) {
 				begin := time.Now()
-				res, err := p.Ping(rctx, t.Addr, cfg.Count, cfg.Interval, opts...)
+				res, err := p.Ping(rctx, t.Addr, cfg.Count, cfg.Interval, opts[choice.next()]...)
 				end := time.Now()
 				// The runner cancels Pings still out long after the measured
 				// time; that is not an error. A Ping that ends in an error

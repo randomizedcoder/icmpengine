@@ -229,3 +229,118 @@ func TestLoadRun(t *testing.T) {
 		})
 	}
 }
+
+func TestQueueCheck(t *testing.T) {
+	q := func(s Sample, handle string, qlen, limit, drops float64) Sample {
+		k := "qdisc.eth0." + handle + "."
+		s[k+"qlen"], s[k+"limit"], s[k+"drops"] = qlen, limit, drops
+		return s
+	}
+	mix := Sample{}
+	for i := range 8 {
+		q(mix, string(rune('2'+i))+"0", 10000, 100000, 1)
+	}
+	q(mix, "50", 95000, 100000, 1)
+	tests := []struct {
+		description string
+		samples     []Sample
+		expected    QueueCheck
+	}{
+		{description: "positive: the peak is in the middle, the drops at the end",
+			samples:  []Sample{q(Sample{}, "8001", 5, 100, 0), q(Sample{}, "8001", 50, 100, 1), q(Sample{}, "8001", 7, 100, 3)},
+			expected: QueueCheck{Sampled: true, Peak: 50, Limit: 100, Drops: 3}},
+		{description: "corner: 8 queues of a mix, one at 95,000: the largest, not the sum", samples: []Sample{mix},
+			expected: QueueCheck{Sampled: true, Peak: 95000, Limit: 100000, Drops: 8}},
+		{description: "corner: the fullest is not the longest", samples: []Sample{q(q(Sample{}, "20", 500, 100000, 0), "30", 95, 100, 0)},
+			expected: QueueCheck{Sampled: true, Peak: 95, Limit: 100}},
+		{description: "boundary: an empty queue is still measured", samples: []Sample{q(Sample{}, "8001", 0, 100, 0)},
+			expected: QueueCheck{Sampled: true, Limit: 100}},
+		{description: "negative: no netem", samples: []Sample{{"t": 1, "nic.eth0.rx_packets": 5}}},
+		{description: "negative: no samples"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.description, func(t *testing.T) {
+			if got := queueCheck(tt.samples); got != tt.expected {
+				t.Errorf("got %+v, expected %+v", got, tt.expected)
+			}
+		})
+	}
+}
+
+func TestNetemOf(t *testing.T) {
+	tests := []struct {
+		description                 string
+		params                      map[string]string
+		expectedNetem, expectedLoss bool
+	}{
+		{description: "positive: delay", params: map[string]string{"DELAY_MS": "200", "LOSS_PCT": "0"}, expectedNetem: true},
+		{description: "positive: loss", params: map[string]string{"DELAY_MS": "0", "LOSS_PCT": "2"}, expectedNetem: true, expectedLoss: true},
+		{description: "positive: a mix with loss", params: map[string]string{"MIX": "internet"}, expectedNetem: true, expectedLoss: true},
+		{description: "positive: a mix without", params: map[string]string{"MIX": "late"}, expectedNetem: true},
+		{description: "negative: a row without netem", params: map[string]string{"DELAY_MS": "0", "LOSS_PCT": "0", "NETEM": "", "MIX": ""}},
+		{description: "boundary: nothing known"},
+		{description: "corner: loss among the other options", params: map[string]string{"NETEM": "loss gemodel 1%"}, expectedNetem: true, expectedLoss: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.description, func(t *testing.T) {
+			if n, l := netemOf(tt.params); n != tt.expectedNetem || l != tt.expectedLoss {
+				t.Errorf("netem %t, loss %t; expected %t, %t", n, l, tt.expectedNetem, tt.expectedLoss)
+			}
+		})
+	}
+}
+
+// The queue samples of a whole run directory, from the responder's file to
+// the validity and the CSV.
+func TestLoadRunQueues(t *testing.T) {
+	const sampled = "DELAY_MS=200\nQDISC_SAMPLED=1\n"
+	tests := []struct {
+		description   string
+		params        string
+		qlen, drops   float64
+		noQueue       bool
+		expectedValid bool
+		expectedWhy   string
+		expectedCSV   string
+	}{
+		{description: "positive: 20,000 queued, none dropped", params: sampled, qlen: 20000, expectedValid: true, expectedCSV: ",20000.00,0.00,"},
+		{description: "negative: 3 dropped at the tail", params: sampled, qlen: 20000, drops: 3, expectedWhy: "tail drop on hp2: 3", expectedCSV: ",20000.00,3.00,"},
+		{description: "negative: the queue was to be sampled and was not", params: sampled, noQueue: true, expectedWhy: "not measured: hp2"},
+		{description: "corner: results from before the queues were sampled", params: "DELAY_MS=200\n", noQueue: true, expectedValid: true},
+		{description: "corner: an override took the netem away", params: sampled + "DELAY_MS=0\n", noQueue: true, expectedValid: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.description, func(t *testing.T) {
+			root := t.TempDir()
+			dir := filepath.Join(root, "H1-200", "1")
+			resp := []Sample{{"t": 90}, {"t": 170}}
+			if !tt.noQueue {
+				for _, s := range resp {
+					s["qdisc.eth0.8001.qlen"], s["qdisc.eth0.8001.limit"], s["qdisc.eth0.8001.drops"] = tt.qlen, 100000, tt.drops
+				}
+			}
+			engine := []Sample{{"t": 99, "proc.utime_s": 1, "proc.stime_s": 1}, {"t": 161, "proc.utime_s": 2, "proc.stime_s": 2}}
+			writeRun(t, dir, resp, engine, Summary{WarmEndUnix: 100, MeasEndUnix: 160, SentPerS: 1, Live: Counts{Pings: 1}})
+			f, err := os.OpenFile(filepath.Join(dir, "params.env"), os.O_APPEND|os.O_WRONLY, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := f.WriteString(tt.params); err != nil {
+				t.Fatal(err)
+			}
+			_ = f.Close()
+			runs, err := loadRuns(root)
+			if err != nil || len(runs) != 1 {
+				t.Fatalf("%d runs, %v", len(runs), err)
+			}
+			if r := runs[0]; r.Valid != tt.expectedValid || !strings.Contains(r.Reason, tt.expectedWhy) {
+				t.Errorf("valid %t (%q), expected %t with %q", r.Valid, r.Reason, tt.expectedValid, tt.expectedWhy)
+			}
+			var csv bytes.Buffer
+			WriteCSV(&csv, runs)
+			if !strings.Contains(csv.String(), tt.expectedCSV) {
+				t.Errorf("CSV lacks %q:\n%s", tt.expectedCSV, csv.String())
+			}
+		})
+	}
+}

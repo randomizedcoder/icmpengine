@@ -12,11 +12,13 @@ results; [engine-load.md](../engine-load.md) describes the test bed, the rows
 | [Send time at the write](send-time.md) | 2026-12-23 | The rest of the wait is for the socket's write lock, which is the ceiling |
 | [Several sockets per family](sockets.md) | 2026-12-24 | Ceiling up from 207k to 309k a second with 2 sockets, little more beyond 4. The next limit is `e.mu`. Default still 1 |
 | [The tracker in shards](tracker-shards.md) | not run yet | |
+| [Latency and jitter, the pilot](latency-jitter-pilot.md) | not run yet | |
+| [Latency and jitter](latency-jitter.md) | not run yet | |
 
 ## Adding one
 
 1. `bench/load/experiments/NAME.conf`: the variants. `experiment.sh`'s header
-   gives the format. A setting that has no flag yet needs one in `ieload` and
+   gives the format. Name the engines to compare with `@build` lines. A setting that has no flag yet needs one in `ieload` and
    in `run.sh`.
 2. `docs/experiments/NAME.md`, with the headings of the others: Question,
    Change, Run it, Expect, Results, Conclusion. Write everything up to Expect

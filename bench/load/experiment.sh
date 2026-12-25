@@ -11,6 +11,10 @@
 # turns, repeat by repeat, so slow drift in the test bed does not line up with
 # one of them; profiled runs come last.
 #
+# A line "@build NAME COMMIT" names an engine that variants use with
+# BUILD=NAME. It is built and copied first, unless every host already has it,
+# from this harness and with this Go.
+#
 # Results go to $OUT, by default results/<date>-NAME, in OUT/<dir>/<row>/<run>.
 # Finished runs are skipped, so a stopped experiment can be started again; on
 # a later day, set OUT to the directory it began in.
@@ -36,10 +40,19 @@ trim() { local s="$1"; s="${s#"${s%%[![:space:]]*}"}"; echo "${s%"${s##*[![:spac
 # Read every variant before the first run: a mistake on the last line must not
 # show up an hour in.
 dirs=(); overrides=(); rows=(); runs=(); max=0; n=0
+builds=(); declare -A refs=()
 while IFS= read -r line || [[ -n "$line" ]]; do
   n=$((n + 1))
   line="$(trim "${line%%#*}")"
   [[ -n "$line" ]] || continue
+  if [[ "$line" == @* ]]; then
+    read -r at b ref more <<< "$line"
+    [[ "$at" == @build && -n "$ref" && -z "$more" ]] || die "$conf:$n: want @build NAME COMMIT"
+    [[ "$b" =~ ^[A-Za-z0-9._-]+$ && "$ref" =~ ^[A-Za-z0-9._/-]+$ ]] || die "$conf:$n: bad build \"$b\" or commit \"$ref\""
+    [[ -z "${refs[$b]:-}" ]] || die "$conf:$n: build $b is named twice"
+    builds+=("$b"); refs[$b]="$ref"
+    continue
+  fi
   bars="${line//[^|]/}"
   [[ ${#bars} == 3 ]] || die "$conf:$n: want 4 fields, dir | OVERRIDE | rows | runs"
   IFS='|' read -r d o w r <<< "$line"
@@ -57,13 +70,48 @@ done < "$conf"
 
 OUT="${OUT:-$HERE/results/$(date +%F)-$NAME}"
 
+# Which build a variant's OVERRIDE picks; "" for the one without a name.
+build_of() { [[ " $1 " =~ \ BUILD=([^ ]*) ]] && echo "${BASH_REMATCH[1]}" || echo ""; }
+unnamed=0 # whether a variant measures the unnamed build
+for o in "${overrides[@]}"; do
+  b="$(build_of "$o")"
+  if [[ -z "$b" ]]; then unnamed=1
+  elif (( ${#builds[@]} )) && [[ -z "${refs[$b]:-}" ]]; then die "$conf: no @build line for BUILD=$b"
+  fi
+done
+
+# current NAME COMMIT: whether every host has this build, of this commit, by
+# this harness and Go.
+current() {
+  local env_file="build${1:+-$1}.env" want h
+  want="$(printf 'ICMPENGINE_COMMIT=%s\nHARNESS_COMMIT=%s\nGO_VERSION=%s' "$2" "$harness" "$goversion")"
+  [[ "$harness" != *-dirty && "$2" != *-dirty && "$(cat "$BIN/$env_file" 2>/dev/null)" == "$want" ]] || return 1
+  for h in "${HOSTS[@]}"; do
+    [[ "$(on "$h" cat "$REMOTE_DIR/$env_file" 2>/dev/null)" == "$want" ]] || return 1
+  done
+}
+
+if (( DRY )); then
+  for b in "${builds[@]}"; do echo "BUILD=$b ENGINE_REF=${refs[$b]} ./build.sh"; done
+elif (( ${#builds[@]} )); then
+  [[ -d "$STATE" ]] || die "run ./setup.sh first"
+  harness="$(harness_commit)"; goversion="$(cd "$HERE" && go env GOVERSION)"
+  # The unnamed build has the matrix, the report and the collector. When a
+  # variant measures its engine too, only the user may replace it.
+  if (( ! unnamed )) && ! current "" "$(git -C "$HERE" rev-parse --short HEAD)"; then "$HERE/build.sh"; fi
+  for b in "${builds[@]}"; do
+    commit="$(git -C "$HERE" rev-parse --short "${refs[$b]}^{commit}")" || die "no commit ${refs[$b]}"
+    if current "$b" "$commit"; then log "build \"$b\" is there"; else BUILD="$b" ENGINE_REF="$commit" "$HERE/build.sh"; fi
+  done
+fi
+
 if (( ! DRY )); then
   [[ -d "$STATE" ]] || die "run ./setup.sh first"
   for w in "${rows[@]}"; do
     for row in $w; do "$BIN/ieload" matrix -row "$row" > /dev/null || die "no row $row in the matrix"; done
   done
   # Say what the results will be of, before spending the time.
-  for b in $(for o in "${overrides[@]}"; do [[ " $o " =~ \ BUILD=([^ ]*) ]] && echo "${BASH_REMATCH[1]:-.}" || echo .; done | sort -u); do
+  for b in $(for o in "${overrides[@]}"; do u="$(build_of "$o")"; echo "${u:-.}"; done | sort -u); do
     [[ "$b" == . ]] && b=""
     env_file="$BIN/build${b:+-$b}.env"
     [[ -f "$env_file" ]] || die "no build \"$b\": run ${b:+BUILD=$b ENGINE_REF=... }./build.sh"
