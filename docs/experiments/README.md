@@ -11,7 +11,7 @@ results; [engine-load.md](../engine-load.md) describes the test bed, the rows
 | [Receive batching](receive-batch.md) | 2026-12-23 | 12–27 % less CPU per packet; ceiling up to 212k a second. 32 by default |
 | [Send time at the write](send-time.md) | 2026-12-23 | The rest of the wait is for the socket's write lock, which is the ceiling |
 | [Several sockets per family](sockets.md) | 2026-12-24 | Ceiling up from 207k to 309k a second with 2 sockets, little more beyond 4. The next limit is `e.mu`. Default still 1 |
-| [The tracker in shards](tracker-shards.md) | not run yet | |
+| [The tracker in shards](tracker-shards.md) | 2026-12-24 | With 4 sockets the ceiling rises 94 %, from 277k to 537k a second, and a packet costs 13 % less. No cost with 1 socket. The next limit is the socket's write lock |
 | [Latency and jitter, the pilot](latency-jitter-pilot.md) | 2026-12-24 | The test bed holds 30,000 delayed replies per host without a drop. Found that netem was delaying PTP; fixed |
 | [Latency and jitter](latency-jitter.md) | 2026-12-24 | `dary` stays the default; `btree` costs 7 % more, `wheel` is unfit for load. Shards double the ceiling with deep trees, to 288k a second. One socket loses replies |
 | [One tracker entry per Ping](one-pending.md) | 2026-12-24 | 2–5 % less CPU per packet, ceiling up 5 %. Looking replies up by socket makes no difference under load |
