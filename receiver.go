@@ -263,7 +263,7 @@ func (e *Engine) handleReplyMsg(s *trackerShard, buf []byte, meta rxMeta, peer n
 	s.mu.Lock()
 	p, ok := s.queue.get(ip, seq)
 	if !ok {
-		s.replyWait += unknownDelay(meta.kernel, receiveTime)
+		s.countReplyWait(s.waits.at(receiveTime), unknownDelay(meta.kernel, receiveTime))
 		s.mu.Unlock()
 		if e.debugOn() {
 			e.logger.Debug("reply for unknown ping", "ip", ip, "seq", seq)
@@ -285,7 +285,7 @@ func (e *Engine) handleReplyMsg(s *trackerShard, buf []byte, meta rxMeta, peer n
 	// report. One that arrived in time is a success however late it is read.
 	// The kernel time has no monotonic reading, so these compare wall clocks.
 	arrival, stamped := arrivalTime(meta.kernel, receiveTime, p.send)
-	s.replyWait += receiveTime.Sub(arrival)
+	s.countReplyWait(s.waits.at(receiveTime), receiveTime.Sub(arrival))
 	if arrival.After(p.expiry) {
 		s.mu.Unlock()
 		e.late.Add(1)

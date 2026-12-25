@@ -15,7 +15,7 @@ import (
 )
 
 // policyNames are the policies that the tests of all of them run.
-var policyNames = []string{"queue"}
+var policyNames = []string{"queue", "standing"}
 
 // usePolicy makes New use a policy until the test ends.
 func usePolicy(t testing.TB, name string) {
@@ -32,6 +32,7 @@ func TestPolicyName(t *testing.T) {
 		expected    bool // New succeeds
 	}{
 		{"positive: queue", "queue", true},
+		{"positive: standing", "standing", true},
 		{"corner: none is queue", "", true},
 		{"negative: unknown", "foo", false},
 		{"boundary: a capital letter", "Queue", false},
@@ -128,7 +129,9 @@ func (m *modelLoad) step(e *Engine, at time.Duration) {
 		s.active[benchAddr(i)] = 1
 	}
 	s.packets += uint64(math.Round(sent))
-	s.sendWait += time.Duration(waiting * float64(modelStep))
+	wait := time.Duration(waiting * float64(modelStep))
+	s.sendWait += wait
+	s.waits.at(time.Now()).send += wait
 }
 
 // TestPolicies runs every policy in the real governor, over modelLoad, in

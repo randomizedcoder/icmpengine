@@ -112,7 +112,7 @@ All table-driven, with `description` and `expected`, in
 
 | kind | description | expected |
 |---|---|---|
-| positive | `queue` | accepted |
+| positive | `queue`, `standing` | accepted |
 | corner | none | `queue` |
 | negative | `foo` | `New` fails |
 | boundary | `Queue` | `New` fails |
@@ -143,6 +143,31 @@ socket sends 110k a second, and what is offered beyond that waits.
 | corner | S2: a burst every other 10 s | at most 18 changes |
 | corner | no socket can be opened | stays 1; one warning a minute |
 | corner | a burst after a minute without Pings | up within 2 s |
+
+`TestStandingSample`: the standing queues over 25 slots of 10 ms.
+
+| kind | description | expected |
+|---|---|---|
+| positive | 20 packets, or 200 replies, waiting all the time | 20; 200 |
+| positive | 20 packets over 2 sockets | 10 per socket |
+| positive | packets and replies through the engine, in a batch and one by one | their waits |
+| negative | 60 wait for 8 ms of every 40, as in S1 | 0 |
+| negative | replies without a kernel timestamp | reply queue 0 |
+| boundary | nothing in 2 slots; in 3 slots | the queue; 0 |
+| corner | no packets; sampled twice with nothing between | 0 |
+| corner | old slots in the ring, from 1 s or exactly 320 ms ago | ignored |
+| corner | a wait of 500 ms ends in one slot | does not raise it |
+| corner | replies read before the latest slot began | count in that slot |
+
+`TestStandingPolicy`: the rows of `TestQueuePolicy` that depend on the limits, 8 to
+send and 64 to read, and
+
+| kind | description | expected |
+|---|---|---|
+| negative | a mean queue of 64 that does not stand | stays 1 |
+
+`TestSampleRaces`: every policy decides on samples taken while 8 Pings send and move
+between shards; the samples hold every packet once.
 
 `TestPressureSample`: In an interval of 250 ms.
 
@@ -224,5 +249,6 @@ governor's sample: 0 allocations.
 shard, or not count down there; growth that publishes the number before the
 sockets, leaks sockets on failure or ignores the context; a policy without the
 reply queue, the two samples, the wait after a failure, or a longer wait after a
-wrong try; a governor that does not tell it of a failure; replies to unknown
+wrong try; a governor that does not tell it of a failure; the shortest or the fourth shortest slot;
+slots without their number, or a wait in the wrong one; replies to unknown
 requests left out of the reply queue.

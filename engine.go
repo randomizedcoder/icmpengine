@@ -319,6 +319,7 @@ type Engine struct {
 	// shards hold the outstanding requests, one shard per socket index; see
 	// shardFor. No packet takes Engine.mu.
 	shards []*trackerShard
+	epoch  time.Time // of the shards' waitSlots
 	// onBatchLock, if set, is called each time handleBatch takes a shard's
 	// lock. Tests set it, before Start.
 	onBatchLock func()
@@ -435,12 +436,13 @@ func New(opts ...Option) (*Engine, error) {
 	// The nonces, and the first sequence number, must not be guessable from
 	// outside: a reply is matched on them.
 	shards := make([]*trackerShard, c.nSockets)
+	epoch := time.Now()
 	for i := range shards {
 		var seed [32]byte
 		if _, err := crand.Read(seed[:]); err != nil {
 			return nil, fmt.Errorf("icmpengine: seeding the nonce generator: %w", err)
 		}
-		shards[i] = newTrackerShard(c.backend, seed)
+		shards[i] = newTrackerShard(c.backend, seed, epoch)
 	}
 
 	e := &Engine{
@@ -468,6 +470,7 @@ func New(opts ...Option) (*Engine, error) {
 		pid:          os.Getpid() & 0xffff,
 		sockets:      make(map[protocol][]*icmp.PacketConn),
 		shards:       shards,
+		epoch:        epoch,
 		available:    make(map[protocol]bool),
 	}
 	e.inUse.Store(int32(inUse))                        //nolint:gosec // at most maxSockets

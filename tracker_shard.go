@@ -43,15 +43,27 @@ type trackerShard struct {
 	// replies waited to be read. See samplePressure.
 	packets             uint64
 	sendWait, replyWait time.Duration
+	waits               waitSlots // the same waits, by time
 }
 
-func newTrackerShard(b Backend, seed [32]byte) *trackerShard {
-	return &trackerShard{
+// newTrackerShard returns an empty shard. All of an engine have the same epoch.
+func newTrackerShard(b Backend, seed [32]byte, epoch time.Time) *trackerShard {
+	s := &trackerShard{
 		wake:   make(chan struct{}, 1),
 		queue:  newExpiryTracker(b),
 		nonces: mrand.NewChaCha8(seed),
 		active: make(map[netip.Addr]int),
+		waits:  waitSlots{epoch: epoch},
 	}
+	s.waits.cur = &s.waits.ring[0]
+	return s
+}
+
+// countReplyWait counts how long a reply waited to be read, in the slot of the
+// time when it was. The caller holds s.mu.
+func (s *trackerShard) countReplyWait(slot *waitSlot, d time.Duration) {
+	s.replyWait += d
+	slot.reply += d
 }
 
 // shardFor returns the shard, and so the socket, that a request to addr is to

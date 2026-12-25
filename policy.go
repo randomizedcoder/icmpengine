@@ -54,6 +54,8 @@ func newPolicy(name string, limit int) (policy, error) {
 	switch name {
 	case "", "queue":
 		return newQueuePolicy(limit), nil
+	case "standing":
+		return newStandingPolicy(limit), nil
 	}
 	return nil, fmt.Errorf("icmpengine: unknown policy %q for the number of sockets", name)
 }

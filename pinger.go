@@ -294,7 +294,7 @@ func (e *Engine) finishPing(ps *pingSend) {
 func (e *Engine) leaveShard(ps *pingSend) {
 	s := ps.shard
 	s.mu.Lock()
-	ps.countWait(s)
+	ps.countWait(s, s.waits.cur)     // that is recent enough, and saves a look at the clock
 	s.queue.removeEntry(&ps.pending) // does nothing if it is not in there
 	if s.active[ps.addr]--; s.active[ps.addr] <= 0 {
 		delete(s.active, ps.addr)
@@ -423,9 +423,13 @@ type pingSend struct {
 }
 
 // countWait tells s, the Ping's shard, how long the Ping's packets have waited to
-// be sent since the last time. It waits for a moment when s.mu is held anyway.
-func (ps *pingSend) countWait(s *trackerShard) {
+// be sent since the last time. It waits for a moment when s.mu is held anyway, the
+// turn of the Ping's next packet. So a wait counts in slot, the time of that turn.
+// Pings whose packets come in a bunch have their next turns in one too, so that
+// tells bunches from a queue as well as the time of the wait itself.
+func (ps *pingSend) countWait(s *trackerShard, slot *waitSlot) {
 	s.sendWait += ps.sendWait
+	slot.send += ps.sendWait
 	ps.sendWait = 0
 }
 
@@ -456,9 +460,9 @@ func (e *Engine) sendPacket(ps *pingSend, i int, drop bool) (sendStatus, *ICMPEr
 		s.mu.Unlock()
 		return sendStopped, nil, nil
 	}
-	ps.countWait(s)
-	s.packets++
 	send := time.Now()
+	ps.countWait(s, s.waits.at(send))
+	s.packets++
 	// The packet before has resolved, so nobody else has the entry.
 	p := &ps.pending
 	*p = pending{addr: addr, seq: seq, send: send, expiry: send.Add(timeout), fakeDrop: drop, sink: &ps.sink, pkt: i, wire: ps.wire}

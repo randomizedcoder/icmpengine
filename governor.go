@@ -29,6 +29,9 @@ type pressureSample struct {
 	// sendWait and replyWait are how long all packets together waited to be
 	// sent, and all replies to be read.
 	sendWait, replyWait time.Duration
+	// standSend and standReply are the packets that stood to be sent, and the
+	// replies that stood to be read, during the last governorTick.
+	standSend, standReply float64
 }
 
 // queues returns the mean number of packets waiting to be sent, and of replies
@@ -80,6 +83,8 @@ func (e *Engine) governor() {
 // samplePressure takes what the shards counted since the last call, interval ago.
 func (e *Engine) samplePressure(interval time.Duration) pressureSample {
 	sum := pressureSample{interval: interval}
+	var slots [standingSlots]waitSlot
+	now := int64(time.Since(e.epoch) / slotTime)
 	for _, s := range e.shards {
 		s.mu.Lock()
 		sum.active += len(s.active)
@@ -87,8 +92,10 @@ func (e *Engine) samplePressure(interval time.Duration) pressureSample {
 		sum.sendWait += s.sendWait
 		sum.replyWait += s.replyWait
 		s.packets, s.sendWait, s.replyWait = 0, 0, 0
+		s.waits.take(now, &slots)
 		s.mu.Unlock()
 	}
+	sum.standSend, sum.standReply = standing(&slots)
 	return sum
 }
 

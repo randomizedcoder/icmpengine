@@ -139,6 +139,15 @@ when idle, and opens or stops using sockets. Independent of the strategy:
   what the 4 achieved. The only way to know is to try. The first try comes after 30 s;
   each one that proves wrong doubles the wait, up to 16 minutes.
 
+**How a standing queue is seen without counting it.** Each shard sums the waits in
+slots of 10 ms, 25 to a sample. A slot's sum divided by 10 ms is its mean queue, and
+the standing queue is the third shortest of the 25: two slots in which the process was
+held up do not hide a queue. A reply counts when it is read. A packet to be sent counts
+at the Ping's next turn, when the Ping has the shard's lock anyway: Pings whose packets
+come in a bunch have their next turns in a bunch too, so a bunch stays one. The price
+is about 40 ns a packet in `BenchmarkPing`, 4 % of a benchmark that sends nothing, and
+0.2 % of the 20 µs that a real packet costs. The limit set for it was 2 %.
+
 They differ in this:
 
 | | queue | standing | climb |

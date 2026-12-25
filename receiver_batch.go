@@ -62,11 +62,13 @@ func (e *Engine) handleBatch(s *trackerShard, msgs []rxMsg, receiveTime time.Tim
 	results := sc.results[:0]
 	var rejected, late uint64
 
+	var slot *waitSlot // set if there is a reply to count
 	if anyParsed {
 		s.mu.Lock()
 		if e.onBatchLock != nil {
 			e.onBatchLock()
 		}
+		slot = s.waits.at(receiveTime)
 	}
 	for i, k := range keys {
 		res := batchResult{}
@@ -78,14 +80,14 @@ func (e *Engine) handleBatch(s *trackerShard, msgs []rxMsg, receiveTime time.Tim
 		switch {
 		case !ok:
 			res.outcome = batchUnknown
-			s.replyWait += unknownDelay(msgs[i].meta.kernel, receiveTime) //nolint:gosec // bce:ok keys and msgs have the same length
+			s.countReplyWait(slot, unknownDelay(msgs[i].meta.kernel, receiveTime)) //nolint:gosec // bce:ok keys and msgs have the same length
 		case !replyMatches(p, msgs[i].b, proto): //nolint:gosec // bce:ok keys and msgs have the same length
 			res.outcome = batchRejected
 			rejected++
 		default:
 			arrival, stamped := arrivalTime(msgs[i].meta.kernel, receiveTime, p.send) //nolint:gosec // bce:ok as above
 			res.stamped, res.delay = stamped, receiveTime.Sub(arrival)
-			s.replyWait += res.delay // 0 if not stamped
+			s.countReplyWait(slot, res.delay) // 0 if not stamped
 			if arrival.After(p.expiry) {
 				res.outcome, res.late = batchLate, arrival.Sub(p.expiry)
 				late++
