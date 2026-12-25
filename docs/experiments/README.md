@@ -22,6 +22,8 @@ results; [engine-load.md](../engine-load.md) describes the test bed, the rows
 | [Fewer sockets without losing replies](shrink-loss.md) | 2026-12-25 | A try of fewer sockets lost replies in 11 of 12 cases, and now in none of 6, at no cost that shows. 2 sockets can still overflow without a try |
 | [Growing before a receive buffer overflows, the calibration](grow-by-fill-calibration.md) | 2026-12-25 | 4 sockets hold the pulses that overflow 2 in H0: no drop, 42 % full at most. A light load in bunches stays below the limit |
 | [Growing before a receive buffer overflows](grow-by-fill.md) | 2026-12-25 | Not run yet |
+| [Scaling up and down, in cycles](scale-cycles.md) | 2026-12-25 | Not run yet |
+| [Scaling up and down for 4 hours](scale-cycles-soak.md) | 2026-12-25 | Not run yet |
 
 ## Adding one
 
