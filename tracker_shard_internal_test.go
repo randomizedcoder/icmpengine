@@ -5,12 +5,17 @@ import (
 	"errors"
 	"fmt"
 	"math/rand/v2"
+	"net"
 	"net/netip"
+	"os"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"testing/synctest"
 	"time"
+
+	"golang.org/x/net/icmp"
 )
 
 // inShard returns n addresses whose requests shard (of shards) holds.
@@ -93,151 +98,206 @@ func TestShardFor(t *testing.T) {
 	}
 }
 
-// TestHandleBatchShards checks handleBatch when the replies of a batch belong
-// to several of 4 shards: which requests they answer, and how often it takes a
-// lock.
-func TestHandleBatchShards(t *testing.T) {
-	const shards, perShard, payload = 4, 32, 8
-	targets := make([]netip.Addr, 0, shards*perShard) // targets[s*perShard+i] is target i of shard s
-	for s := range shards {
-		targets = append(targets, inShard(s, shards, perShard)...)
-	}
-	at := func(shard, i int) int { return shard*perShard + i }
-	unasked := inShard(2, shards, perShard+1)[perShard] // no request to it
+// fakeBatchSocket is a fakeSocket that also reads in batches.
+type fakeBatchSocket struct {
+	fakeSocket
+	batches chan fakeBatch
+}
 
+type fakeBatch struct {
+	msgs []rxMsg
+	err  error
+}
+
+func (f *fakeBatchSocket) batchSize() int { return 32 }
+
+func (f *fakeBatchSocket) readBatch() ([]rxMsg, error) {
+	timer := time.NewTimer(time.Until(f.deadline))
+	defer timer.Stop()
+	select {
+	case b := <-f.batches:
+		return b.msgs, b.err
+	case <-timer.C:
+		return nil, os.ErrDeadlineExceeded
+	}
+}
+
+// TestReplyShard checks where a receiver looks for the request that a reply or
+// an ICMP error is about: in the shard of the socket it reads, whatever the
+// address says. The engine has 4 sockets with 3 receivers each. Every row runs
+// with a receiver that reads one datagram at a time and one that reads batches.
+func TestReplyShard(t *testing.T) {
+	const shards, perSocket, payload = 4, 3, 8
 	type kind uint8
 	const (
 		good kind = iota
 		badNonce
-		unknown // from an address with nothing outstanding, in shard 2
 		short
 		late
+		queued     // an ICMP error in the socket's error queue
+		failedSend // the same, but a send on the socket fails before a receiver sees it
 	)
 	type msg struct {
-		target int
-		kind   kind
+		request int
+		kind    kind
 	}
-	run := func(n int, target func(i int) int) []msg {
+	n := func(n int) []msg {
 		ms := make([]msg, n)
 		for i := range ms {
-			ms[i].target = target(i)
+			ms[i].request = i
 		}
 		return ms
 	}
 	type result struct {
-		successes, locks int
-		rejected, late   uint64
+		successes, failures int
+		locks               int // by a batch
+		rejected, late      uint64
 	}
 	tests := []struct {
 		description string
+		shard       int // of the 32 requests
+		hashed      int // the shard their addresses hash to
+		receiver    int // the one that reads msgs
 		msgs        []msg
 		expected    result
 	}{
-		{
-			"positive: 32 replies, all from one shard",
-			run(32, func(i int) int { return at(1, i) }), result{successes: 32, locks: 1},
-		},
-		{
-			"positive: 32 replies alternating between 2 shards",
-			run(32, func(i int) int { return at(i%2, i/2) }), result{successes: 32, locks: 32},
-		},
-		{
-			"positive: a run from each of the 4 shards",
-			run(32, func(i int) int { return at(i/8, i%8) }), result{successes: 32, locks: 4},
-		},
-		{
-			"negative: a reply with the wrong nonce",
-			[]msg{{at(0, 0), good}, {at(0, 1), badNonce}, {at(1, 0), badNonce}, {at(1, 1), good}},
-			result{successes: 2, locks: 2, rejected: 2},
-		},
-		{
-			"negative: from an address with nothing outstanding, in another shard",
-			[]msg{{at(0, 0), good}, {0, unknown}, {at(0, 1), good}},
-			result{successes: 2, locks: 3},
-		},
-		{"boundary: an empty batch", nil, result{}},
-		{"boundary: a batch of 1", []msg{{at(3, 0), good}}, result{successes: 1, locks: 1}},
-		{"boundary: only a datagram that cannot be parsed", []msg{{0, short}}, result{}},
-		{
-			"corner: the same reply twice in one batch",
-			[]msg{{at(0, 0), good}, {at(0, 0), good}}, result{successes: 1, locks: 1},
-		},
-		{
-			"corner: datagrams that cannot be parsed between good ones",
-			[]msg{{0, short}, {at(0, 0), good}, {0, short}, {at(0, 1), good}, {0, short}},
-			result{successes: 2, locks: 1},
-		},
-		{
-			"corner: a late reply between good ones from another shard",
-			[]msg{{at(0, 0), good}, {at(1, 0), late}, {at(0, 1), good}},
-			result{successes: 2, locks: 3, late: 1},
-		},
+		{"positive: a reply read by the request's socket", 2, 2, 6, n(1), result{successes: 1, locks: 1}},
+		{"positive: 32 replies in one batch", 1, 1, 3, n(32), result{successes: 32, locks: 1}},
+		{"negative: a reply read by another socket", 2, 2, 3, n(1), result{locks: 1}},
+		{"negative: a reply read by the socket the address hashes to, not the request's", 2, 1, 3, n(1), result{locks: 1}},
+		{"negative: a reply with the wrong nonce between good ones", 0, 0, 0, []msg{{0, good}, {1, badNonce}, {2, good}}, result{successes: 2, locks: 1, rejected: 1}},
+		{"negative: an ICMP error in another socket's queue", 2, 2, 3, []msg{{0, queued}}, result{}},
+		{"boundary: an empty batch", 0, 0, 0, nil, result{}},
+		{"boundary: the first receiver of the first socket", 0, 0, 0, n(1), result{successes: 1, locks: 1}},
+		{"boundary: the last receiver of the first socket", 0, 0, 2, n(1), result{successes: 1, locks: 1}},
+		{"boundary: the first receiver of the second socket", 1, 1, 3, n(1), result{successes: 1, locks: 1}},
+		{"boundary: the last receiver of the last socket", 3, 3, 11, n(1), result{successes: 1, locks: 1}},
+		{"corner: the address hashes to another shard, as after a change of the number of sockets", 0, 3, 1, n(32), result{successes: 32, locks: 1}},
+		{"corner: only datagrams that cannot be parsed", 0, 0, 0, []msg{{0, short}, {1, short}}, result{}},
+		{"corner: datagrams that cannot be parsed between good ones", 0, 0, 0, []msg{{0, short}, {1, good}, {2, short}, {3, good}, {4, short}}, result{successes: 2, locks: 1}},
+		{"corner: the same reply twice", 0, 0, 0, []msg{{0, good}, {0, good}}, result{successes: 1, locks: 1}},
+		{"corner: a late reply between good ones", 0, 0, 0, []msg{{0, good}, {1, late}, {2, good}}, result{successes: 2, locks: 1, late: 1}},
+		{"corner: an ICMP error in the socket's queue, the address hashes to another shard", 2, 1, 6, []msg{{0, queued}}, result{failures: 1}},
+		{"corner: a failed send finds another request's ICMP error, the address hashes to another shard", 2, 1, 6, []msg{{0, failedSend}}, result{failures: 1}},
 	}
+
+	origWrite, origQueue := writePacket, sendErrQueue
+	t.Cleanup(func() { writePacket, sendErrQueue = origWrite, origQueue })
+
 	for _, tc := range tests {
-		t.Run(tc.description, func(t *testing.T) {
-			e := sendEngine(t, WithSockets(shards), WithFakeSuccess(true))
-			for _, s := range e.shards {
-				s.expirerRun = true // it is not: nothing may time out here
-			}
-			var got result
-			e.onBatchLock = func() { got.locks++ }
-
-			sends := make([]*benchPing, len(targets))
-			for i, a := range targets {
-				p := newBenchPing(a)
-				p.ps.shard = e.shardFor(a)
-				p.ps.wire = echoHeaderLen + payload
-				p.ps.base = sequence(i) //nolint:gosec // small
-				if st, _, err := e.sendPacket(&p.ps, 0, true); st != sendOK || err != nil {
-					t.Fatalf("sendPacket = %v, %v", st, err)
-				}
-				p.ps.pending.nonce = replyNonce
-				sends[i] = p
-			}
-			now := time.Now()
-			msgs := make([]rxMsg, len(tc.msgs))
-			answered := map[int]bool{}
-			for i, m := range tc.msgs {
-				b, from := matchingReply(proto4, sequence(m.target), payload), targets[m.target] //nolint:gosec // small
-				switch m.kind {
-				case good:
-					answered[m.target] = true
-				case badNonce:
-					b[echoHeaderLen] ^= 1
-				case unknown:
-					from = unasked
-				case short:
-					b = b[:echoHeaderLen-1]
-				case late:
-					sends[m.target].ps.pending.expiry = now.Add(-time.Second)
-				}
-				msgs[i] = rxMsg{b: b, addr: from}
-			}
-
-			e.handleBatch(msgs, now, proto4, 0, newBatchScratch(max(len(msgs), 1)))
-
-			for i, p := range sends {
-				select {
-				case r := <-p.ps.sink.results:
-					got.successes++
-					if r.outcome != resultSuccess || !answered[i] {
-						t.Errorf("target %d got %+v, answered: %t", i, r, answered[i])
+		for _, batch := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s, batch: %t", tc.description, batch), func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					e := sendEngine(t, WithSockets(shards), WithReceivers(perSocket, perSocket), WithFakeSuccess(true))
+					for _, s := range e.shards {
+						s.expirerRun = true // it is not: nothing may time out here
 					}
-				default:
-				}
-			}
-			got.rejected, got.late = e.RejectedReplies(), e.LateReplies()
-			if got != tc.expected {
-				t.Errorf("%+v, want %+v", got, tc.expected)
-			}
-			left := 0
-			for _, s := range e.shards {
-				left += s.queue.len()
-			}
-			if want := len(targets) - tc.expected.successes; left != want {
-				t.Errorf("%d requests outstanding, want %d", left, want)
-			}
-		})
+					var got result
+					e.onBatchLock = func() { got.locks++ }
+
+					targets := inShard(tc.hashed, shards, 33)
+					sends := make([]*benchPing, 32)
+					for i := range sends {
+						p := newBenchPing(targets[i])
+						p.ps.shard = e.shards[tc.shard]
+						p.ps.wire = echoHeaderLen + payload
+						p.ps.base = sequence(i) //nolint:gosec // small
+						if st, _, err := e.sendPacket(&p.ps, 0, true); st != sendOK || err != nil {
+							t.Fatalf("sendPacket = %v, %v", st, err)
+						}
+						p.ps.pending.nonce = replyNonce
+						sends[i] = p
+					}
+
+					fs := &fakeBatchSocket{
+						fakeSocket: fakeSocket{ch: make(chan readResult, 32), errq: make(chan icmpErrorEvent, 1)},
+						batches:    make(chan fakeBatch, 1),
+					}
+					var socket socketReader = &fs.fakeSocket
+					if batch {
+						socket = fs
+					}
+					var msgs []rxMsg
+					resolved := map[int]pingOutcome{}
+					for _, m := range tc.msgs {
+						p := &sends[m.request].ps
+						b := matchingReply(proto4, sequence(m.request), payload) //nolint:gosec // small
+						switch m.kind {
+						case good:
+							resolved[m.request] = resultSuccess
+						case badNonce:
+							b[echoHeaderLen] ^= 1
+						case short:
+							b = b[:echoHeaderLen-1]
+						case late:
+							p.pending.expiry = time.Now().Add(-time.Second)
+						case queued, failedSend:
+							resolved[m.request] = resultFailed
+							fs.errq <- icmpErrorEvent{
+								dst: p.addr, seq: sequence(m.request), hasSeq: true, nonce: replyNonce, hasNonce: true, //nolint:gosec // small
+								err: ICMPError{Kind: Unreachable},
+							}
+							if m.kind == queued {
+								fs.ch <- readResult{err: syscall.EHOSTUNREACH}
+								fs.batches <- fakeBatch{err: syscall.EHOSTUNREACH}
+								continue
+							}
+							// The kernel rejects a send to another target.
+							writePacket = func(*icmp.PacketConn, []byte, *net.UDPAddr) error { return syscall.EMSGSIZE }
+							sendErrQueue = func(protocol, *icmp.PacketConn) socketReader { return &fs.fakeSocket }
+							e.fakeSuccess = false
+							other := pingSend{
+								addr: targets[32], shard: e.shards[tc.shard], socket: new(icmp.PacketConn), proto: proto4,
+								pkt: newEchoPacket(1, proto4, payload), sink: newPingSink(), timeout: time.Hour, wire: echoHeaderLen + payload,
+							}
+							if st, ie, err := e.sendPacket(&other, 0, false); st != sendFailed || ie == nil || err != nil {
+								t.Errorf("sendPacket = %v, %v, %v; want it rejected", st, ie, err)
+							}
+							continue
+						}
+						msgs = append(msgs, rxMsg{b: b, addr: p.addr})
+						if !batch {
+							fs.ch <- readResult{data: b, peer: &net.UDPAddr{IP: p.addr.AsSlice()}}
+						}
+					}
+					if batch && (len(msgs) > 0 || len(tc.msgs) == 0) {
+						fs.batches <- fakeBatch{msgs: msgs}
+					}
+					e.receiversWG.Add(1)
+					go e.receiver(proto4, tc.receiver, socket)
+					time.Sleep(time.Second)
+					synctest.Wait()
+
+					for i, p := range sends {
+						select {
+						case r := <-p.ps.sink.results:
+							if want, ok := resolved[i]; !ok || r.outcome != want {
+								t.Errorf("request %d got %+v, want outcome %v (any: %t)", i, r, want, ok)
+							}
+							if r.outcome == resultSuccess {
+								got.successes++
+							} else {
+								got.failures++
+							}
+						default:
+						}
+					}
+					got.rejected, got.late = e.RejectedReplies(), e.LateReplies()
+					want := tc.expected
+					if !batch {
+						want.locks = 0
+					}
+					if got != want {
+						t.Errorf("%+v, want %+v", got, want)
+					}
+					if left, want := e.shards[tc.shard].queue.len(), len(sends)-want.successes-want.failures; left != want {
+						t.Errorf("%d requests outstanding, want %d", left, want)
+					}
+					e.cancel()
+					e.receiversWG.Wait()
+				})
+			})
+		}
 	}
 }
 
@@ -404,12 +464,12 @@ func TestShardRaces(t *testing.T) {
 	}
 	reply := func(e *Engine) func(sequence, netip.Addr) {
 		return func(seq sequence, a netip.Addr) {
-			e.handleBatch([]rxMsg{{b: echoReply(seq, echoHeaderLen), addr: a}}, time.Now(), proto4, 0, newBatchScratch(1))
+			e.handleBatch(e.shardFor(a), []rxMsg{{b: echoReply(seq, echoHeaderLen), addr: a}}, time.Now(), proto4, 0, newBatchScratch(1))
 		}
 	}
 	icmpError := func(e *Engine) func(sequence, netip.Addr) {
 		return func(seq sequence, a netip.Addr) {
-			e.handleICMPError(icmpErrorEvent{dst: a, seq: seq, hasSeq: true, err: ICMPError{Kind: Unreachable}})
+			e.handleICMPError(e.shardFor(a), icmpErrorEvent{dst: a, seq: seq, hasSeq: true, err: ICMPError{Kind: Unreachable}})
 		}
 	}
 	// pingUntilClosed pings from 64 goroutines until the engine refuses.
@@ -565,7 +625,7 @@ func TestShardRaces(t *testing.T) {
 							m := p.register(t, e)
 							p.ps.pending.wrote.Store(time.Now().UnixNano())
 							m.meta.kernel = time.Now().Round(0)
-							e.handleBatch([]rxMsg{m}, time.Now(), proto4, g%2, p.sc)
+							e.handleBatch(p.ps.shard, []rxMsg{m}, time.Now(), proto4, g%2, p.sc)
 							p.taken(t)
 						}
 						p.ps.shard.mu.Lock() // no registerPing, so no finishPing

@@ -107,7 +107,7 @@ func TestHandleReplyRejects(t *testing.T) {
 				arm()
 				p, _ := e.shards[0].queue.get(addr, 7)
 				for _, b := range tc.replies {
-					e.handleReply(b, 64, peer, now, proto4, 0)
+					e.handleReply(e.shards[0], b, 64, peer, now, proto4, 0)
 				}
 				got := result{delivered: len(p.sink.results), rejected: e.RejectedReplies(), left: e.shards[0].queue.len()}
 				if got != tc.expected {
@@ -157,7 +157,7 @@ func TestHandleICMPErrorNonce(t *testing.T) {
 			e, arm := replyEngine(t, tc.addr, 7, tc.payload, false)
 			arm()
 			p, _ := e.shards[0].queue.get(tc.addr, 7)
-			e.handleICMPError(icmpErrorEvent{
+			e.handleICMPError(e.shards[0], icmpErrorEvent{
 				dst: tc.addr, seq: 7, hasSeq: true, nonce: tc.nonce, hasNonce: tc.quoted,
 				err: ICMPError{Kind: Unreachable},
 			})
@@ -189,12 +189,12 @@ func TestPingUnverifiedICMPError(t *testing.T) {
 		nonce uint64
 	}
 	icmpErr := func(e *Engine, p packet, quoted bool, kind ICMPErrorKind) {
-		e.handleICMPError(icmpErrorEvent{dst: p.addr, seq: p.seq, hasSeq: true, nonce: p.nonce, hasNonce: quoted, err: ICMPError{Kind: kind}})
+		e.handleICMPError(e.shards[0], icmpErrorEvent{dst: p.addr, seq: p.seq, hasSeq: true, nonce: p.nonce, hasNonce: quoted, err: ICMPError{Kind: kind}})
 	}
 	reply := func(e *Engine, p packet) {
 		b := matchingReply(proto4, p.seq, 56)
 		binary.BigEndian.PutUint64(b[echoHeaderLen:], p.nonce)
-		e.handleReply(b, -1, &net.UDPAddr{IP: net.IP(p.addr.AsSlice())}, time.Now(), proto4, 0)
+		e.handleReply(e.shards[0], b, -1, &net.UDPAddr{IP: net.IP(p.addr.AsSlice())}, time.Now(), proto4, 0)
 	}
 	tests := []struct {
 		description string
@@ -388,7 +388,7 @@ func TestPingIgnoresForgedReply(t *testing.T) {
 				good := matchingReply(proto4, seq, DefaultPayloadSize)
 				binary.BigEndian.PutUint64(good[echoHeaderLen:], p.nonce)
 				for _, b := range tc.inject(good) {
-					e.handleReply(b, -1, peer, time.Now(), proto4, 0)
+					e.handleReply(e.shards[0], b, -1, peer, time.Now(), proto4, 0)
 				}
 				r := <-done
 				if got := (result{r.Successes, r.Failures, e.RejectedReplies()}); got != tc.expected {

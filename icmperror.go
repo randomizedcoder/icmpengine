@@ -123,17 +123,18 @@ func verifyICMPError(p *pending, ev icmpErrorEvent) errorTrust {
 }
 
 // handleICMPError resolves the outstanding echo request an ICMP error refers
-// to, so its Ping records the failure immediately instead of at timeout.
+// to, so its Ping records the failure immediately instead of at timeout. s is
+// the shard of the socket whose error queue held it: the one that sent the
+// request.
 // Events for unknown (addr, seq) — stale, already answered, or already timed
 // out — are dropped.
-func (e *Engine) handleICMPError(ev icmpErrorEvent) {
+func (e *Engine) handleICMPError(s *trackerShard, ev icmpErrorEvent) {
 	if !ev.hasSeq {
 		if e.debugOn() {
 			e.logger.Debug("icmp error without sequence ignored", "dst", ev.dst, "err", ev.err)
 		}
 		return
 	}
-	s := e.shardFor(ev.dst) // bce:ok socketIndex is below its n
 	s.mu.Lock()
 	p, ok := s.queue.get(ev.dst, ev.seq)
 	if !ok {

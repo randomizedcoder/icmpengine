@@ -67,51 +67,43 @@ func (p *benchPing) taken(b testing.TB) {
 // roundTrip registers a request and matches its reply.
 func (p *benchPing) roundTrip(b testing.TB, e *Engine) {
 	p.msg[0] = p.register(b, e)
-	e.handleBatch(p.msg[:], time.Now(), proto4, 0, p.sc)
+	e.handleBatch(p.ps.shard, p.msg[:], time.Now(), proto4, 0, p.sc)
 	p.taken(b)
 }
 
 // BenchmarkHandleBatch measures matching a batch of replies, per reply. The
 // requests they answer are registered with the clock stopped, 2,048 at a time.
-// The targets are either all of one socket (of 4) or of all of them.
+// The targets are all of one socket (of 4), as a receiver's always are.
 func BenchmarkHandleBatch(b *testing.B) {
 	const sockets, requests = 4, 2048
-	for _, mixed := range []bool{false, true} {
-		from := "one"
-		if mixed {
-			from = "mixed"
-		}
-		for _, size := range []int{1, 8, 32} {
-			b.Run(fmt.Sprintf("sockets=%s/batch=%d", from, size), func(b *testing.B) {
-				e := sendEngine(b, WithSockets(sockets), WithFakeSuccess(true))
-				var pings []*benchPing
-				for i := 0; len(pings) < requests; i++ {
-					if a := benchAddr(i); mixed || socketIndex(a, sockets) == 0 {
-						pings = append(pings, newBenchPing(a))
-					}
+	for _, size := range []int{1, 8, 32} {
+		b.Run(fmt.Sprintf("sockets=one/batch=%d", size), func(b *testing.B) {
+			e := sendEngine(b, WithSockets(sockets), WithFakeSuccess(true))
+			pings := make([]*benchPing, 0, requests)
+			for _, a := range inShard(0, sockets, requests) {
+				pings = append(pings, newBenchPing(a))
+			}
+			msgs := make([]rxMsg, requests)
+			sc := newBatchScratch(size)
+			b.ReportAllocs()
+			b.ResetTimer()
+			for done := 0; done < b.N; done += requests {
+				b.StopTimer()
+				for i, p := range pings {
+					msgs[i] = p.register(b, e)
 				}
-				msgs := make([]rxMsg, requests)
-				sc := newBatchScratch(size)
-				b.ReportAllocs()
-				b.ResetTimer()
-				for done := 0; done < b.N; done += requests {
-					b.StopTimer()
-					for i, p := range pings {
-						msgs[i] = p.register(b, e)
-					}
-					now := time.Now()
-					b.StartTimer()
-					for n := 0; n < requests; n += size {
-						e.handleBatch(msgs[n:n+size], now, proto4, 0, sc)
-					}
-					b.StopTimer()
-					for _, p := range pings {
-						p.taken(b)
-					}
-					b.StartTimer()
+				now := time.Now()
+				b.StartTimer()
+				for n := 0; n < requests; n += size {
+					e.handleBatch(e.shards[0], msgs[n:n+size], now, proto4, 0, sc)
 				}
-			})
-		}
+				b.StopTimer()
+				for _, p := range pings {
+					p.taken(b)
+				}
+				b.StartTimer()
+			}
+		})
 	}
 }
 

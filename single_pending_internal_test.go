@@ -35,7 +35,7 @@ func TestSinglePending(t *testing.T) {
 		return func(_ netip.Addr, n int) (time.Duration, bool) { return rtt, n == i }
 	}
 	icmpErr := func(e *Engine, seq sequence) {
-		e.handleICMPError(icmpErrorEvent{dst: target, seq: seq, hasSeq: true, err: ICMPError{Kind: Unreachable}})
+		e.handleICMPError(e.shards[0], icmpErrorEvent{dst: target, seq: seq, hasSeq: true, err: ICMPError{Kind: Unreachable}})
 	}
 	tests := []struct {
 		description string
@@ -87,7 +87,7 @@ func TestSinglePending(t *testing.T) {
 			count:       2,
 			at:          12 * ms,
 			inject: func(e *Engine, _ context.CancelFunc) {
-				e.handleBatch([]rxMsg{{b: echoReply(firstPk, echoHeaderLen), addr: target}}, time.Now(), proto4, 0, newBatchScratch(1))
+				e.handleBatch(e.shards[0], []rxMsg{{b: echoReply(firstPk, echoHeaderLen), addr: target}}, time.Now(), proto4, 0, newBatchScratch(1))
 			},
 			expected: outcome{failures: 2, took: 20 * ms},
 		},

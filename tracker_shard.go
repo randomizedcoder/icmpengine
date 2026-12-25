@@ -7,11 +7,13 @@ import (
 	"time"
 )
 
-// trackerShard holds the outstanding requests of the targets that hash to it,
-// and the expirer that times them out. There is one per socket index, shared by
-// the IPv4 and the IPv6 socket with that index. The kernel delivers a reply to
-// the socket that sent its request, so the receivers of different sockets
-// rarely want the same shard.
+// trackerShard holds the outstanding requests sent from one socket, and the
+// expirer that times them out. There is one per socket index, shared by the
+// IPv4 and the IPv6 socket with that index. The kernel delivers a reply, or an
+// ICMP error, to the socket that sent the request, so a receiver looks only in
+// the shard of its own socket (receiverShard), and receivers of different
+// sockets never want the same lock. If a system gives a reply to other ping
+// sockets too, those do not find its request and ignore it.
 //
 // No code holds the locks of two shards, or one of them together with
 // Engine.mu.
@@ -47,8 +49,15 @@ func newTrackerShard(b Backend, seed [32]byte) *trackerShard {
 	}
 }
 
-// shardFor returns the shard of the requests to addr: the one with the index
-// of the socket they leave from.
+// shardFor returns the shard, and so the socket, that a request to addr is to
+// use. It is only for sending: what comes back is looked up in the shard of the
+// socket it came to.
 func (e *Engine) shardFor(addr netip.Addr) *trackerShard {
 	return e.shards[socketIndex(addr, len(e.shards))]
+}
+
+// receiverShard returns the shard of the socket that a family's index-th
+// receiver reads: the receivers of socket 0 come first; see startReceivers.
+func (e *Engine) receiverShard(proto protocol, index int) *trackerShard {
+	return e.shards[index/e.receivers[proto]]
 }

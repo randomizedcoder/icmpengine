@@ -60,7 +60,7 @@ Written before any optimisation, so that there is a "before".
 |---|---|---|
 | `BenchmarkSendRegister` (exists) | registering one request, no contention: about 221 ns on the dev machine | backends |
 | `BenchmarkHandleReply` (exists) | matching one reply: about 274 ns | payloads |
-| `BenchmarkHandleBatch` (new) | matching a batch, ns per reply | batch 1, 8, 32; all from one shard, or from mixed shards |
+| `BenchmarkHandleBatch` (new) | matching a batch, ns per reply | batch 1, 8, 32; all from one shard |
 | `BenchmarkTrackerContention` (new) | `RunParallel` goroutines that register a request and resolve it: the lock under load | shards 1, 2, 4, 8, 16, 64 × `-cpu 1,2,4,8` |
 | `BenchmarkPingShort` (new) | a whole Ping of 1 packet, fake success: the cost per Ping | sequential, parallel |
 | `BenchmarkExpirerWake` (new) | a push while the expirer sleeps | later expiry (no wake-up), sooner expiry (wake-up) |
@@ -171,16 +171,16 @@ type trackerShard struct {
 
 **One shard per socket index, and no new option.** `WithSockets(n)` gives n
 shards, and `shardFor(addr)` is `e.shards[socketIndex(addr, n)]`. The kernel
-delivers a reply to the socket that sent the request, so nearly every batch a
-receiver reads belongs to a single shard: one lock per batch as now, and
-receivers of different sockets do not meet. With the default of one socket
+delivers a reply to the socket that sent the request, so a receiver looks in the
+shard of its own socket (`receiverShard`): one lock per batch, and receivers of
+different sockets do not meet. With the default of one socket
 there is one shard, and nothing changes. The IPv4 and IPv6 sockets with the same
 index share a shard.
 
 | concern | how it is handled |
 |---|---|
 | "The soonest expiry does not shard cleanly" (the comment in `engine.go`) | It does not have to. Each shard has its own expirer, which needs only its own soonest. They start when needed and stop when idle, as now: at most n goroutines |
-| A reply whose source belongs to another shard (forged, or answered from another address) | Never assume the receiver's shard. `handleBatch` finds the shard of each reply's address and changes lock when it differs |
+| A reply whose source belongs to another shard (forged, or answered from another address) | It names no request in the shard of the socket it came to, and is ignored. (At first `handleBatch` found the shard of each reply's address and changed lock when it differed. Using the socket's shard takes 5 to 10 % off HandleBatch and 3 to 6 % off HandleReply, and lets an address move to another socket) |
 | Deadlock | No code holds two shard locks, or a shard lock together with `e.mu` |
 | Several Pings to one address | Same address, same shard: `(addr, seq)` stays unique, and `active` counts correctly |
 | Sequence numbers | Still engine-wide (`seqNext` is already atomic), so a late reply still cannot match a later Ping |
@@ -259,19 +259,27 @@ the times are exact and nothing sleeps.
 | corner | the same address 1,000 times | one shard |
 | corner | a link-local IPv6 address with and without a zone | the same shard |
 
-`TestHandleBatchShards` (step 3, 4 shards)
+`TestReplyShard` (4 sockets with 3 receivers each; every row runs with a receiver
+that reads single datagrams and with one that reads batches). It replaces
+`TestHandleBatchShards`, which had batches with replies for several shards.
 
 | kind | description | expected |
 |---|---|---|
-| positive | 32 replies, all from one shard | 32 successes; 1 lock taken |
-| positive | 32 replies alternating between 2 shards | 32 successes, each for its own Ping |
-| negative | a reply with the wrong nonce | rejected and counted; its request stays outstanding |
-| negative | a reply from an address with nothing outstanding, in another shard | ignored; the rest of the batch still matches |
+| positive | a reply read by the request's socket | 1 success; 1 lock taken |
+| positive | 32 replies in one batch | 32 successes; 1 lock taken |
+| negative | a reply read by another socket | ignored; the request stays outstanding |
+| negative | a reply read by the socket the address hashes to, not the request's | ignored; the request stays outstanding |
+| negative | a reply with the wrong nonce between good ones | rejected and counted; its request stays outstanding |
+| negative | an ICMP error in another socket's queue | ignored |
 | boundary | an empty batch | nothing happens; no lock taken |
-| boundary | a batch of 1 | 1 success |
-| corner | the same reply twice in one batch | 1 success; the second is unknown |
-| corner | unparsable datagrams between good ones | the good ones succeed |
-| corner | a late reply between good ones from another shard | counted as late; the good ones succeed |
+| boundary | the first and the last receiver of a socket | the shard of their own socket |
+| corner | the address hashes to another shard, as after a change of the number of sockets | found in the socket's shard |
+| corner | only datagrams that cannot be parsed | no lock taken |
+| corner | datagrams that cannot be parsed between good ones | the good ones succeed |
+| corner | the same reply twice | 1 success; the second is unknown |
+| corner | a late reply between good ones | counted as late; the good ones succeed |
+| corner | an ICMP error in the socket's queue | resolves the request in the socket's shard |
+| corner | a failed send finds another request's ICMP error | resolves that request, same shard |
 
 The locks are counted through a hook that only tests set.
 
@@ -318,8 +326,8 @@ within 10 s and no goroutine left.
 
 - A push that never signals `wake`.
 - `sleepUntil` set after the unlock.
-- `handleBatch` that uses the receiver's shard instead of the address's.
-- `handleBatch` that does not change lock between shards.
+- `handleBatch`, `handleReplyMsg` or `handleICMPError` that uses the address's
+  shard instead of the socket's.
 - `Close` that skips the pass over the shard locks. The race rows do not catch
   this one, so `TestCloseWaitsForRegisteringPing` holds a Ping between its check
   and its registration. It runs in real time: under `synctest` time stands still

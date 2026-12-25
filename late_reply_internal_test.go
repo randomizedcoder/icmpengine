@@ -187,7 +187,7 @@ func TestLateReply(t *testing.T) {
 				if tc.wrote != 0 {
 					p.wrote.Store(p.send.Add(tc.wrote).UnixNano())
 				}
-				e.handleReplyMsg(echoReply(p.seq, tc.n), meta, &net.UDPAddr{IP: net.IP(target.AsSlice())}, p.expiry.Add(tc.offset), proto4, 0)
+				e.handleReplyMsg(e.shards[0], echoReply(p.seq, tc.n), meta, &net.UDPAddr{IP: net.IP(target.AsSlice())}, p.expiry.Add(tc.offset), proto4, 0)
 				r := <-done
 
 				got := outcome{successes: r.Successes, failures: r.Failures, late: e.LateReplies(), rejected: e.RejectedReplies(), readDelays: e.ReadDelays().Total(), writeDelays: e.WriteDelays().Total()}

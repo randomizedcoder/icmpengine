@@ -209,7 +209,7 @@ func TestHotPathAllocs(t *testing.T) {
 			// The setup (a queue push and a channel receive) is measured too.
 			description: "positive: handleReply, another ping to the address outstanding",
 			setup:       armMid,
-			fn:          func() { mid.handleReply(reply, 64, peer4, now, proto4, 0) },
+			fn:          func() { mid.handleReply(mid.shards[0], reply, 64, peer4, now, proto4, 0) },
 		},
 		{
 			// Every packet of a Ping whose interval exceeds the round-trip
@@ -217,24 +217,24 @@ func TestHotPathAllocs(t *testing.T) {
 			// dropped an address's sequence map whenever it emptied.
 			description: "corner: handleReply for the address's only outstanding ping",
 			setup:       armLast,
-			fn:          func() { last.handleReply(reply, 64, peer4, now, proto4, 0) },
+			fn:          func() { last.handleReply(last.shards[0], reply, 64, peer4, now, proto4, 0) },
 		},
 		{
 			description: "negative: handleReply for an unknown sequence, debug logging off",
-			fn:          func() { idle.handleReply(reply, 64, peer4, now, proto4, 0) },
+			fn:          func() { idle.handleReply(idle.shards[0], reply, 64, peer4, now, proto4, 0) },
 		},
 		{
 			description: "negative: handleReply with a short buffer, debug logging off",
-			fn:          func() { idle.handleReply(reply[:7], 64, peer4, now, proto4, 0) },
+			fn:          func() { idle.handleReply(idle.shards[0], reply[:7], 64, peer4, now, proto4, 0) },
 		},
 		{
 			description: "negative: handleICMPError for an unknown ping, debug logging off",
-			fn:          func() { idle.handleICMPError(unknown) },
+			fn:          func() { idle.handleICMPError(idle.shards[0], unknown) },
 		},
 		{
 			// What the debugOn guard saves: the log call's arguments.
 			description: "corner: handleReply for an unknown sequence, debug logging on",
-			fn:          func() { idleDebug.handleReply(reply, 64, peer4, now, proto4, 0) },
+			fn:          func() { idleDebug.handleReply(idleDebug.shards[0], reply, 64, peer4, now, proto4, 0) },
 			expected:    1,
 			orMore:      true,
 		},

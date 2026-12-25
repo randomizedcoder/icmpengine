@@ -97,10 +97,10 @@ func TestHandleBatch(t *testing.T) {
 					}
 				}
 				if mode == "batch" {
-					e.handleBatch(msgs, read, proto4, 0, newBatchScratch(len(msgs)))
+					e.handleBatch(e.shards[0], msgs, read, proto4, 0, newBatchScratch(len(msgs)))
 				} else {
 					for _, m := range msgs {
-						e.handleReplyMsg(m.b, m.meta, &net.UDPAddr{IP: net.IP(m.addr.AsSlice())}, read, proto4, 0)
+						e.handleReplyMsg(e.shards[0], m.b, m.meta, &net.UDPAddr{IP: net.IP(m.addr.AsSlice())}, read, proto4, 0)
 					}
 				}
 				for i := range targets {
@@ -149,7 +149,7 @@ func TestHandleBatchAllocs(t *testing.T) {
 	}
 	sc := newBatchScratch(len(msgs))
 	now := time.Now()
-	if n := testing.AllocsPerRun(100, func() { e.handleBatch(msgs, now, proto4, 0, sc) }); n != 0 {
+	if n := testing.AllocsPerRun(100, func() { e.handleBatch(e.shards[0], msgs, now, proto4, 0, sc) }); n != 0 {
 		t.Errorf("handleBatch allocates %v times per batch, want 0", n)
 	}
 }

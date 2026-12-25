@@ -16,12 +16,11 @@ const (
 	batchSuccess                      // matched in time
 )
 
-// batchKey is a datagram's address, its shard and its sequence, found before
-// the lock.
+// batchKey is a datagram's address and sequence, found before the lock.
 type batchKey struct {
-	ip    netip.Addr
-	shard *trackerShard // nil if the datagram could not be parsed
-	seq   sequence
+	ip     netip.Addr
+	seq    sequence
+	parsed bool // false: too short, or no source address
 }
 
 // batchResult is one datagram's outcome, acted on after the lock.
@@ -48,40 +47,32 @@ func newBatchScratch(size int) *batchScratch {
 }
 
 // handleBatch matches a batch of datagrams, read at receiveTime, to their
-// requests as handleReplyMsg does one. Parsing comes before the lock, and the
-// successes go to their Pings after it. A shard's lock is taken once for each
-// run of replies from that shard. That is nearly always the whole batch, but it
-// is never relied on: anyone can send this socket a datagram.
-func (e *Engine) handleBatch(msgs []rxMsg, receiveTime time.Time, proto protocol, index int, sc *batchScratch) {
-	keys := sc.keys[:0]
+// requests as handleReplyMsg does one. s is the shard of the socket they were
+// read from. Its lock is taken once for the batch: parsing comes before it, and
+// the successes go to their Pings after it.
+func (e *Engine) handleBatch(s *trackerShard, msgs []rxMsg, receiveTime time.Time, proto protocol, index int, sc *batchScratch) {
+	keys, anyParsed := sc.keys[:0], false
 	for i := range msgs {
 		m := &msgs[i]
 		r, ok := parseEchoReply(m.b)
-		k := batchKey{ip: m.addr, seq: sequence(r.Seq)}
-		if ok && m.addr.IsValid() {
-			k.shard = e.shardFor(m.addr)
-		}
-		keys = append(keys, k)
+		ok = ok && m.addr.IsValid()
+		anyParsed = anyParsed || ok
+		keys = append(keys, batchKey{ip: m.addr, seq: sequence(r.Seq), parsed: ok})
 	}
 	results := sc.results[:0]
 	var rejected, late uint64
 
-	var s *trackerShard // the one whose lock is held
+	if anyParsed {
+		s.mu.Lock()
+		if e.onBatchLock != nil {
+			e.onBatchLock()
+		}
+	}
 	for i, k := range keys {
 		res := batchResult{}
-		if k.shard == nil {
+		if !k.parsed {
 			results = append(results, res)
 			continue
-		}
-		if k.shard != s {
-			if s != nil {
-				s.mu.Unlock()
-			}
-			s = k.shard
-			s.mu.Lock()
-			if e.onBatchLock != nil {
-				e.onBatchLock()
-			}
 		}
 		p, ok := s.queue.get(k.ip, k.seq)
 		switch {
@@ -106,7 +97,7 @@ func (e *Engine) handleBatch(msgs []rxMsg, receiveTime time.Time, proto protocol
 		}
 		results = append(results, res)
 	}
-	if s != nil {
+	if anyParsed {
 		s.mu.Unlock()
 	}
 

@@ -74,6 +74,7 @@ func (e *Engine) receiver(proto protocol, index int, socket socketReader) {
 	defer e.receiversWG.Done()
 
 	e.logger.Debug("receiver started", "proto", proto, "index", index)
+	shard := e.receiverShard(proto, index)
 
 	// With batching, read up to its size per system call.
 	br, _ := socket.(batchReader)
@@ -121,9 +122,9 @@ func (e *Engine) receiver(proto protocol, index int, socket socketReader) {
 		case err == nil:
 			timeoutsInARow, errsInARow = 0, 0
 			if len(msgs) > 0 {
-				e.handleBatch(msgs, receiveTime, proto, index, sc)
+				e.handleBatch(shard, msgs, receiveTime, proto, index, sc)
 			} else if n > 0 {
-				e.handleReplyMsg((*buf)[:n], meta, peer, receiveTime, proto, index) // bce:ok n is the read's return value
+				e.handleReplyMsg(shard, (*buf)[:n], meta, peer, receiveTime, proto, index) // bce:ok n is the read's return value
 			}
 		case errors.As(err, &netErr) && netErr.Timeout():
 			timeoutsInARow++
@@ -144,7 +145,7 @@ func (e *Engine) receiver(proto protocol, index int, socket socketReader) {
 			// A pending ICMP error surfaces as a read error: drain and
 			// dispatch the error queue. If that explained it, carry on at
 			// full speed; otherwise back off.
-			if e.drainErrQueue(socket) > 0 {
+			if e.drainErrQueue(shard, socket) > 0 {
 				errsInARow = 0
 				break
 			}
@@ -162,14 +163,15 @@ func (e *Engine) receiver(proto protocol, index int, socket socketReader) {
 }
 
 // drainErrQueue reads every queued ICMP error from socket and resolves the
-// pings they refer to. It returns how many entries were read.
-func (e *Engine) drainErrQueue(socket socketReader) int {
+// pings they refer to, which are in s, the socket's shard. It returns how many
+// entries were read.
+func (e *Engine) drainErrQueue(s *trackerShard, socket socketReader) int {
 	events, err := socket.readErrQueue()
 	if err != nil && e.debugOn() {
 		e.logger.Debug("reading icmp error queue", "err", err)
 	}
 	for _, ev := range events {
-		e.handleICMPError(ev)
+		e.handleICMPError(s, ev)
 	}
 	return len(events)
 }
@@ -195,8 +197,8 @@ func (e *Engine) sleepCtx(d time.Duration) bool {
 }
 
 // handleReply is handleReplyMsg for a reply with no kernel receive time.
-func (e *Engine) handleReply(buf []byte, hopLimit int, peer net.Addr, receiveTime time.Time, proto protocol, index int) {
-	e.handleReplyMsg(buf, rxMeta{hopLimit: hopLimit}, peer, receiveTime, proto, index)
+func (e *Engine) handleReply(s *trackerShard, buf []byte, hopLimit int, peer net.Addr, receiveTime time.Time, proto protocol, index int) {
+	e.handleReplyMsg(s, buf, rxMeta{hopLimit: hopLimit}, peer, receiveTime, proto, index)
 }
 
 // arrivalTime returns when a reply arrived: the kernel's receive time if it
@@ -227,9 +229,10 @@ func wireSend(p *pending, arrival time.Time) (sent time.Time, ok bool) {
 }
 
 // handleReplyMsg parses a received datagram, matches it to an outstanding
-// ping, and forwards a pingResult to the waiting Ping call. receiveTime is
-// when it was read; meta.kernel, if set, when it arrived.
-func (e *Engine) handleReplyMsg(buf []byte, meta rxMeta, peer net.Addr, receiveTime time.Time, proto protocol, index int) {
+// ping, and forwards a pingResult to the waiting Ping call. s is the shard of
+// the socket it was read from. receiveTime is when it was read; meta.kernel, if
+// set, when it arrived.
+func (e *Engine) handleReplyMsg(s *trackerShard, buf []byte, meta rxMeta, peer net.Addr, receiveTime time.Time, proto protocol, index int) {
 	echoReply, ok := parseEchoReply(buf)
 	if !ok {
 		if e.debugOn() {
@@ -247,7 +250,6 @@ func (e *Engine) handleReplyMsg(buf []byte, meta rxMeta, peer net.Addr, receiveT
 	}
 	seq := sequence(echoReply.Seq)
 
-	s := e.shardFor(ip) // bce:ok socketIndex is below its n
 	s.mu.Lock()
 	p, ok := s.queue.get(ip, seq)
 	if !ok {

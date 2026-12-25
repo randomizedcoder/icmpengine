@@ -157,6 +157,8 @@ func TestSendPacketSeqCollision(t *testing.T) {
 			if got != tc.expected {
 				t.Errorf("sendPacket = %+v, want %+v", got, tc.expected)
 			}
+			e.shards[0].mu.Lock() // the expirer runs
+			defer e.shards[0].mu.Unlock()
 			for s, rival := range rivals {
 				if q, ok := e.shards[0].queue.get(addr, s); !ok || q != rival {
 					t.Errorf("the other ping's entry for sequence %d was replaced", s)

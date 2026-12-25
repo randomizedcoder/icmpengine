@@ -332,8 +332,13 @@ const (
 	sendFailed                    // the kernel rejected this one packet
 )
 
-// writePacket is an indirection over writeTo so tests can inject send errors.
-var writePacket = writeTo
+// writePacket and sendErrQueue, which gives the error queue of a socket after a
+// failed send, are indirections so tests can inject send errors and what they
+// leave behind.
+var (
+	writePacket  = writeTo
+	sendErrQueue = func(p protocol, c *icmp.PacketConn) socketReader { return icmpSocket{p: p, c: c} }
+)
 
 // staleSendRetries is how many times a rejected echo request is written again
 // before it counts as rejected. When an ICMP error arrives, the kernel also
@@ -456,7 +461,7 @@ func (e *Engine) sendPacket(ps *pingSend, i int, drop bool) (sendStatus, *ICMPEr
 		}
 		if werr == nil && sawPacketErr && ps.socket != nil {
 			// The error was another probe's: deliver what it left queued.
-			e.drainErrQueue(icmpSocket{p: ps.proto, c: ps.socket})
+			e.drainErrQueue(s, sendErrQueue(ps.proto, ps.socket))
 		}
 		if werr != nil {
 			s.mu.Lock()
@@ -471,7 +476,7 @@ func (e *Engine) sendPacket(ps *pingSend, i int, drop bool) (sendStatus, *ICMPEr
 				if e.debugOn() {
 					e.logger.Debug("echo request rejected by kernel", "addr", addr, "seq", p.seq, "err", werr)
 				}
-				return sendFailed, e.localSendError(ps.proto, ps.socket, addr, werr), nil
+				return sendFailed, e.localSendError(ps, werr), nil
 			}
 			return sendStopped, nil, werr
 		}
@@ -483,24 +488,24 @@ func (e *Engine) sendPacket(ps *pingSend, i int, drop bool) (sendStatus, *ICMPEr
 // error queue: for EMSGSIZE the kernel left the MTU the packet exceeded there, and any
 // ICMP errors for other probes are dispatched as usual (the failed send
 // consumed the sk_err that would have made the receiver drain them).
-func (e *Engine) localSendError(proto protocol, socket *icmp.PacketConn, addr netip.Addr, werr error) *ICMPError {
+func (e *Engine) localSendError(ps *pingSend, werr error) *ICMPError {
 	ie := &ICMPError{Kind: LocalError}
 	if errno, ok := errors.AsType[syscall.Errno](werr); ok {
 		ie.Errno = errno
 	}
-	if socket == nil {
+	if ps.socket == nil {
 		return ie
 	}
-	events, err := icmpSocket{p: proto, c: socket}.readErrQueue()
+	events, err := sendErrQueue(ps.proto, ps.socket).readErrQueue()
 	if err != nil {
 		e.logger.Debug("reading icmp error queue after a rejected send", "err", err)
 	}
 	for _, ev := range events {
-		if !ev.hasSeq && ev.err.Kind == LocalError && ev.dst == addr && ev.err.MTU > 0 {
+		if !ev.hasSeq && ev.err.Kind == LocalError && ev.dst == ps.addr && ev.err.MTU > 0 {
 			ie.MTU = ev.err.MTU
 			continue
 		}
-		e.handleICMPError(ev)
+		e.handleICMPError(ps.shard, ev)
 	}
 	return ie
 }

@@ -82,7 +82,7 @@ func BenchmarkHandleReply(b *testing.B) {
 			b.ReportAllocs()
 			for b.Loop() {
 				arm()
-				e.handleReply(reply, 64, peer, now, proto4, 0)
+				e.handleReply(e.shards[0], reply, 64, peer, now, proto4, 0)
 			}
 		})
 	}
