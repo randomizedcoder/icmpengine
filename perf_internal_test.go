@@ -270,7 +270,7 @@ func TestHotPathAllocs(t *testing.T) {
 		{
 			description: "positive: the governor's sample and decision",
 			fn: func() {
-				sinkOK = decide(governorState{limit: 4, sockets: 1}, autoEngine.samplePressure(governorTick)).sockets == 1
+				sinkOK = autoEngine.policy.next(autoEngine.samplePressure(governorTick)) == 1
 			},
 		},
 		{

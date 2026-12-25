@@ -15,7 +15,8 @@ need: 2.6 % more CPU per packet with 2 sockets, 7 % with 4 and 12 % with 8 at
 
 ## How it works
 
-The code is in `governor.go`.
+The code is in `governor.go`, which measures and changes, and `policy.go`, which
+decides.
 
 **Measuring.** Two mean queue lengths per socket, by Little's law: how long all
 packets of an interval waited, divided by the interval and the sockets.
@@ -32,8 +33,11 @@ with one socket, 1,000 targets in a closed loop had 1,087 packets waiting to be
 sent and 4 replies waiting; 60,000 targets with delayed replies had 3 to 10 to be
 sent and about 10,000 replies waiting.
 
-**Deciding.** `decide`, a pure function, runs every 250 ms, or every second while
-no Ping is active.
+**Deciding.** A `policy` gets a sample every 250 ms, or every second while no Ping
+is active, and returns the number of sockets. There are several, to be compared; one
+will stay. For a load test another can be chosen when linking, with `-ldflags "-X
+github.com/randomizedcoder/icmpengine.autoPolicy=NAME"`. The default, `queue`, works
+like this:
 
 - It doubles the sockets when the send queue is above 32 or the reply queue above
   256 on two samples in a row, up to `max` or GOMAXPROCS. There must be at least
@@ -63,7 +67,7 @@ balance load by it. Use `WithSockets` where that matters.
 All table-driven, with `description` and `expected`, in
 `governor_internal_test.go` unless noted. They run with `-race`.
 
-`TestDecide`: Pure; the maximum is 4 unless stated. The code has a few more boundary rows.
+`TestQueuePolicy`: Pure; the maximum is 4 unless stated. The code has a few more boundary rows.
 
 | kind | description | expected |
 |---|---|---|
@@ -103,6 +107,42 @@ All table-driven, with `description` and `expected`, in
 | boundary | after 6 wrong tries, the next is after 16 minutes | 2 |
 | corner | it never waits longer than that | 1 |
 | corner | another load starts from 30 s again | 1 |
+
+`TestPolicyName`: the name set when linking.
+
+| kind | description | expected |
+|---|---|---|
+| positive | `queue` | accepted |
+| corner | none | `queue` |
+| negative | `foo` | `New` fails |
+| boundary | `Queue` | `New` fails |
+
+`TestTrial`: the schedule of tries with fewer sockets.
+
+| kind | description | expected |
+|---|---|---|
+| positive | the first | after 30 s |
+| positive | the last one was wrong | after 60 s |
+| negative | it was right; a growth without a try before it | the wait stays 30 s |
+| boundary | grown again just before 10 s; at 10 s | 60 s; 30 s |
+| boundary | 5 wrong ones | 16 minutes |
+| corner | 6 or 100 wrong ones | 16 minutes |
+| corner | two growths after one try | count once |
+| corner | another load | 30 s again |
+
+`TestPolicies`: every policy in the real governor, in synctest's time, over a model: a
+socket sends 110k a second, and what is offered beyond that waits.
+
+| kind | description | expected |
+|---|---|---|
+| positive | closed loop, 1,000 targets | 4 at the end |
+| positive | S1: 25k a second in bunches, a burst from 30 to 60 s | up within 2 s, 1 at the end, at most 6 changes |
+| negative | 25k a second in bunches for 5 minutes | 1 at the end, at most 4 changes |
+| negative | one target, closed loop | always 1 |
+| boundary | 105k a second, just below one socket | 1 at the end, at most 4 changes |
+| corner | S2: a burst every other 10 s | at most 18 changes |
+| corner | no socket can be opened | stays 1; one warning a minute |
+| corner | a burst after a minute without Pings | up within 2 s |
 
 `TestPressureSample`: In an interval of 250 ms.
 
@@ -182,6 +222,7 @@ governor's sample: 0 allocations.
 
 **Mutation checks.** Each makes a test fail: a move that does not leave the old
 shard, or not count down there; growth that publishes the number before the
-sockets, leaks sockets on failure or ignores the context; `decide` without the
-reply queue, the two samples or the wait after a failure; replies to unknown
+sockets, leaks sockets on failure or ignores the context; a policy without the
+reply queue, the two samples, the wait after a failure, or a longer wait after a
+wrong try; a governor that does not tell it of a failure; replies to unknown
 requests left out of the reply queue.

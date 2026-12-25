@@ -19,9 +19,9 @@ import (
 	"golang.org/x/net/icmp"
 )
 
-// TestDecide checks when the number of sockets grows and shrinks. The queues
-// are per socket, for as many sockets as there are at each sample.
-func TestDecide(t *testing.T) {
+// TestQueuePolicy checks when the queue policy grows and shrinks. The queues are
+// per socket, for as many sockets as there are at each sample.
+func TestQueuePolicy(t *testing.T) {
 	const (
 		tick = governorTick
 		busy = 100_000 // packets per second
@@ -41,13 +41,12 @@ func TestDecide(t *testing.T) {
 	at := func(n int, interval time.Duration, rate float64) steps {
 		return steps{n: n, interval: interval, send: 1, reply: 1, rate: rate, active: 1000}
 	}
-	start := func(limit int, grownFrom ...int) governorState { // the last is the present number
-		st := governorState{limit: limit, sockets: grownFrom[len(grownFrom)-1]}
-		for _, n := range grownFrom[:len(grownFrom)-1] {
-			st.grown[st.depth] = growth{from: n, rate: busy}
-			st.depth++
+	start := func(limit int, grownFrom ...int) *thresholdPolicy { // the last is the present number
+		p := newQueuePolicy(limit)
+		for _, n := range grownFrom[1:] {
+			p.grow(n, busy)
 		}
-		return st
+		return p
 	}
 	// quiet has these queues per socket, at the rate of the growth.
 	quiet := func(d time.Duration, send, reply float64) steps {
@@ -63,12 +62,23 @@ func TestDecide(t *testing.T) {
 		return append(all, after...)
 	}
 	const sec = time.Second
-	failed := func(st governorState) governorState { st.backoff = growBackoff; return st }
+	// failed has just failed to grow.
+	failed := func() *thresholdPolicy {
+		p := start(4, 1)
+		p.grow(2, busy)
+		p.growFailed()
+		return p
+	}
 	type result struct{ sockets, changes int }
-	one, two, four := start(4, 1), start(4, 1, 2), start(4, 1, 2, 4)
+	one := func() *thresholdPolicy { return start(4, 1) }
+	two := func() *thresholdPolicy { return start(4, 1, 2) }
+	four := func() *thresholdPolicy { return start(4, 1, 2, 4) }
+	from := func(limit int, grownFrom ...int) func() *thresholdPolicy {
+		return func() *thresholdPolicy { return start(limit, grownFrom...) }
+	}
 	tests := []struct {
 		description string
-		state       governorState
+		policy      func() *thresholdPolicy
 		samples     []steps
 		expected    result
 	}{
@@ -86,16 +96,16 @@ func TestDecide(t *testing.T) {
 		{"boundary: 3 addresses are too few for 2 sockets", one, []steps{{10, tick, 1087, 0, 0, busy, 3}}, result{1, 0}},
 		{"boundary: 4 addresses are enough for 2 sockets", one, []steps{{10, tick, 1087, 0, 0, busy, 4}}, result{2, 1}},
 		{"boundary: already at the maximum", four, []steps{pressed(100)}, result{4, 0}},
-		{"boundary: the maximum is 1", start(1, 1), []steps{pressed(100)}, result{1, 0}},
-		{"boundary: from 1 to 64, the most there can be", start(64, 1), []steps{pressed(100)}, result{64, 6}},
+		{"boundary: the maximum is 1", from(1, 1), []steps{pressed(100)}, result{1, 0}},
+		{"boundary: from 1 to 64, the most there can be", from(64, 1), []steps{pressed(100)}, result{64, 6}},
 		{"boundary: exactly half of the rate for 10 s", four, []steps{at(40, tick, busy/2)}, result{4, 0}},
 		{"boundary: a low rate for one sample less than 10 s", four, []steps{at(39, tick, 0)}, result{4, 0}},
-		{"corner: the maximum is 3", start(3, 1), []steps{pressed(100)}, result{3, 2}},
-		{"corner: the maximum is 3, and the load ends", start(3, 1, 2, 3), []steps{at(40, tick, 0)}, result{2, 1}},
+		{"corner: the maximum is 3", from(3, 1), []steps{pressed(100)}, result{3, 2}},
+		{"corner: the maximum is 3, and the load ends", from(3, 1, 2, 3), []steps{at(40, tick, 0)}, result{2, 1}},
 		{"corner: a low rate for 9 s, a busy sample, and low again for 9 s", four, []steps{at(36, tick, 0), at(1, tick, busy), at(36, tick, 0)}, result{4, 0}},
 		{"corner: the rate swings between 60 and 100 %", four, slices.Repeat([]steps{at(1, tick, 0.6*busy), at(1, tick, busy)}, 50), result{4, 0}},
-		{"corner: pressure, 59 s after a failure to grow", failed(one), []steps{at(1, 58500*time.Millisecond, busy), pressed(2)}, result{1, 0}},
-		{"corner: pressure, 60 s after a failure to grow", failed(one), []steps{at(1, 59500*time.Millisecond, busy), pressed(2)}, result{2, 1}},
+		{"corner: pressure, 59 s after a failure to grow", failed, []steps{at(1, 58500*time.Millisecond, busy), pressed(2)}, result{1, 0}},
+		{"corner: pressure, 60 s after a failure to grow", failed, []steps{at(1, 59500*time.Millisecond, busy), pressed(2)}, result{2, 1}},
 		{"corner: a sample over no time", one, []steps{pressed(1), {1, 0, 0, 0, time.Second, 0, 1000}, {1, -tick, 0, 0, time.Second, 0, 1000}}, result{1, 0}},
 		{"positive: grown by chance: short queues for 30 s, at the same rate", two, []steps{quiet(30*sec, 5, 5)}, result{1, 1}},
 		{"positive: the same from 4 sockets, for a minute", four, []steps{quiet(60*sec, 2, 2)}, result{1, 2}},
@@ -114,11 +124,11 @@ func TestDecide(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.description, func(t *testing.T) {
-			st := tc.state
-			changes := 0
+			p := tc.policy()
+			sockets, changes := p.sockets, 0
 			for _, step := range tc.samples {
 				for range step.n {
-					all := float64(step.interval) * float64(st.sockets)
+					all := float64(step.interval) * float64(sockets)
 					s := pressureSample{
 						interval: step.interval, active: step.active,
 						packets:  uint64(max(step.rate*step.interval.Seconds(), 0)),
@@ -130,27 +140,17 @@ func TestDecide(t *testing.T) {
 					if step.reply > 0 {
 						s.replyWait += step.more
 					}
-					next := decide(st, s)
-					if next.sockets != st.sockets {
+					next := p.next(s)
+					if next != sockets {
 						changes++
 					}
-					st = next
+					sockets = next
 				}
 			}
-			if got := (result{st.sockets, changes}); got != tc.expected {
+			if got := (result{sockets, changes}); got != tc.expected {
 				t.Errorf("%+v, want %+v", got, tc.expected)
 			}
 		})
-	}
-}
-
-func BenchmarkDecide(b *testing.B) {
-	st := governorState{limit: 4, sockets: 1}
-	s := pressureSample{interval: governorTick, active: 1000, packets: 25_000, sendWait: time.Minute}
-	b.ReportAllocs()
-	for i := 0; b.Loop(); i++ {
-		s.packets = uint64(i) % 50_000 //nolint:gosec // i >= 0
-		st = decide(st, s)
 	}
 }
 

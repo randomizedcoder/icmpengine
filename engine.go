@@ -302,6 +302,8 @@ type Engine struct {
 	kernelTS     bool
 	autoSockets  bool
 
+	// policy chooses the number of sockets for the governor, which alone uses it.
+	policy policy
 	// inUse is how many of the nSockets the Pings send from; see Sockets. The
 	// sockets below it are open. Only the governor changes it.
 	inUse atomic.Int32
@@ -406,6 +408,10 @@ func New(opts ...Option) (*Engine, error) {
 		inUse = 1
 		c.nSockets = min(c.nSockets, runtime.GOMAXPROCS(0))
 	}
+	pol, err := newPolicy(autoPolicy, c.nSockets)
+	if err != nil {
+		return nil, err
+	}
 	if c.rxBatch < 1 || c.rxBatch > maxReceiveBatch {
 		return nil, fmt.Errorf("icmpengine: receive batch must be in [1,%d], got %d", maxReceiveBatch, c.rxBatch)
 	}
@@ -448,6 +454,7 @@ func New(opts ...Option) (*Engine, error) {
 		receivers:    map[protocol]int{proto4: c.receivers4, proto6: c.receivers6},
 		nSockets:     c.nSockets,
 		autoSockets:  c.autoSockets,
+		policy:       pol,
 		rxBatch:      c.rxBatch,
 		splay:        c.splay,
 		fakeSuccess:  c.fakeSuccess,
