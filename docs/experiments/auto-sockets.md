@@ -73,9 +73,29 @@ If a threshold is off, it is changed once, and the old
 and new values are noted here. After that nothing changes; if something has to, all
 runs of that policy are repeated.
 
-| threshold | before | after | why |
-|---|---|---|---|
-| | | | not calibrated yet |
+**Calibrated on 2026-12-24: no threshold was changed**, so the engine stays at `2f2b862`.
+The number of ICMP sockets open on hp1, read every 0.25 s, agreed with
+`Engine.Sockets()` at every growth that was compared. (A shrink does not show there,
+as sockets stay open.) One run each:
+
+| row | `queue` sockets | sent/s | `standing` sockets | sent/s | `climb` sockets | sent/s |
+|---|---|---|---|---|---|---|
+| A1-100 | 2 | 395,862 | 4 | 524,344 | 4, tries 2 | 516,663 |
+| A1-1k | 4 | 557,500 | 4 | 554,487 | 4, tries 2 | 544,697 |
+| F1 | 1, then 2 | 49,999 | 1 and 2 | 49,999 | 1, tries 2 | 49,999 |
+| H0 | 4 | 99,990 | 2, tries 1 | 99,545 | 1 to 4, 15 changes | 99,977 |
+| S1 | 2, 4, 2 | 100,569 | 1, 4, 1 | 99,538 | 1, 4, 2, 1; 8 changes | 99,281 |
+
+What was seen, and why nothing was changed:
+
+- `queue` stops at 2 sockets in A1-100, where 4 give a third more. Its send threshold
+  of 32 is too high there: at a median wait of about 64 µs and 198k a second per socket,
+  some 13 packets wait. But the light load of S1 passes 32 already, and keeps it at 2.
+  No single value is right for both; that is the weakness of the signal, not of the value.
+- `climb` makes 8 changes in S1, where the rule below allows 6. Its tries come from the
+  schedule, not from a threshold. The rule was set before and stays.
+- With 1 socket, H0 loses replies: the socket's buffer dropped 39,868 while `standing`
+  tried 1 socket for 4 s. A try with fewer sockets is not free.
 
 ## Expect
 
