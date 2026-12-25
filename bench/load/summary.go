@@ -65,6 +65,10 @@ type Summary struct {
 	// counts from the write. nil for an engine that does not time writes.
 	WriteDelay *DelaySummary `json:"write_delay,omitempty"`
 
+	// Sockets is how many sockets per family the engine sent from; nil for one
+	// that does not tell.
+	Sockets *SocketUse `json:"sockets,omitempty"`
+
 	RTT   Quantiles           `json:"rtt"`
 	Bands [mixBands]Quantiles `json:"bands"`
 	// BelowFloor is how far the impossible RTTs are below their floor. A

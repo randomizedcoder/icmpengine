@@ -46,6 +46,9 @@ type RunConfig struct {
 	// CloseAfter, if above 0, calls Close this long into the measured time.
 	CloseAfter time.Duration
 	Close      func() error
+	// BurstPct, if above 0, is the share of the targets that ping for the whole
+	// run; the others ping only in the middle third of the measured time.
+	BurstPct int
 	// Grace is how long past the last timeout the runner waits for Pings
 	// before cancelling them; 0 for 10 s.
 	Grace time.Duration
@@ -134,6 +137,9 @@ func Run(ctx context.Context, p Pinger, cfg RunConfig) (Summary, error) {
 	if err := validateSchedule(len(cfg.Targets), cfg.Interval); err != nil {
 		return Summary{}, err
 	}
+	if err := validateBurst(cfg.BurstPct); err != nil {
+		return Summary{}, err
+	}
 	if len(cfg.Timeouts) == 0 {
 		return Summary{}, errors.New("no timeout")
 	}
@@ -184,6 +190,9 @@ func Run(ctx context.Context, p Pinger, cfg RunConfig) (Summary, error) {
 		}
 	})
 
+	var sockets *SocketUse
+	bg.Go(func() { sockets = watchSockets(ctx, p, warmEnd, measEnd) })
+
 	// The options of a Ping, for each timeout.
 	opts := make([][]icmpengine.PingOption, len(cfg.Timeouts))
 	for i, d := range cfg.Timeouts {
@@ -200,26 +209,30 @@ func Run(ctx context.Context, p Pinger, cfg RunConfig) (Summary, error) {
 		hist := &sh.bands[t.Band]
 		wg.Go(func() {
 			choice := newTimeoutChoice(i, len(opts))
-			if !sleepUntil(rctx, start.Add(startOffset(i, len(cfg.Targets), cfg.Interval))) {
+			first, end := start, measEnd
+			if from, to, always := activeSpan(i, len(cfg.Targets), cfg.BurstPct, cfg.Measure); !always {
+				first, end = warmEnd.Add(from), warmEnd.Add(to)
+			}
+			if !sleepUntil(rctx, first.Add(startOffset(i, len(cfg.Targets), cfg.Interval))) {
 				return
 			}
-			for time.Now().Before(measEnd) {
+			for time.Now().Before(end) {
 				begin := time.Now()
 				res, err := p.Ping(rctx, t.Addr, cfg.Count, cfg.Interval, opts[choice.next()]...)
-				end := time.Now()
+				done := time.Now()
 				// The runner cancels Pings still out long after the measured
 				// time; that is not an error. A Ping that ends in an error
 				// (cancelled, or the engine closed under it) still reports
 				// the packets it sent: count them.
 				stopped := err != nil && rctx.Err() != nil
 				c := &sh.c
-				ser.add(start, begin, end, res.Successes+res.Failures, res.Successes)
-				if share := windowShare(begin, end, warmEnd, measEnd); share > 0 {
+				ser.add(start, begin, done, res.Successes+res.Failures, res.Successes)
+				if share := windowShare(begin, done, warmEnd, measEnd); share > 0 {
 					c.milliPackets[kind].Add(milli(res.Successes+res.Failures, share))
 					c.milliOK[kind].Add(milli(res.Successes, share))
 					c.milliFailed[kind].Add(milli(res.Failures, share))
 				}
-				if mid := begin.Add(end.Sub(begin) / 2); !mid.Before(warmEnd) && mid.Before(measEnd) {
+				if mid := begin.Add(done.Sub(begin) / 2); !mid.Before(warmEnd) && mid.Before(measEnd) {
 					if err == nil {
 						c.pings[kind].Add(1) // whole Pings only
 					}
@@ -244,12 +257,12 @@ func Run(ctx context.Context, p Pinger, cfg RunConfig) (Summary, error) {
 						return
 					}
 					// A Ping that cannot start must not spin a CPU.
-					if !sleepUntil(rctx, end.Add(10*time.Millisecond)) {
+					if !sleepUntil(rctx, done.Add(10*time.Millisecond)) {
 						return
 					}
 				}
 				next := nextPing(begin, cfg.Count, cfg.Interval)
-				if !next.Before(measEnd) || !sleepUntil(rctx, next) {
+				if !next.Before(end) || !sleepUntil(rctx, next) {
 					return
 				}
 			}
@@ -260,6 +273,7 @@ func Run(ctx context.Context, p Pinger, cfg RunConfig) (Summary, error) {
 	bg.Wait()
 
 	sum := summarize(cfg, shards, &ser, start, warmEnd, measEnd)
+	sum.Sockets = sockets
 	sum.RejectedReplies = since(rejected)
 	sum.LateReplies = since(late)
 	sum.ReadDelay = delaySummary(delayBounds, delays[0], delays[1])

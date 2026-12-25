@@ -6,7 +6,7 @@ it sends from. `WithSockets(n)` keeps its meaning: exactly n.
 ## Why
 
 One socket is the limit of a busy engine: 140k packets a second with delayed
-replies, against 289k with four. A quiet engine pays for sockets it does not
+replies, against 288k with four. A quiet engine pays for sockets it does not
 need: 2.6 % more CPU per packet with 2 sockets, 7 % with 4 and 12 % with 8 at
 50k a second. No fixed number suits every load.
 

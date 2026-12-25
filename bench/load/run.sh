@@ -9,7 +9,8 @@
 # params.env. OVERRIDE="KTS=false" times replies when read, not by the
 # kernel's receive timestamp; OVERRIDE="BATCH=1" reads one reply per system
 # call; OVERRIDE="SOCKETS=4" opens four sockets per address family, each with
-# RECEIVERS receivers; OVERRIDE="BACKEND=btree" uses that expiry backend;
+# RECEIVERS receivers; OVERRIDE="AUTO_SOCKETS=4" lets the engine choose, up to
+# four; OVERRIDE="BACKEND=btree" uses that expiry backend;
 # OVERRIDE="BUILD=old" uses the engine that BUILD=old ./build.sh built.
 
 source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
@@ -91,6 +92,7 @@ case "$SPECIAL" in
     on hp2 "systemd-run -q --unit=ieload-gone --on-active=${gone}s --timer-property=AccuracySec=100ms ip route del local ${LIVE4[hp2]} dev lo
             systemd-run -q --unit=ieload-back --on-active=$((gone + 30))s --timer-property=AccuracySec=100ms ip route replace local ${LIVE4[hp2]} dev lo" ;;
   close) extra+=(-close-after 30s) ;;
+  burst) extra+=(-burst-pct 10) ;;
   *) die "unknown special $SPECIAL" ;;
 esac
 
@@ -105,7 +107,7 @@ on "$ENGINE" "
   systemd-run -q --unit=ieload --collect -p LimitNOFILE=65536 -E GOMAXPROCS=$CPUS \
     $REMOTE_DIR/ieload${BUILD:+-$BUILD} run -live $LIVE -dead $DEAD -targets $TARGETS -dead-pct $DEAD_PCT -family $FAMILY \
       -count $COUNT -interval ${INTERVAL_US}us $timeout -payload $PAYLOAD \
-      -warmup ${WARMUP_S}s -measure ${MEASURE_S}s -receivers $RECEIVERS -backend $BACKEND ${KTS:+-kernel-timestamps=$KTS} ${BATCH:+-receive-batch $BATCH} ${SOCKETS:+-sockets $SOCKETS} \
+      -warmup ${WARMUP_S}s -measure ${MEASURE_S}s -receivers $RECEIVERS -backend $BACKEND ${KTS:+-kernel-timestamps=$KTS} ${BATCH:+-receive-batch $BATCH} ${SOCKETS:+-sockets $SOCKETS} ${AUTO_SOCKETS:+-auto-sockets $AUTO_SOCKETS} \
       ${MIX:+-mix $MIX} -delay-ms $DELAY_MS -jitter-ms $JITTER_MS -listen 127.0.0.1:$METRICS_PORT $prof_flags ${extra[*]} \
       -linger 2s -summary $REMOTE_DIR/summary.json
   for _ in \$(seq 50); do curl -sf -o /dev/null http://127.0.0.1:$METRICS_PORT/metrics && break; sleep 0.1; done

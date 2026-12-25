@@ -74,6 +74,7 @@ var specials = map[string]string{
 	"unreach-limited": "as unreach, with the kernel's default ICMP rate limit",
 	"responder-gone":  "hp2's local route removed for 30 s, 20 s into the measured time",
 	"close":           "Engine.Close 30 s into the measured time",
+	"burst":           "10 % of the targets all the time, the others in the middle third of the measured time",
 }
 
 var backends = map[string]bool{"dary": true, "heap": true, "pairing": true, "btree": true, "radix": true, "wheel": true}
@@ -476,6 +477,14 @@ func Matrix() []Row {
 		"flat heap, goroutines and descriptors; 0 impossible RTTs"),
 		func(r *Row) {
 			r.Targets, r.Responders, r.Mix, r.IntervalUS, r.TimeoutMS, r.Count, r.MeasureS = 100000, "hp2+hp3", "internet", 500000, 500, 3, 3600
+		}))
+
+	// S: a load that changes, open loop, for an engine that adapts. The burst is
+	// more than one socket can send, and 4 can.
+	add(with(base("S1", "10 % of 10k targets every 40 ms (25k a second), all of them for the middle 30 of 90 s (250k a second)",
+		"adaptive sockets grow within 2 s of the burst and shrink after it"),
+		func(r *Row) {
+			r.Targets, r.IntervalUS, r.Count, r.Special, r.MeasureS = 10000, 40000, 12, "burst", 90
 		}))
 
 	// H: tens of thousands of requests in flight, with replies out of order.

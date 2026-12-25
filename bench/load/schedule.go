@@ -42,6 +42,26 @@ func startOffset(i, n int, interval time.Duration) time.Duration {
 	return time.Duration(int64(interval) * int64(i) / int64(n))
 }
 
+// validateBurst checks the share of targets that ping all the time in a run with
+// a burst; 0 is a run without one.
+func validateBurst(pct int) error {
+	if pct < 0 || pct > 100 {
+		return fmt.Errorf("burst: %d %% of the targets all the time, want 0 to 100", pct)
+	}
+	return nil
+}
+
+// activeSpan is when target i of n pings, from the start of the measured time.
+// With a burst, only pct percent of the targets (one at least) ping for the whole
+// run; the others do so in the middle third of the measured time. always says that
+// the target is not limited.
+func activeSpan(i, n, pct int, measure time.Duration) (from, to time.Duration, always bool) {
+	if pct == 0 || i < max(1, n*pct/100) {
+		return 0, measure, true
+	}
+	return measure / 3, 2 * measure / 3, false
+}
+
 // nextPing is when the Ping after one that began at begin is due: count
 // intervals later. Ping itself returns with the last reply, without waiting
 // out the last interval, so without this the rate would rise as the RTT falls.

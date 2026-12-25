@@ -78,3 +78,58 @@ func TestSchedule(t *testing.T) {
 		})
 	}
 }
+
+func TestActiveSpan(t *testing.T) {
+	const third = 30 * time.Second
+	type span struct {
+		from, to time.Duration
+		always   bool
+	}
+	all := span{0, 3 * third, true}
+	burst := span{third, 2 * third, false}
+	tests := []struct {
+		description string
+		i, n, pct   int
+		expected    span
+	}{
+		{"positive: one of the 10 %", 5, 100, 10, all},
+		{"positive: one of the others: the middle third", 50, 100, 10, burst},
+		{"negative: no burst", 99, 100, 0, all},
+		{"boundary: the last of the 10 %", 9, 100, 10, all},
+		{"boundary: the first of the others", 10, 100, 10, burst},
+		{"boundary: 100 %", 99, 100, 100, all},
+		{"boundary: 1 target", 0, 1, 10, all},
+		{"corner: 10 % of 5 targets is still one", 0, 5, 10, all},
+		{"corner: and no more than one", 1, 5, 10, burst},
+	}
+	for _, tt := range tests {
+		t.Run(tt.description, func(t *testing.T) {
+			var got span
+			got.from, got.to, got.always = activeSpan(tt.i, tt.n, tt.pct, 3*third)
+			if got != tt.expected {
+				t.Errorf("%+v, expected %+v", got, tt.expected)
+			}
+		})
+	}
+}
+
+func TestValidateBurst(t *testing.T) {
+	tests := []struct {
+		description string
+		pct         int
+		expected    bool // accepted
+	}{
+		{"positive: 10 %", 10, true},
+		{"boundary: 0, no burst", 0, true},
+		{"boundary: 100 %", 100, true},
+		{"negative: -1", -1, false},
+		{"negative: 101", 101, false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.description, func(t *testing.T) {
+			if err := validateBurst(tt.pct); (err == nil) != tt.expected {
+				t.Errorf("%v, expected success %t", err, tt.expected)
+			}
+		})
+	}
+}

@@ -13,7 +13,9 @@ results; [engine-load.md](../engine-load.md) describes the test bed, the rows
 | [Several sockets per family](sockets.md) | 2026-12-24 | Ceiling up from 207k to 309k a second with 2 sockets, little more beyond 4. The next limit is `e.mu`. Default still 1 |
 | [The tracker in shards](tracker-shards.md) | not run yet | |
 | [Latency and jitter, the pilot](latency-jitter-pilot.md) | 2026-12-24 | The test bed holds 30,000 delayed replies per host without a drop. Found that netem was delaying PTP; fixed |
-| [Latency and jitter](latency-jitter.md) | not run yet | |
+| [Latency and jitter](latency-jitter.md) | 2026-12-24 | `dary` stays the default; `btree` costs 7 % more, `wheel` is unfit for load. Shards double the ceiling with deep trees, to 288k a second. One socket loses replies |
+| [One tracker entry per Ping](one-pending.md) | not run yet | |
+| [Adaptive sockets](auto-sockets.md) | not run yet | |
 
 ## Adding one
 

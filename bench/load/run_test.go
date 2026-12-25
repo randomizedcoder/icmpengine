@@ -268,6 +268,19 @@ func TestRun(t *testing.T) {
 			},
 		},
 		{
+			description: "positive: a burst: 1 of 10 targets all the time, the others for a third of it",
+			pinger:      &fakePinger{rtt: rtt},
+			cfg:         RunConfig{Targets: targets(10, 0), Count: 1, Timeouts: []time.Duration{time.Second}, Interval: 10 * time.Millisecond, BurstPct: 10},
+			check: func(t *testing.T, s Summary, _ *fakePinger) {
+				if s.SentPerS < 250 || s.SentPerS > 550 {
+					t.Errorf("%g a second sent; expected about 400 of the 1000 that all targets send", s.SentPerS)
+				}
+				if s.Sockets != nil {
+					t.Errorf("sockets %+v of an engine that does not tell", s.Sockets)
+				}
+			},
+		},
+		{
 			description: "corner: Pings the runner cancels keep their packets and are not errors",
 			pinger:      &fakePinger{rtt: rtt, hang: true},
 			cfg:         RunConfig{Targets: targets(4, 0), Count: 10, Timeouts: []time.Duration{10 * time.Millisecond}, Grace: 50 * time.Millisecond},

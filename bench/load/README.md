@@ -102,6 +102,7 @@ In `OVERRIDE`, any value `ieload matrix -row ID` prints, and:
 | `TIMEOUTS=1s,5s TIMEOUT_MS=0` | several timeouts; each Ping takes one at random, the same ones in every run | the row's |
 | `BATCH=1` | replies read per system call | the engine's, 32 |
 | `SOCKETS=4` | sockets per address family | 1 |
+| `AUTO_SOCKETS=4` | the engine chooses the sockets per address family, up to this many; not with `SOCKETS` | off |
 | `RECEIVERS=8` | receivers per socket | the row's, 2 |
 | `MIX=` | no netem mix of delay and loss (F1 has one) | the row's |
 

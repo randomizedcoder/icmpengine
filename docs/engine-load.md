@@ -246,6 +246,7 @@ at 65k). The first pass used 1,000 for every row: A1-10k Pings took about
 | H4 | as H2-40 with a timeout of 200 ms | half the replies late: 50 % success, no RTT above 200 ms, none impossible |
 | H5 | as H0 with the internet mix, timeout 0.5, 1 or 2 s at random | 98 % success; RTT right in every band |
 | H6 | as H3 in a closed loop with 60k targets | the ceiling with up to 60000 in flight |
+| S1 | 10 % of 10k targets every 40 ms (25k a second), all of them for the middle 30 of 90 s (250k a second) | adaptive sockets grow within 2 s of the burst and shrink after it |
 
 5 runs per row for the rows that compare changes, 2 for the first pass:
 45 rows × 2 × 75 s is about 2 hours, plus the 1-hour soak.
@@ -269,7 +270,8 @@ worse. None is assumed to help until a profile points at it.
 | 9 | Fewer allocations per Ping (below) | GC above about 5 % of CPU in A5-c1 | A5 |
 | 10 | State per Ping not sized by its count: one `pending`, since a Ping waits for one packet at a time. **Done**: 2,528 to 1,216 bytes for a Ping of 10 packets, 172 KB to 41 KB for 1,000 (`BenchmarkPing`) | about 250 B per packet allocated up front: 4 GB of heap in A1-10k, 18 GB in A1-65k at count 1,000 | A1, A5-c1000 |
 | 11 | Nothing that allocates or draws random numbers under `e.mu` (the tracker's map per address, the nonce): a long hold turns the mutex into a convoy | `sendPacket` holds 83 % of the mutex delay in F1 at 55k a second, 1.4 cores busy | F1, A5, E1 |
-| 12 | Split the tracker and `e.mu` into shards by target address. **[Planned](./tracker-sharding.md)** | with several sockets, the wait for `e.mu` is the largest left in A1-1k, with about 30 % of the CPU idle ([results](./experiments/sockets.md)) | A1, F1 |
+| 12 | Split the tracker and `e.mu` into shards by target address. **Done:** [design](./tracker-sharding.md) | with several sockets, the wait for `e.mu` is the largest left in A1-1k, with about 30 % of the CPU idle ([results](./experiments/sockets.md)) | A1, F1 |
+| 13 | An engine that chooses its number of sockets by its load. **Built, off by default:** [design](./adaptive-sockets.md) | no fixed number suits every load: 4 sockets double the ceiling, and cost 7 % more CPU per packet in F1 | A1, F1, H6, S1 |
 
 ### Allocations per Ping
 
@@ -841,6 +843,40 @@ both.
 
 `TestSocketsPerFamily` (`-sockets`): 4 and 1 → the engine is built; 0 and 65 →
 error.
+
+`TestSocketOptions` (`-sockets` and `-auto-sockets` together)
+
+| kind | description | expected |
+|---|---|---|
+| positive | `-auto-sockets 4` | adaptive: starts with 1 |
+| positive | `-sockets 4` | 4 |
+| negative | `-auto-sockets 0` | error |
+| negative | both flags | error |
+| boundary | neither | 1 |
+| boundary | `-auto-sockets 65` | error |
+
+`TestActiveSpan` (`-burst-pct`, for S1)
+
+| kind | description | expected |
+|---|---|---|
+| positive | one of the 10 % | pings all the time |
+| positive | one of the others | only in the middle third of the measured time |
+| negative | no burst | all the time |
+| boundary | the last of the 10 %, the first of the others | all the time; the middle third |
+| boundary | 100 %; 1 target | all the time |
+| corner | 10 % of 5 targets | exactly one all the time |
+
+`TestValidateBurst`: 0, 10 and 100 are accepted; -1 and 101 are errors.
+
+`TestWatchSockets` (a scripted number of sockets, synctest)
+
+| kind | description | expected |
+|---|---|---|
+| positive | grows to 4 and shrinks to 1 | minimum, maximum, end, and each change with its time |
+| negative | never changes | no changes |
+| boundary | a change in the warm-up | listed, at a negative time; not in the minimum |
+| boundary | a change after the measured time | not seen |
+| corner | an engine that does not tell | none |
 
 `TestExperimentDryRun` (`experiment.sh --dry-run`)
 

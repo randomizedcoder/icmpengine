@@ -154,6 +154,7 @@ func TestLoadRun(t *testing.T) {
 		noPings       bool          // the summary counts no whole Ping
 		readDelay     *DelaySummary // the summary's read delays
 		writeDelay    *DelaySummary // the summary's write delays
+		sockets       *SocketUse    // the summary's sockets
 		expectedCSV   string        // in the run's CSV line
 		check         func(t *testing.T, r RunResult)
 	}{
@@ -191,6 +192,17 @@ func TestLoadRun(t *testing.T) {
 			description: "negative: no read delays leave the columns empty", responder: resp(60000, 60000, 0), engine: engine, expectedValid: true,
 			expectedCSV: ",0,,,,,", // late, then the empty read- and write-delay columns
 		},
+		{
+			description: "positive: sockets columns follow the write delay ones", responder: resp(60000, 60000, 0), engine: engine, expectedValid: true,
+			writeDelay:  &DelaySummary{N: 10, P50US: 8, P99US: 4096},
+			sockets:     &SocketUse{Min: 1, Max: 4, End: 2, Changes: make([]SocketChange, 3)},
+			expectedCSV: ",8.00,4096.00,1,4,2,3,",
+		},
+		{
+			description: "negative: an engine that does not tell its sockets leaves them empty", responder: resp(60000, 60000, 0), engine: engine, expectedValid: true,
+			writeDelay:  &DelaySummary{N: 10, P50US: 8, P99US: 4096},
+			expectedCSV: ",8.00,4096.00,,,,,",
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.description, func(t *testing.T) {
@@ -199,7 +211,7 @@ func TestLoadRun(t *testing.T) {
 			if tt.noPings {
 				s.Live.Pings = 0
 			}
-			s.ReadDelay, s.WriteDelay = tt.readDelay, tt.writeDelay
+			s.ReadDelay, s.WriteDelay, s.Sockets = tt.readDelay, tt.writeDelay, tt.sockets
 			writeRun(t, filepath.Join(root, "A1-1k", "1"), tt.responder, tt.engine, s)
 			runs, err := loadRuns(root)
 			if err != nil {
@@ -223,6 +235,12 @@ func TestLoadRun(t *testing.T) {
 			}
 			if lines := strings.Count(csv.String(), "\n"); lines != 2 {
 				t.Errorf("CSV has %d lines, expected a header and one run", lines)
+			}
+			if h, l, _ := strings.Cut(csv.String(), "\n"); r.Reason == "" && strings.Count(h, ",") != strings.Count(l, ",") {
+				t.Errorf("the CSV line has not as many columns as its header:\n%s", csv.String())
+			}
+			if rows := strings.Split(strings.TrimSpace(md.String()), "\n"); len(rows) != 3 || strings.Count(rows[0], "|") != strings.Count(rows[1], "|") || strings.Count(rows[0], "|") != strings.Count(rows[2], "|") {
+				t.Errorf("the summary's rows differ in columns:\n%s", md.String())
 			}
 			if !strings.Contains(md.String(), "| A1-1k | 1 (") {
 				t.Errorf("summary lacks the row:\n%s", md.String())

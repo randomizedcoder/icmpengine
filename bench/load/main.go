@@ -101,6 +101,8 @@ func cmdRun(ctx context.Context, args []string) error {
 		jitterMS  = fs.Int("jitter-ms", 0, "netem jitter on the responder, for the RTT floor")
 		receivers = fs.Int("receivers", 2, "receiver goroutines per socket")
 		sockets   = fs.Int("sockets", 1, "ICMP sockets per family")
+		auto      = fs.Int("auto-sockets", 0, "let the engine choose the sockets per family, up to this many, instead of -sockets")
+		burst     = fs.Int("burst-pct", 0, "only this share of the targets pings all the time, the others in the middle third of the measured time; 0 for all")
 		backend   = fs.String("backend", "dary", "expiry backend")
 		listen    = fs.String("listen", "127.0.0.1:9116", "address for /metrics and /debug/pprof (loopback: pprof has no auth); empty for none")
 		mutexFrac = fs.Int("mutex-fraction", 0, "runtime.SetMutexProfileFraction; 0 for off")
@@ -166,7 +168,12 @@ func cmdRun(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
-	sockOpts, err := socketsPerFamily(*sockets)
+	given := map[string]bool{}
+	fs.Visit(func(f *flag.Flag) { given[f.Name] = true })
+	if !given["auto-sockets"] {
+		auto = nil
+	}
+	sockOpts, err := socketOptions(*sockets, given["sockets"], auto)
 	if err != nil {
 		return err
 	}
@@ -202,7 +209,7 @@ func cmdRun(ctx context.Context, args []string) error {
 
 	cfg := RunConfig{
 		Targets: targets, Count: *count, Interval: *interval, Timeouts: each, Payload: *payload,
-		Warmup: *warmup, Measure: *measure, Floors: floors, CloseAfter: *closeAt, Close: eng.Close,
+		Warmup: *warmup, Measure: *measure, Floors: floors, CloseAfter: *closeAt, Close: eng.Close, BurstPct: *burst,
 	}
 	sum, runErr := Run(ctx, eng, cfg)
 	if *linger > 0 {

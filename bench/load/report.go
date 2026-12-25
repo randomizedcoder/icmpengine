@@ -363,7 +363,7 @@ func WriteCSV(w io.Writer, runs []RunResult) {
 		head[i] = strings.ToLower(head[i])
 	}
 	head = append(head, "offered_per_s", "sent_per_s", "ok_per_s", "live_success_pct", "rtt_p50_us", "rtt_p90_us", "rtt_p99_us", "rtt_p999_us",
-		"impossible", "rejected", "late", "rd_p50_us", "rd_p99_us", "wd_p50_us", "wd_p99_us", "icmp_errors", "out_of_order", "ping_errors")
+		"impossible", "rejected", "late", "rd_p50_us", "rd_p99_us", "wd_p50_us", "wd_p99_us", "sockets_min", "sockets_max", "sockets_end", "sockets_changes", "icmp_errors", "out_of_order", "ping_errors")
 	head = append(head, csvValues...)
 	head = append(head, "close_s", "valid", "reason", "icmpengine_commit")
 	fmt.Fprintln(w, strings.Join(head, ","))
@@ -375,7 +375,13 @@ func WriteCSV(w io.Writer, runs []RunResult) {
 		}
 		f = append(f, f2(s.Offered), f2(s.SentPerS), f2(s.OKPerS), f2(s.LiveSuccessPct), f2(s.RTT.P50), f2(s.RTT.P90), f2(s.RTT.P99), f2(s.RTT.P999),
 			strconv.FormatUint(s.Live.Impossible+s.Dead.Impossible, 10), strconv.FormatUint(s.RejectedReplies, 10), strconv.FormatUint(s.LateReplies, 10),
-			f2(rdP50(s)), f2(rdP99(s)), f2(delayQ(s.WriteDelay, 50)), f2(delayQ(s.WriteDelay, 99)),
+			f2(rdP50(s)), f2(rdP99(s)), f2(delayQ(s.WriteDelay, 50)), f2(delayQ(s.WriteDelay, 99)))
+		if u := s.Sockets; u != nil {
+			f = append(f, strconv.Itoa(u.Min), strconv.Itoa(u.Max), strconv.Itoa(u.End), strconv.Itoa(len(u.Changes)))
+		} else {
+			f = append(f, "", "", "", "")
+		}
+		f = append(f,
 			strconv.FormatUint(s.Live.ICMPErrors+s.Dead.ICMPErrors, 10), strconv.FormatUint(s.Live.OutOfOrder, 10),
 			strconv.FormatUint(s.Live.PingErrors+s.Dead.PingErrors, 10))
 		for _, k := range csvValues {
@@ -433,8 +439,8 @@ func median(v []float64) float64 {
 // WriteSummary writes one line per row: medians over its valid runs that
 // were not profiled.
 func WriteSummary(w io.Writer, runs []RunResult) {
-	fmt.Fprintln(w, "| row | runs (valid) | sent/s | ok/s | µs CPU/packet | CPU cores | RTT p50 µs | p99 µs | success % | impossible | rejected | late | read delay p50 µs | p99 µs | write delay p50 µs | p99 µs |")
-	fmt.Fprintln(w, "|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|")
+	fmt.Fprintln(w, "| row | runs (valid) | sent/s | ok/s | µs CPU/packet | CPU cores | RTT p50 µs | p99 µs | success % | impossible | rejected | late | read delay p50 µs | p99 µs | write delay p50 µs | p99 µs | sockets min | max | end | changes |")
+	fmt.Fprintln(w, "|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|")
 	byRow := map[string][]RunResult{}
 	var order []string
 	for _, r := range runs {
@@ -448,7 +454,7 @@ func WriteSummary(w io.Writer, runs []RunResult) {
 		byRow[id] = append(byRow[id], r)
 	}
 	for _, id := range order {
-		var sent, ok, cpu, cores, p50, p99, succ, imp, rej, late, rd50, rd99, wd50, wd99 []float64
+		var sent, ok, cpu, cores, p50, p99, succ, imp, rej, late, rd50, rd99, wd50, wd99, sMin, sMax, sEnd, sChg []float64
 		valid := 0
 		for _, r := range byRow[id] {
 			if !r.Valid {
@@ -463,10 +469,15 @@ func WriteSummary(w io.Writer, runs []RunResult) {
 			late = append(late, float64(s.LateReplies))
 			rd50, rd99 = append(rd50, rdP50(s)), append(rd99, rdP99(s))
 			wd50, wd99 = append(wd50, delayQ(s.WriteDelay, 50)), append(wd99, delayQ(s.WriteDelay, 99))
+			if u := s.Sockets; u != nil {
+				sMin, sMax = append(sMin, float64(u.Min)), append(sMax, float64(u.Max))
+				sEnd, sChg = append(sEnd, float64(u.End)), append(sChg, float64(len(u.Changes)))
+			}
 		}
-		fmt.Fprintf(w, "| %s | %d (%d) | %.0f | %.0f | %.2f | %.2f | %.0f | %.0f | %.2f | %.0f | %.0f | %.0f | %.0f | %.0f | %.0f | %.0f |\n", id, len(byRow[id]), valid,
+		fmt.Fprintf(w, "| %s | %d (%d) | %.0f | %.0f | %.2f | %.2f | %.0f | %.0f | %.2f | %.0f | %.0f | %.0f | %.0f | %.0f | %.0f | %.0f | %.0f | %.0f | %.0f | %.0f |\n", id, len(byRow[id]), valid,
 			median(sent), median(ok), median(cpu), median(cores), median(p50), median(p99), median(succ), median(imp), median(rej), median(late),
-			median(rd50), median(rd99), median(wd50), median(wd99))
+			median(rd50), median(rd99), median(wd50), median(wd99),
+			median(sMin), median(sMax), median(sEnd), median(sChg))
 	}
 }
 

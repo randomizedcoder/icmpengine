@@ -32,11 +32,14 @@ if [[ -n "$ENGINE_REF" ]]; then
   go mod edit -replace "github.com/randomizedcoder/icmpengine=$tmp/src" "$tmp/go.mod"
   modfile=(-modfile "$tmp/go.mod")
   # An engine before kernel timestamps lacks their API (engine_old.go).
-  # One before several sockets per family lacks theirs (engine_nosockets.go).
+  # One before several sockets per family lacks theirs (engine_nosockets.go),
+  # and one before adaptive sockets theirs (engine_noautosockets.go).
   if ! grep -q 'func WithKernelTimestamps' "$tmp"/src/*.go; then
     modfile+=(-tags oldengine)
   elif ! grep -q 'func WithSockets' "$tmp"/src/*.go; then
     modfile+=(-tags nosockets)
+  elif ! grep -q 'func WithAutoSockets' "$tmp"/src/*.go; then
+    modfile+=(-tags noautosockets)
   fi
 else
   dirty=""
