@@ -189,4 +189,37 @@ qualifies, the default stays 1 socket.
 
 ## Outcome
 
-Not measured yet.
+Measured on 2026-12-24 and 25: 178 runs, [results](experiments/auto-sockets.md).
+
+| strategy | worst regret | qualifies |
+|---|---|---|
+| 1. queue | 60.4 % in A5-c1 | yes |
+| **2. standing queue** | 17.6 % in A5-c1 | **yes, the winner** |
+| 3. climb | 6.3 % in H0 | no: too much CPU in H0, too many changes in S1 |
+
+**The standing queue is implemented, and `WithAutoSockets(4)` is the default.** The other
+two are removed; `2f2b862` has all three. The engine without them was
+[measured again](experiments/auto-sockets-final.md) and does the same.
+
+The expectation held for the winner, but not for hill climbing. That came closest to the
+best fixed number in its worst row, as it measures the gain itself. What rules it out is
+the disturbance of its tries.
+
+Against the requirements:
+
+1. *Within 5 % of the best fixed number:* in 7 of 8 rows, within 4 %. Not in A5-c1, one
+   packet per Ping, where it stays at 2 sockets and is 17.6 % below 4. It is twice as
+   fast there as 1 socket, the default until now.
+2. *Grow within 2 s:* the first step came after 0.6 s. The second, to 4 sockets, took 4
+   to 8 s in S1, and 0.07 % of the pings of the run were lost.
+3. *No flapping:* at most 5 changes in 90 s, in S2.
+4. *No cost per packet that shows:* no allocation or clock read; 0.3 to 0.4 % of the CPU.
+5. *Nothing to tune:* met.
+6. *Never lose a reply because the number changed:* **not met.** A trial of 1 socket in H0
+   overflowed the receive buffer in two of three runs, and lost 0.17 and 0.30 % of the
+   pings. With 1 fixed socket it was 0.12 to 0.57 %.
+
+**Next, if it is worth it:** cut a trial short at the first dropped packet or standing
+queue, instead of waiting for two samples, which concerns 6; and let the standing queue
+decide when to grow, with one climbing step after it, which concerns 1. Neither has been
+tried. Each needs a plan and runs of its own.

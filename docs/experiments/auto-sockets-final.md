@@ -34,4 +34,19 @@ not in turns with it:
 
 ## Results
 
-Not run yet.
+2026-12-25, engine `4ba49b1`, 6 valid runs, in
+`bench/load/results/2026-12-25-auto-sockets-final`. Medians of 3:
+
+| row | | `standing`, `2f2b862` | final, `4ba49b1` | difference |
+|---|---|---|---|---|
+| A1-1k | requests a second | 565,733 | 566,807 | +0.2 % |
+| | CPU per packet | 11.10 µs | 11.07 µs | -0.3 % |
+| | sockets, changes | 4, 2 | 4, 2 | |
+| F1 | CPU per packet | 20.10 µs | 20.19 µs | +0.4 % |
+| | success | 87.50 % | 87.50 % | |
+| | most sockets, most changes | 2, 3 | 2, 3 | |
+
+## Conclusion
+
+Confirmed: the final engine does what was measured. The commit after it, `c55b0b3`, only
+moves a field of `Engine` and changes tests and comments; it was not measured again.
