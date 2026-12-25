@@ -323,13 +323,16 @@ func TestWatchRaces(t *testing.T) {
 	tests := []struct {
 		description string
 		grow        bool          // there never were more sockets, so it grows
+		bursts      bool          // the rate rises after it, then falls, which undoes it
 		closeAt     time.Duration // 0: at the end
 		expected    int           // times that it went to more sockets, at least
 	}{
-		{"positive: 200 Pings while it goes back", false, 0, 20},
-		{"positive: 200 Pings while it grows", true, 0, 20},
-		{"corner: Close while it goes back", false, 55 * ms, 0},
-		{"corner: Close while it grows", true, 55 * ms, 0},
+		{"positive: 200 Pings while it goes back", false, false, 0, 20},
+		{"positive: 200 Pings while it grows", true, false, 0, 20},
+		{"positive: 200 Pings in bursts: it grows, and the rate falls", true, true, 0, 20},
+		{"corner: Close while it goes back", false, false, 55 * ms, 0},
+		{"corner: Close while it grows", true, false, 55 * ms, 0},
+		{"corner: Close in the bursts", true, true, 55 * ms, 0},
 	}
 	for _, tc := range tests {
 		t.Run(tc.description, func(t *testing.T) {
@@ -355,7 +358,19 @@ func TestWatchRaces(t *testing.T) {
 				more := 0
 				governor.Go(func() {
 					for e.sleepCtx(ms) && e.pingsActive() {
-						e.policy.undo()
+						if tc.bursts && e.policy.sockets == 4 { // grown early, at no rate yet
+							s := e.samplePressure(ms)
+							e.policy.next(s)
+							s.packets, s.interval = 1000, ms
+							e.policy.next(s) // has the rate
+							s.packets, s.interval = 0, shrinkAfter
+							e.policy.next(s) // undoes it
+							if e.policy.sockets != 2 {
+								t.Errorf("%d sockets after a burst, want 2", e.policy.sockets)
+							}
+						} else {
+							e.policy.undo()
+						}
 						if tc.grow {
 							e.policy.most = e.policy.sockets
 						}

@@ -341,6 +341,7 @@ const socketRate = 110_000
 // Every packet sent is answered, and the reply is read at once.
 type modelLoad struct {
 	active int                            // targets
+	rest   func(at time.Duration) bool    // when no target is pinged, if set
 	closed bool                           // each target sends its next packet when it has a reply
 	offers func(at time.Duration) float64 // packets per second, if not closed
 	wait   func(at time.Duration) float64 // packets waiting apart from an overload, if set
@@ -359,7 +360,7 @@ type modelLoad struct {
 
 // set makes m another load, from its start.
 func (m *modelLoad) set(to *modelLoad) {
-	m.active, m.closed, m.offers, m.wait, m.backlog = to.active, to.closed, to.offers, to.wait, 0
+	m.active, m.rest, m.closed, m.offers, m.wait, m.backlog = to.active, to.rest, to.closed, to.offers, to.wait, 0
 	m.mu = new(sync.Mutex)
 	m.pulse, m.late, m.fills, m.drops = to.pulse, to.late, [4]float64{}, [4]float64{}
 }
@@ -435,11 +436,57 @@ func (m *modelLoad) step(e *Engine, at time.Duration) {
 	s := e.shards[0]
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if m.rest != nil && m.rest(at) {
+		clear(s.active)
+		return
+	}
 	for i := len(s.active); i < m.active; i++ {
 		s.active[benchAddr(i)] = 1
 	}
 	s.packets += uint64(math.Round(sent))
 	s.waits.at(time.Now()).send += time.Duration(waiting * float64(modelStep))
+}
+
+// playLoad runs an engine of at most 4 sockets under a load, in synctest's time, and calls
+// see after each step with the number of sockets. If fail is set, only the first socket can
+// be opened. It returns the warnings about sockets that could not be, and the replies
+// dropped.
+func playLoad(t *testing.T, to modelLoad, fail bool, took time.Duration, see func(at time.Duration, sockets int)) (warned int64, dropped int) {
+	t.Helper()
+	var load modelLoad
+	load.set(&to)
+	fakeBuffers(t, func(_ protocol, i int) (bufferState, bool) { return load.buffer(i) })
+	defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(4))
+	origListen, origConfigure := listenPacket, configure
+	defer func() { listenPacket, configure = origListen, origConfigure }()
+	configure = func(*icmp.PacketConn, protocol, int, int, bool) error { return nil }
+	var warnings atomic.Int64
+	synctest.Test(t, func(t *testing.T) {
+		failing := false
+		listenPacket = func(string, string) (*icmp.PacketConn, error) {
+			if failing {
+				return nil, syscall.EMFILE
+			}
+			return new(icmp.PacketConn), nil
+		}
+		e, err := New(WithAutoSockets(4), WithReceivers(0, 1), WithIPv6(false), WithKernelTimestamps(false),
+			WithLogger(slog.New(countingHandler{msg: "opening more sockets", n: &warnings})))
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		if err := e.Start(context.Background()); err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+		failing = fail
+		defer func() { _ = e.Close() }()
+		for at := time.Duration(0); at < took; at += modelStep {
+			load.step(e, at)
+			time.Sleep(modelStep)
+			synctest.Wait()
+			see(at, e.Sockets())
+		}
+	})
+	return warnings.Load(), load.dropped()
 }
 
 // TestPolicyLoads runs the policy in the real governor, over modelLoad, in
@@ -539,6 +586,12 @@ func TestPolicyLoads(t *testing.T) {
 		{"positive: pulses that fill 2 buffers to 40 %, then some that overflow 2 but not 4", modelLoad{active: 1000, wait: chance, offers: steady(100_000), pulse: after(2*second, growing)}, false, 10 * time.Minute, 0, 14, result{4, 4, 0, 0}},
 		{"negative: pulses that fill 2 buffers to 20 %", modelLoad{active: 1000, wait: chance, offers: steady(100_000), pulse: after(2*second, strong(24*time.Millisecond))}, false, 10 * time.Minute, 0, 1, result{2, 2, 0, 0}},
 		{"corner: the growing pulses, and each look comes 30 ms late", modelLoad{active: 1000, wait: chance, offers: steady(100_000), pulse: after(2*second, growing), late: 30 * time.Millisecond}, false, 10 * time.Minute, 0, 14, result{4, 4, 0, 0}},
+		{"corner: S1, the burst begins with a pulse", modelLoad{active: 1000, wait: bunches, offers: burst(inBurst), pulse: func(at time.Duration) float64 {
+			if inBurst(at) {
+				return firstPulse(at - 30*second)
+			}
+			return 0
+		}}, false, 90 * second, 30 * second, 6, result{1, 4, 0, 0}},
 		{"corner: S1, with pulses in the burst only", modelLoad{active: 1000, wait: bunches, offers: burst(inBurst), pulse: func(at time.Duration) float64 {
 			if inBurst(at) {
 				return strong(50 * time.Millisecond)(at)
@@ -546,64 +599,32 @@ func TestPolicyLoads(t *testing.T) {
 			return 0
 		}}, false, 90 * second, 30 * second, 6, result{1, 4, 0, 0}},
 	}
-	var load modelLoad
-	origListen, origConfigure := listenPacket, configure
-	t.Cleanup(func() { listenPacket, configure = origListen, origConfigure })
-	configure = func(*icmp.PacketConn, protocol, int, int, bool) error { return nil }
 	for _, tc := range tests {
 		t.Run(tc.description, func(t *testing.T) {
-			load.set(&tc.load)
-			fakeBuffers(t, func(_ protocol, i int) (bufferState, bool) { return load.buffer(i) })
-			defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(4))
-			synctest.Test(t, func(t *testing.T) {
-				listenPacket = func(string, string) (*icmp.PacketConn, error) {
-					if tc.fail {
-						return nil, syscall.EMFILE
-					}
-					return new(icmp.PacketConn), nil
+			sockets, changes, most := 1, 0, 1
+			warnings, dropped := playLoad(t, tc.load, tc.fail, tc.took, func(at time.Duration, n int) {
+				if n != sockets {
+					t.Logf("%v: %d to %d", at, sockets, n)
+					sockets = n
+					changes++
+					most = max(most, n)
 				}
-				var warnings atomic.Int64
-				e, err := New(WithAutoSockets(4), WithReceivers(0, 1), WithIPv6(false), WithKernelTimestamps(false),
-					WithLogger(slog.New(countingHandler{msg: "opening more sockets", n: &warnings})))
-				if err != nil {
-					t.Fatalf("New: %v", err)
-				}
-				// The first socket opens in any case.
-				fail := tc.fail
-				tc.fail = false
-				if err := e.Start(context.Background()); err != nil {
-					t.Fatalf("Start: %v", err)
-				}
-				tc.fail = fail
-				defer func() { _ = e.Close() }()
-				sockets, changes, most := e.Sockets(), 0, e.Sockets()
-				for at := time.Duration(0); at < tc.took; at += modelStep {
-					load.step(e, at)
-					time.Sleep(modelStep)
-					synctest.Wait()
-					if n := e.Sockets(); n != sockets {
-						t.Logf("%v: %d to %d", at, sockets, n)
-						sockets = n
-						changes++
-						most = max(most, n)
-					}
-					if tc.upAt > 0 && at == tc.upAt+2*second && sockets < 2 {
-						t.Errorf("still %d socket 2 s after the burst began", sockets)
-					}
-				}
-				if changes > tc.changes {
-					t.Errorf("%d changes, want at most %d", changes, tc.changes)
-				}
-				if tc.expected.sockets == 0 { // any number
-					sockets = 0
-				}
-				if tc.expected.most == 0 {
-					most = 0
-				}
-				if got := (result{sockets, most, warnings.Load(), load.dropped()}); got != tc.expected {
-					t.Errorf("%+v, want %+v", got, tc.expected)
+				if tc.upAt > 0 && at == tc.upAt+2*second && sockets < 2 {
+					t.Errorf("still %d socket 2 s after the burst began", sockets)
 				}
 			})
+			if changes > tc.changes {
+				t.Errorf("%d changes, want at most %d", changes, tc.changes)
+			}
+			if tc.expected.sockets == 0 { // any number
+				sockets = 0
+			}
+			if tc.expected.most == 0 {
+				most = 0
+			}
+			if got := (result{sockets, most, warnings, dropped}); got != tc.expected {
+				t.Errorf("%+v, want %+v", got, tc.expected)
+			}
 		})
 	}
 }

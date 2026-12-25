@@ -48,7 +48,9 @@ active, and returns the number of sockets:
   must be at least 2 active addresses per socket afterwards, as an address uses one
   socket.
 - It undoes the last growth when the packet rate has been below half of the rate at
-  that growth for 10 s. The gap between the two rules prevents flapping.
+  that growth for 10 s. The gap between the two rules prevents flapping. A growth by a full
+  buffer (below) comes before a sample has seen the load that caused it, so it takes the rate
+  of the second sample after it, the first whole one, if that is higher.
 - It also undoes the last growth when the queues have been short for 30 s: at most half
   of those limits on the sockets before the growth, on average. Short queues may also be
   what the growth achieved, so this is a try: if the engine has to grow again within
@@ -177,6 +179,7 @@ The model also has a receive buffer per socket that can overflow:
 | negative | pulses that fill 2 buffers to 20 % | stays 2 |
 | corner | the growing pulses, and each look comes 30 ms late | 4, nothing lost |
 | corner | S1 with pulses in the burst only | 1 at the end, at most 6 changes |
+| corner | S1, the burst begins with a pulse | the same |
 
 `TestPolicyBuffers`: what the fill of the receive buffers changes; the maximum is 4.
 
@@ -216,6 +219,56 @@ short.
 | corner | back in a small buffer without a drop | 2: that needs no 1 MiB |
 | corner | the standing queue grows before it settled | 4: that rule does not wait |
 | corner | then the rate falls below half for 10 s | 2 |
+
+`TestPolicyGrowthRate` (in `policy_cycles_internal_test.go`, as the next one): the rate that a
+growth by fill gets. The light load is 25k a second, the burst 250k; the maximum is 4.
+
+| kind | description | expected |
+|---|---|---|
+| positive | a burst, then the light load for 10 s | 1 |
+| positive | 1 to 2 to 4 within one sample, a burst, then the light load for 20 s | 1 |
+| positive | back from 2 to 4 at the light load, a burst, then the light load for 10 s | 2 |
+| negative | the rate stays the same for 29 s | stays 2 |
+| negative | grown by the standing queue at 100k, then 250k, then 60k for 10 s | stays 2: rate not corrected |
+| boundary | exactly half of the second sample for 10 s; just below | stays 2; 1 |
+| boundary | the light load for one sample less than 10 s | stays 2 |
+| boundary | the burst ends in the first sample | the rate stays that of the light load |
+| corner | the first sample was only partly after it | the second counts |
+| corner | the samples after the second are higher | only the second counts |
+| corner | the second sample is lower; nothing is sent after it | the rate stays |
+| corner | undone before its second sample | the other growth keeps its rate |
+| corner | the sockets could not be opened | 1, nothing to correct |
+| corner | a peak of 500 ms, then a steady 100k for 10 s; and the next pulse | 1; 2 |
+
+`TestPolicyCycles`: cycles of a burst and the light load, in the model of `TestPolicyLoads`.
+Each burst begins with a pulse of replies unless stated. Nothing may be dropped, and each
+burst must bring it up within 2 s, and to 4 within 5 s.
+
+| kind | description | expected |
+|---|---|---|
+| positive | 3, or 20, cycles of 60 / 60 s; without the pulse | at 1 within 25 s, at most 6 changes a cycle |
+| negative | no burst for 10 minutes | stays 1 |
+| boundary | a light load of 25 s; of 15 s | back at 1; at 2 |
+| corner | 30 cycles of 10 / 10 s | at most 4 changes a cycle |
+| corner | 3 cycles of 300 / 300 s | at 1 within 25 s, at most 10 changes a cycle |
+| corner | no Pings between the bursts; each look comes 30 ms late | as the first row |
+
+`TestScaleCycles` (in `scale_internal_test.go`): the same with real sockets on loopback, and
+the engine's own governor. It needs an idle machine, and is off by default:
+
+```sh
+go test -run TestScaleCycles -scale-cycles=1 .                # one cycle, 40 s
+go test -run TestScaleCycles -scale-cycles=90 -timeout=2h .   # an hour
+```
+
+`-scale-on` (15 s) and `-scale-off` (25 s) set the lengths of the burst and the light load.
+For cycles over the network see [scale-cycles](experiments/scale-cycles.md).
+
+| kind | description | expected |
+|---|---|---|
+| positive | 64 targets in the bursts, 1 between them | more than 1 in each burst, then 1; all answered |
+| negative | 1 target all the time | stays 1 |
+| corner | `Close` in a burst | returns; no goroutine left |
 
 `TestWatch` (in `buffers_internal_test.go`, as the next six): when the governor goes back,
 in synctest's time, with made-up buffers. The time is from the event.
@@ -286,7 +339,7 @@ in synctest's time, with made-up buffers. The time is from the event.
 
 | kind | description | expected |
 |---|---|---|
-| positive | 200 Pings while it goes back, or grows, at least 20 times | all answered |
+| positive | 200 Pings while it goes back, or grows, at least 20 times; or in bursts, so that it also steps down | all answered |
 | corner | `Close` meanwhile | the Pings return an error |
 | corner | `Close` between two looks; at the time of one | returns at once, no goroutine left |
 
@@ -403,4 +456,6 @@ lost; `>=` for `>` at either limit. For growing by fill: the 1 MiB or the drops 
 settling, or one that ends only by time or only by a look; no wait after a failure, or the
 addresses not checked; fast looks at the maximum, with 1 socket, or
 where the buffers cannot be read, or none with 2 of 4; no gauge for the first socket or for
-new ones; the 1 MiB asked for when going back.
+new ones; the 1 MiB asked for when going back. For the rate of such a growth: not corrected;
+only the last growth corrected; the first sample taken, or every one; the lower rate taken;
+growth by the standing queue corrected too, or going back not.

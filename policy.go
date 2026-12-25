@@ -40,6 +40,9 @@ const (
 	// growSettle is how long after a growth a full buffer may still be the backlog from
 	// before it, unless a look has seen it emptier meanwhile.
 	growSettle = time.Second
+	// rateSamples is which sample after a growth by a full buffer has the packet rate of
+	// that growth. The first one began before it.
+	rateSamples = 2
 )
 
 // growth is one step up: the number of sockets before it, and the packets per
@@ -47,6 +50,21 @@ const (
 type growth struct {
 	from int
 	rate float64
+	// early is how many samples there still are until the one that has the rate, if the
+	// growth came before the load that caused it was in a sample; else 0.
+	early int
+}
+
+// sampled gives an early growth its rate, if that is higher than the one before it:
+// a growth is undone when the rate falls, so it must not have the rate from before
+// a burst.
+func (g *growth) sampled(rate float64) {
+	if g.early == 0 {
+		return
+	}
+	if g.early--; g.early == 0 {
+		g.rate = max(g.rate, rate)
+	}
 }
 
 // trial says when to try another number of sockets, where only trying can tell:
@@ -134,6 +152,12 @@ func (p *policy) grow(to int, rate float64) {
 	p.changed()
 }
 
+// growEarly grows because of a full buffer, which may be sooner than any sample tells.
+func (p *policy) growEarly(to int) {
+	p.grow(to, p.rate)
+	p.grown[p.depth-1].early = rateSamples
+}
+
 // undo takes back the last growth.
 func (p *policy) undo() {
 	p.depth--
@@ -171,7 +195,7 @@ func (p *policy) looked(l bufferLook, active int) int {
 	}
 	// No try can be wrong here: after one there are open sockets to go back to.
 	if to, ok := p.up(active); ok && (l.dropped > 0 || l.used >= growBytes) {
-		p.grow(to, p.rate)
+		p.growEarly(to)
 	}
 	return p.sockets
 }
@@ -184,7 +208,7 @@ func (p *policy) goBack() int {
 		return p.sockets
 	}
 	tried := p.tried
-	p.grow(min(2*p.sockets, p.most), p.rate)
+	p.growEarly(min(2*p.sockets, p.most))
 	if tried {
 		p.trial.wrong()
 	}
@@ -201,6 +225,9 @@ func (p *policy) next(s pressureSample) int {
 	p.trial.pass(s.interval)
 	rate := float64(s.packets) / s.interval.Seconds()
 	p.rate = rate
+	for i := range p.depth { // two growths can come within one sample
+		p.grown[i].sampled(rate)
+	}
 
 	n := float64(p.sockets)
 	if s.sendQueue > growSendQueue*n || s.replyQueue > growReplyQueue*n {
