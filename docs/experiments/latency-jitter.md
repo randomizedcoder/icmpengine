@@ -142,6 +142,76 @@ What it decides: whether `dary` stays the default, and whether the shards hold
 up with deep trees. If another backend uses at least 5 % less CPU per packet in
 H3 and is no worse elsewhere, it becomes the candidate for the default.
 
+## Results
+
+2026-12-24, `results/2026-12-24-latency-jitter`, engines `f8f67d8` and `a8dc8f9`,
+kernel 7.2.6, go1.27.5, 8 CPUs. 140 runs, all valid. One (`s4-btree`, H0, run 3)
+was repeated: the responders had answered 31 fewer requests than they received.
+Medians of 3 runs, which were within about 1 % of each other, mostly. The fullest
+netem queue held 29,994 of its 100,000 packets; netem dropped only the loss that
+H5 asks for, and no clock was more than 26 ppm off.
+
+µs of CPU per packet with 4 sockets and shards. The offered rate is 100k a second,
+and every backend but `wheel` sent it:
+
+| backend | H0 | H1-200 | H2-40 | H3 | H3 against `dary` | H6 ceiling, sent/s |
+|---|---|---|---|---|---|---|
+| `dary` | 22.7 | 26.9 | 29.2 | 29.1 | | 288,186 |
+| `heap` | 23.1 | 26.9 | 29.6 | 29.4 | +1 % | 286,890 |
+| `pairing` | 23.4 | 25.8 | 29.6 | 29.8 | +2 % | 287,522 |
+| `btree` | 23.6 | 26.6 | 31.0 | 31.3 | +7 % | 262,541 |
+| `radix` | 26.8 | 29.3 | 32.9 | 33.5 | +15 % | 237,223 |
+| `wheel` | 196.8 | 204.6 | 209.8 | 143.4 | ×4.9 | 31,512 |
+
+`wheel` reached only 22k to 34k a second at any load, and lost 4 to 7 % of the
+replies.
+
+| row | `dary` µs CPU/packet | `btree` | success % |
+|---|---|---|---|
+| H1-50 | 26.4 | 27.1 | 100 |
+| H2-20 | 28.9 | 30.3 | 100 |
+| H4 | 30.6 | 31.2 | 49.9 |
+| H5 | 31.4 | 33.7 | 98.0 |
+
+One lock against shards, and one socket:
+
+| variant | H3 sent/s | µs CPU/packet | success % | H6 sent/s | success % |
+|---|---|---|---|---|---|
+| `dary`, 4 sockets, shards | 99,953 | 29.1 | 100 | 288,186 | 100 |
+| `dary`, 4 sockets, one lock | 100,014 | 29.6 | 100 | 144,017 | 99.6 |
+| `dary`, 1 socket | 97,753 | 28.2 | 99.65 | 139,443 | 95.7 |
+| `btree`, 4 sockets, shards | 99,965 | 31.3 | 100 | 262,541 | 100 |
+| `btree`, 4 sockets, one lock | 100,054 | 31.3 | 99.91 | 101,506 | 99.0 |
+| `btree`, 1 socket | 93,300 | 30.8 | 98.86 | 100,402 | 94.5 |
+
+What one socket loses is dropped at its full receive queue on hp1 (`sock_drops`:
+14,000 to 23,000 a run in H3 and about 373,000 in H6 with `dary`).
+
+In the CPU profiles of H3, adding, finding and removing an entry is 7 % of the
+CPU with `dary` and 14 % with `btree`. The write is 19 and 18 %.
+
+## Conclusion
+
+- **`dary` stays the default.** No backend uses 5 % less CPU in H3, and none has a
+  higher ceiling. `heap` and `pairing` are within 4 % of it in every row.
+- **Order matters more than expected, for `btree`:** from H1-200 to H3, `dary` rises
+  by 8 % and `btree` by 17 %. Expected was a difference too small to see; it is 7 %
+  in H3 and 9 % of the ceiling.
+- **Delay costs 18 %, not under 10 %,** from H0 to H1-200 with `dary`. Depth is
+  hardly the reason: H1-50, with a quarter of the entries, costs 16 %. It may be that
+  spread-out replies are read in smaller batches; that was not measured.
+- **The shards double the ceiling** with deep trees (×2.0 with `dary`, ×2.6 with
+  `btree`), and cost nothing at 100k a second. They stay.
+- **One socket is not enough with delayed replies:** it loses replies already at
+  100k a second. Its receivers and its lock fall behind, so it also gains nothing
+  from a better tracker. This is the case for
+  [adaptive sockets](auto-sockets.md).
+- **`wheel` is unfit for load.** Its documentation now says so.
+- **Matching is correct**, with one point open: no rejected replies, H4 at 49.9 %,
+  and impossible RTTs only as expected, in H1 (73 to 178 of 6 million) and H6 (5 at
+  most). But a few were further below the floor than the 15 ms of the pilot: up to
+  33 ms with `dary`, and 44 ms with `wheel`.
+
 ## Left out: every host pings the others
 
 hp2 and hp3 have a 25 GbE link of their own, which no test uses. A full mesh,
