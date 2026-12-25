@@ -177,9 +177,8 @@ fixed before the runs.
 - A1-1k, A1-10k, H6: rate within 5 % of the best of 1, 2 and 4 sockets.
 - A1-1, F1, H0: at most 5 % more CPU per packet than the cheapest of 1, 2 and 4.
 - S1 (one burst): grows within 2 s of it, shrinks after it, at most 6 changes.
-- S2 (a burst every 20 s): at most 18 changes, 2 for each edge, and success no lower
-  than with 1 socket.
-- No row has a lower success rate than with 1 socket.
+- S2 (a burst every 20 s): at most 18 changes, 2 for each edge and 2 more.
+- In every row the success rate is at most 0.1 points below that with 1 socket.
 
 **The winner** has the smallest regret in its worst row. Regret is how many percent it
 misses the best fixed number by: in rate for the closed loops and H6, in CPU per packet

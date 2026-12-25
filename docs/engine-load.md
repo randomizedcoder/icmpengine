@@ -247,6 +247,7 @@ at 65k). The first pass used 1,000 for every row: A1-10k Pings took about
 | H5 | as H0 with the internet mix, timeout 0.5, 1 or 2 s at random | 98 % success; RTT right in every band |
 | H6 | as H3 in a closed loop with 60k targets | the ceiling with up to 60000 in flight |
 | S1 | 10 % of 10k targets every 40 ms (25k a second), all of them for the middle 30 of 90 s (250k a second) | adaptive sockets grow within 2 s of the burst and shrink after it |
+| S2 | as S1, but the others are off and on every 10 s | at most 2 changes of the number of sockets for each start and end of a burst |
 
 5 runs per row for the rows that compare changes, 2 for the first pass:
 45 rows × 2 × 75 s is about 2 hours, plus the 1-hour soak.
@@ -855,18 +856,44 @@ error.
 | boundary | neither | 1 |
 | boundary | `-auto-sockets 65` | error |
 
-`TestActiveSpan` (`-burst-pct`, for S1)
+`TestActiveSpans` (`-burst-pct` and `-burst-period`, for S1 and S2)
 
 | kind | description | expected |
 |---|---|---|
-| positive | one of the 10 % | pings all the time |
-| positive | one of the others | only in the middle third of the measured time |
+| positive | one of the 10 % (S1, S2) | pings all the time |
+| positive | S1, one of the others | only in the middle third of the measured time |
+| positive | S2, one of the others: 90 s, period 10 s | 10–20, 30–40, 50–60 and 70–80 s |
 | negative | no burst | all the time |
 | boundary | the last of the 10 %, the first of the others | all the time; the middle third |
 | boundary | 100 %; 1 target | all the time |
+| boundary | the period is the whole time | the others never ping |
+| corner | the time is not a multiple of the period | the last burst is cut at the end |
 | corner | 10 % of 5 targets | exactly one all the time |
 
-`TestValidateBurst`: 0, 10 and 100 are accepted; -1 and 101 are errors.
+`TestValidateBurst`
+
+| kind | description | expected |
+|---|---|---|
+| positive | 10 %; 10 % with a period of 10 s | accepted |
+| negative | -1 %; 101 %; a negative period; a period without a burst | error |
+| boundary | 0 %; 100 % | accepted |
+
+`TestCheckPolicy` (`lib.sh`: the policy an engine is linked with)
+
+| kind | description | expected |
+|---|---|---|
+| positive | `queue`, `standing`, `climb` | accepted |
+| negative | a policy that this engine lacks | error |
+| boundary | the start of a name, `clim` | error |
+| corner | an engine without policies | error, not a silent build |
+
+`TestExperimentDryRun`, for `@build NAME COMMIT [POLICY]`
+
+| kind | description | expected |
+|---|---|---|
+| positive | a policy | `POLICY=climb` in front of `build.sh` |
+| negative | five words; a policy that is not a word | error with the line |
+| boundary | no policy | builds as before |
 
 `TestWatchSockets` (a scripted number of sockets, synctest)
 

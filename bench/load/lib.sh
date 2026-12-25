@@ -50,6 +50,14 @@ harness_commit() {
   echo "$(git -C "$HERE" log -1 --format=%h -- "${paths[@]}")$dirty"
 }
 
+# check_policy DIR NAME: fail unless the engine in DIR can be linked with this
+# policy for its number of sockets. The linker ignores a variable that is not
+# there, and the build would measure something else than its name says.
+check_policy() {
+  grep -qs '^var autoPolicy string' "$1/policy.go" || die "this engine has no policies to choose from"
+  grep -q "case .*\"$2\"" "$1/policy.go" || die "this engine has no policy \"$2\""
+}
+
 # Packets a netem queue holds: far more than are ever in one, so that it never
 # drops at the tail. netemLimit in matrix.go is the same number.
 NETEM_LIMIT="${NETEM_LIMIT:-100000}"

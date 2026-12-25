@@ -93,6 +93,7 @@ case "$SPECIAL" in
             systemd-run -q --unit=ieload-back --on-active=$((gone + 30))s --timer-property=AccuracySec=100ms ip route replace local ${LIVE4[hp2]} dev lo" ;;
   close) extra+=(-close-after 30s) ;;
   burst) extra+=(-burst-pct 10) ;;
+  burst-fast) extra+=(-burst-pct 10 -burst-period 10s) ;;
   *) die "unknown special $SPECIAL" ;;
 esac
 

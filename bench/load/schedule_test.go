@@ -1,6 +1,7 @@
 package main
 
 import (
+	"slices"
 	"testing"
 	"time"
 )
@@ -79,34 +80,33 @@ func TestSchedule(t *testing.T) {
 	}
 }
 
-func TestActiveSpan(t *testing.T) {
-	const third = 30 * time.Second
-	type span struct {
-		from, to time.Duration
-		always   bool
-	}
-	all := span{0, 3 * third, true}
-	burst := span{third, 2 * third, false}
+func TestActiveSpans(t *testing.T) {
+	const sec = time.Second
+	burst := []span{{30 * sec, 60 * sec}}
 	tests := []struct {
-		description string
-		i, n, pct   int
-		expected    span
+		description     string
+		i, n, pct       int
+		period, measure time.Duration
+		expected        []span // nil: all the time
 	}{
-		{"positive: one of the 10 %", 5, 100, 10, all},
-		{"positive: one of the others: the middle third", 50, 100, 10, burst},
-		{"negative: no burst", 99, 100, 0, all},
-		{"boundary: the last of the 10 %", 9, 100, 10, all},
-		{"boundary: the first of the others", 10, 100, 10, burst},
-		{"boundary: 100 %", 99, 100, 100, all},
-		{"boundary: 1 target", 0, 1, 10, all},
-		{"corner: 10 % of 5 targets is still one", 0, 5, 10, all},
-		{"corner: and no more than one", 1, 5, 10, burst},
+		{"positive: one of the 10 %", 5, 100, 10, 0, 90 * sec, nil},
+		{"positive: one of the others: the middle third", 50, 100, 10, 0, 90 * sec, burst},
+		{"positive: S2, every other 10 s of 90", 50, 100, 10, 10 * sec, 90 * sec, []span{{10 * sec, 20 * sec}, {30 * sec, 40 * sec}, {50 * sec, 60 * sec}, {70 * sec, 80 * sec}}},
+		{"positive: S2, one of the 10 %", 5, 100, 10, 10 * sec, 90 * sec, nil},
+		{"negative: no burst", 99, 100, 0, 0, 90 * sec, nil},
+		{"boundary: the last of the 10 %", 9, 100, 10, 0, 90 * sec, nil},
+		{"boundary: the first of the others", 10, 100, 10, 0, 90 * sec, burst},
+		{"boundary: 100 %", 99, 100, 100, 0, 90 * sec, nil},
+		{"boundary: 1 target", 0, 1, 10, 0, 90 * sec, nil},
+		{"boundary: the period is the whole time: never", 50, 100, 10, 90 * sec, 90 * sec, []span{}},
+		{"corner: the last burst is cut at the end", 50, 100, 10, 20 * sec, 70 * sec, []span{{20 * sec, 40 * sec}, {60 * sec, 70 * sec}}},
+		{"corner: 10 % of 5 targets is still one", 0, 5, 10, 0, 90 * sec, nil},
+		{"corner: and no more than one", 1, 5, 10, 0, 90 * sec, burst},
 	}
 	for _, tt := range tests {
 		t.Run(tt.description, func(t *testing.T) {
-			var got span
-			got.from, got.to, got.always = activeSpan(tt.i, tt.n, tt.pct, 3*third)
-			if got != tt.expected {
+			got := activeSpans(tt.i, tt.n, tt.pct, tt.period, tt.measure)
+			if !slices.Equal(got, tt.expected) || (got == nil) != (tt.expected == nil) {
 				t.Errorf("%+v, expected %+v", got, tt.expected)
 			}
 		})
@@ -117,17 +117,21 @@ func TestValidateBurst(t *testing.T) {
 	tests := []struct {
 		description string
 		pct         int
+		period      time.Duration
 		expected    bool // accepted
 	}{
-		{"positive: 10 %", 10, true},
-		{"boundary: 0, no burst", 0, true},
-		{"boundary: 100 %", 100, true},
-		{"negative: -1", -1, false},
-		{"negative: 101", 101, false},
+		{"positive: 10 %", 10, 0, true},
+		{"positive: 10 %, every other 10 s", 10, 10 * time.Second, true},
+		{"boundary: 0, no burst", 0, 0, true},
+		{"boundary: 100 %", 100, 0, true},
+		{"negative: -1", -1, 0, false},
+		{"negative: 101", 101, 0, false},
+		{"negative: a negative period", 10, -1, false},
+		{"negative: a period without a burst", 0, 10 * time.Second, false},
 	}
 	for _, tt := range tests {
 		t.Run(tt.description, func(t *testing.T) {
-			if err := validateBurst(tt.pct); (err == nil) != tt.expected {
+			if err := validateBurst(tt.pct, tt.period); (err == nil) != tt.expected {
 				t.Errorf("%v, expected success %t", err, tt.expected)
 			}
 		})

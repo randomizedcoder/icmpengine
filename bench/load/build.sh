@@ -6,6 +6,8 @@
 #   ENGINE_REF=origin/main ./build.sh this harness, that commit's engine
 #   BUILD=old ENGINE_REF=... ./build.sh   the same as ieload-old, next to the
 #                                     others; a run uses it with OVERRIDE="BUILD=old"
+#   POLICY=standing ./build.sh        an engine whose adaptive sockets use that
+#                                     policy (policy.go); recorded in the .env
 #
 # ieload is built from the working tree, so it measures the engine as it is
 # checked out, including uncommitted changes; build.env records whether the
@@ -20,16 +22,19 @@ export CGO_ENABLED=0 GOOS=linux GOARCH=amd64
 
 ENGINE_REF="${ENGINE_REF:-}"
 BUILD="${BUILD:-}"
+POLICY="${POLICY:-}"
 [[ "$BUILD" =~ ^[A-Za-z0-9._-]*$ ]] || die "bad BUILD \"$BUILD\""
+[[ "$POLICY" =~ ^[a-z]*$ ]] || die "bad POLICY \"$POLICY\""
 ieload="ieload${BUILD:+-$BUILD}"; env_file="build${BUILD:+-$BUILD}.env"
-modfile=()
+modfile=(); src="$HERE/../.."
 if [[ -n "$ENGINE_REF" ]]; then
   commit="$(git -C "$HERE" rev-parse --short "$ENGINE_REF^{commit}")" || die "no commit $ENGINE_REF"
   tmp="$(mktemp -d)"
   trap 'git -C "$HERE" worktree remove --force "$tmp/src" 2>/dev/null; rm -rf "$tmp"' EXIT
-  git -C "$HERE" worktree add -q --detach "$tmp/src" "$commit"
+  src="$tmp/src"
+  git -C "$HERE" worktree add -q --detach "$src" "$commit"
   cp "$HERE/go.mod" "$HERE/go.sum" "$tmp/"
-  go mod edit -replace "github.com/randomizedcoder/icmpengine=$tmp/src" "$tmp/go.mod"
+  go mod edit -replace "github.com/randomizedcoder/icmpengine=$src" "$tmp/go.mod"
   modfile=(-modfile "$tmp/go.mod")
   # An engine before kernel timestamps lacks their API (engine_old.go).
   # One before several sockets per family lacks theirs (engine_nosockets.go),
@@ -48,8 +53,14 @@ else
   commit="$(git -C "$HERE" rev-parse --short HEAD)$dirty"
 fi
 
-log "building $ieload (engine $commit)"
-(cd "$HERE" && go build "${modfile[@]}" -trimpath -o "$BIN/$ieload" .)
+ldflags=()
+if [[ -n "$POLICY" ]]; then
+  check_policy "$src" "$POLICY"
+  ldflags=(-ldflags "-X github.com/randomizedcoder/icmpengine.autoPolicy=$POLICY")
+fi
+
+log "building $ieload (engine $commit${POLICY:+, policy $POLICY})"
+(cd "$HERE" && go build "${modfile[@]}" "${ldflags[@]}" -trimpath -o "$BIN/$ieload" .)
 log "building bbcmp"
 (cd "$HERE/../blackbox" && go build -trimpath -o "$BIN/bbcmp" .)
 
@@ -57,6 +68,7 @@ log "building bbcmp"
   echo "ICMPENGINE_COMMIT=$commit"
   echo "HARNESS_COMMIT=$(harness_commit)"
   echo "GO_VERSION=$(cd "$HERE" && go env GOVERSION)"
+  [[ -z "$POLICY" ]] || echo "POLICY=$POLICY"
 } > "$BIN/$env_file"
 cat "$BIN/$env_file" >&2
 

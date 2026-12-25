@@ -108,6 +108,29 @@ func TestExperimentDryRun(t *testing.T) {
 			}},
 		},
 		{
+			description: "positive: a build with a policy; boundary: one without builds as before",
+			conf:        "@build old v1.0\n@build new v1.1 climb\na | BUILD=new | A1-1 | 1\n",
+			name:        "x",
+			expected: outcome{cmds: []string{
+				`BUILD=old ENGINE_REF=v1.0 ./build.sh`,
+				`BUILD=new ENGINE_REF=v1.1 POLICY=climb ./build.sh`,
+				`OUT_ROOT=OUT/a OVERRIDE="BUILD=new" ROWS="A1-1" RUNS=1 PROFILE=0 ./pass.sh`,
+				`./bin/ieload report -dir OUT/a -csv OUT/a/results.csv -summary OUT/a/summary.md`,
+			}},
+		},
+		{
+			description: "negative: a build with five words",
+			conf:        "@build new v1.1 climb queue\na | BUILD=new | A1-1 | 1\n",
+			name:        "x",
+			expected:    outcome{err: "x.conf:1: want @build NAME COMMIT [POLICY]"},
+		},
+		{
+			description: "negative: a policy that is not a word",
+			conf:        "@build new v1.1 -X\na | BUILD=new | A1-1 | 1\n",
+			name:        "x",
+			expected:    outcome{err: `x.conf:1: bad policy "-X"`},
+		},
+		{
 			description: "negative: a build without its commit",
 			conf:        "@build old\na | BUILD=old | A1-1 | 1\n",
 			name:        "x",
@@ -153,6 +176,38 @@ func TestExperimentDryRun(t *testing.T) {
 			}
 			if !slices.Equal(cmds, tc.expected.cmds) {
 				t.Errorf("commands:\n%s\nwant:\n%s", strings.Join(cmds, "\n"), strings.Join(tc.expected.cmds, "\n"))
+			}
+		})
+	}
+}
+
+// TestCheckPolicy runs lib.sh's check of the policy that an engine is linked with.
+func TestCheckPolicy(t *testing.T) {
+	bash, err := exec.LookPath("bash")
+	if err != nil {
+		t.Skip("no bash")
+	}
+	old := t.TempDir() // an engine without policies
+	if err := os.WriteFile(filepath.Join(old, "engine.go"), []byte("package icmpengine\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	const here = "../.."
+	tests := []struct {
+		description, dir, policy string
+		expected                 string // part of the error; empty for none
+	}{
+		{"positive: queue", here, "queue", ""},
+		{"positive: standing", here, "standing", ""},
+		{"positive: climb", here, "climb", ""},
+		{"negative: a policy that this engine lacks", here, "foo", `no policy "foo"`},
+		{"boundary: the start of a name", here, "clim", `no policy "clim"`},
+		{"corner: an engine without policies", old, "queue", "no policies to choose from"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.description, func(t *testing.T) {
+			out, err := exec.Command(bash, "-c", `source ./lib.sh; check_policy "$1" "$2"`, "bash", tc.dir, tc.policy).CombinedOutput()
+			if (err == nil) != (tc.expected == "") || !strings.Contains(string(out), tc.expected) {
+				t.Errorf("err = %v, output %q; expected %q", err, out, tc.expected)
 			}
 		})
 	}

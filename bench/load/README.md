@@ -32,7 +32,8 @@ the same binaries. Everything below works both ways: `./build.sh` is
 experiments.
 
 An experiment whose conf file has `@build` lines makes those engines first and
-copies them to the hosts, unless they are there already. `params.env` of each run
+copies them to the hosts, unless they are there already. A line can also name the
+policy for the engine's number of sockets. `params.env` of each run
 names the engine's commit, the harness's and the Go version.
 
 ## Step by step

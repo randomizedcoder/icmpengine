@@ -43,23 +43,39 @@ func startOffset(i, n int, interval time.Duration) time.Duration {
 }
 
 // validateBurst checks the share of targets that ping all the time in a run with
-// a burst; 0 is a run without one.
-func validateBurst(pct int) error {
-	if pct < 0 || pct > 100 {
+// a burst, and the length of its bursts; 0 is a run without one, and 0 for one
+// burst.
+func validateBurst(pct int, period time.Duration) error {
+	switch {
+	case pct < 0 || pct > 100:
 		return fmt.Errorf("burst: %d %% of the targets all the time, want 0 to 100", pct)
+	case period < 0:
+		return fmt.Errorf("burst: negative period %s", period)
+	case period > 0 && pct == 0:
+		return fmt.Errorf("burst: a period of %s, but no burst", period)
 	}
 	return nil
 }
 
-// activeSpan is when target i of n pings, from the start of the measured time.
-// With a burst, only pct percent of the targets (one at least) ping for the whole
-// run; the others do so in the middle third of the measured time. always says that
-// the target is not limited.
-func activeSpan(i, n, pct int, measure time.Duration) (from, to time.Duration, always bool) {
+// span is a part of the measured time, from its start.
+type span struct{ from, to time.Duration }
+
+// activeSpans is when target i of n pings. With a burst, only pct percent of the
+// targets (one at least) ping for the whole run, warm-up included, which is nil.
+// The others do so in the middle third of the measured time, or, with a period, in
+// every other one, the first being without them.
+func activeSpans(i, n, pct int, period, measure time.Duration) []span {
 	if pct == 0 || i < max(1, n*pct/100) {
-		return 0, measure, true
+		return nil
 	}
-	return measure / 3, 2 * measure / 3, false
+	if period == 0 {
+		return []span{{measure / 3, 2 * measure / 3}}
+	}
+	spans := []span{}
+	for from := period; from < measure; from += 2 * period {
+		spans = append(spans, span{from, min(from+period, measure)})
+	}
+	return spans
 }
 
 // nextPing is when the Ping after one that began at begin is due: count

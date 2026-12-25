@@ -75,6 +75,7 @@ var specials = map[string]string{
 	"responder-gone":  "hp2's local route removed for 30 s, 20 s into the measured time",
 	"close":           "Engine.Close 30 s into the measured time",
 	"burst":           "10 % of the targets all the time, the others in the middle third of the measured time",
+	"burst-fast":      "as burst, but the others are on and off every 10 s",
 }
 
 var backends = map[string]bool{"dary": true, "heap": true, "pairing": true, "btree": true, "radix": true, "wheel": true}
@@ -485,6 +486,11 @@ func Matrix() []Row {
 		"adaptive sockets grow within 2 s of the burst and shrink after it"),
 		func(r *Row) {
 			r.Targets, r.IntervalUS, r.Count, r.Special, r.MeasureS = 10000, 40000, 12, "burst", 90
+		}))
+	add(with(base("S2", "as S1, but the other targets are off and on every 10 s",
+		"at most 2 changes of the number of sockets for each start and end of a burst"),
+		func(r *Row) {
+			r.Targets, r.IntervalUS, r.Count, r.Special, r.MeasureS = 10000, 40000, 12, "burst-fast", 90
 		}))
 
 	// H: tens of thousands of requests in flight, with replies out of order.

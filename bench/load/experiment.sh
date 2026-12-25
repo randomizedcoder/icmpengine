@@ -11,8 +11,8 @@
 # turns, repeat by repeat, so slow drift in the test bed does not line up with
 # one of them; profiled runs come last.
 #
-# A line "@build NAME COMMIT" names an engine that variants use with
-# BUILD=NAME. It is built and copied first, unless every host already has it,
+# A line "@build NAME COMMIT [POLICY]" names an engine that variants use with
+# BUILD=NAME; POLICY is how its adaptive sockets choose their number. It is built and copied first, unless every host already has it,
 # from this harness and with this Go.
 #
 # Results go to $OUT, by default results/<date>-NAME, in OUT/<dir>/<row>/<run>.
@@ -40,17 +40,18 @@ trim() { local s="$1"; s="${s#"${s%%[![:space:]]*}"}"; echo "${s%"${s##*[![:spac
 # Read every variant before the first run: a mistake on the last line must not
 # show up an hour in.
 dirs=(); overrides=(); rows=(); runs=(); max=0; n=0
-builds=(); declare -A refs=()
+builds=(); declare -A refs=() policies=()
 while IFS= read -r line || [[ -n "$line" ]]; do
   n=$((n + 1))
   line="$(trim "${line%%#*}")"
   [[ -n "$line" ]] || continue
   if [[ "$line" == @* ]]; then
-    read -r at b ref more <<< "$line"
-    [[ "$at" == @build && -n "$ref" && -z "$more" ]] || die "$conf:$n: want @build NAME COMMIT"
+    read -r at b ref policy more <<< "$line"
+    [[ "$at" == @build && -n "$ref" && -z "$more" ]] || die "$conf:$n: want @build NAME COMMIT [POLICY]"
     [[ "$b" =~ ^[A-Za-z0-9._-]+$ && "$ref" =~ ^[A-Za-z0-9._/-]+$ ]] || die "$conf:$n: bad build \"$b\" or commit \"$ref\""
+    [[ "$policy" =~ ^[a-z]*$ ]] || die "$conf:$n: bad policy \"$policy\""
     [[ -z "${refs[$b]:-}" ]] || die "$conf:$n: build $b is named twice"
-    builds+=("$b"); refs[$b]="$ref"
+    builds+=("$b"); refs[$b]="$ref"; policies[$b]="$policy"
     continue
   fi
   bars="${line//[^|]/}"
@@ -80,11 +81,12 @@ for o in "${overrides[@]}"; do
   fi
 done
 
-# current NAME COMMIT: whether every host has this build, of this commit, by
-# this harness and Go.
+# current NAME COMMIT [POLICY]: whether every host has this build, of this commit
+# and policy, by this harness and Go.
 current() {
   local env_file="build${1:+-$1}.env" want h
   want="$(printf 'ICMPENGINE_COMMIT=%s\nHARNESS_COMMIT=%s\nGO_VERSION=%s' "$2" "$harness" "$goversion")"
+  [[ -z "${3:-}" ]] || want+=$'\n'"POLICY=$3"
   [[ "$harness" != *-dirty && "$2" != *-dirty && "$(cat "$BIN/$env_file" 2>/dev/null)" == "$want" ]] || return 1
   for h in "${HOSTS[@]}"; do
     [[ "$(on "$h" cat "$REMOTE_DIR/$env_file" 2>/dev/null)" == "$want" ]] || return 1
@@ -92,7 +94,7 @@ current() {
 }
 
 if (( DRY )); then
-  for b in "${builds[@]}"; do echo "BUILD=$b ENGINE_REF=${refs[$b]} ./build.sh"; done
+  for b in "${builds[@]}"; do p="${policies[$b]}"; echo "BUILD=$b ENGINE_REF=${refs[$b]} ${p:+POLICY=$p }./build.sh"; done
 elif (( ${#builds[@]} )); then
   [[ -d "$STATE" ]] || die "run ./setup.sh first"
   harness="$(harness_commit)"; goversion="$(cd "$HERE" && go env GOVERSION)"
@@ -101,7 +103,9 @@ elif (( ${#builds[@]} )); then
   if (( ! unnamed )) && ! current "" "$(git -C "$HERE" rev-parse --short HEAD)"; then "$HERE/build.sh"; fi
   for b in "${builds[@]}"; do
     commit="$(git -C "$HERE" rev-parse --short "${refs[$b]}^{commit}")" || die "no commit ${refs[$b]}"
-    if current "$b" "$commit"; then log "build \"$b\" is there"; else BUILD="$b" ENGINE_REF="$commit" "$HERE/build.sh"; fi
+    if current "$b" "$commit" "${policies[$b]}"; then log "build \"$b\" is there"
+    else BUILD="$b" ENGINE_REF="$commit" POLICY="${policies[$b]}" "$HERE/build.sh"
+    fi
   done
 fi
 
