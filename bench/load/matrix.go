@@ -70,6 +70,7 @@ const (
 var specials = map[string]string{
 	"":                "none",
 	"rmem-small":      "net.core.rmem_default = 65536 on hp1, for the engine's sockets",
+	"rmem-default":    "net.core.rmem_default = 212992 on hp1, as Linux has it",
 	"unreach":         "targets in 10.22/16; hp2 answers with host unreachable, no ICMP rate limit",
 	"unreach-limited": "as unreach, with the kernel's default ICMP rate limit",
 	"responder-gone":  "hp2's local route removed for 30 s, 20 s into the measured time",

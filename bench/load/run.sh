@@ -11,6 +11,7 @@
 # call; OVERRIDE="SOCKETS=4" opens four sockets per address family, each with
 # RECEIVERS receivers; OVERRIDE="AUTO_SOCKETS=4" lets the engine choose, up to
 # four; OVERRIDE="BACKEND=btree" uses that expiry backend;
+# OVERRIDE="RXQ=1" also looks at the receive queues every 5 ms (rxq.csv);
 # OVERRIDE="BUILD=old" uses the engine that BUILD=old ./build.sh built.
 
 source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
@@ -81,6 +82,7 @@ extra=()
 case "$SPECIAL" in
   "") ;;
   rmem-small) on "$ENGINE" "sysctl -q -w net.core.rmem_default=65536" ;;
+  rmem-default) on "$ENGINE" "sysctl -q -w net.core.rmem_default=212992" ;;
   unreach)
     nft_unreach | on hp2 "nft -f -"
     # No rate limit for host unreachable (type 3): clear its bit in the mask.
@@ -118,6 +120,9 @@ on "$ENGINE" "
     $REMOTE_DIR/bbcmp collect -pid \$pid -metrics http://127.0.0.1:$METRICS_PORT/metrics \
       -ifaces $ENGINE_IFS -ethtool \$(command -v ethtool) -out $REMOTE_DIR/collect.jsonl
 "
+# Real-time priority: the engine can keep every CPU busy, and must not hold it up.
+[[ -z "${RXQ:-}" ]] || on "$ENGINE" "systemd-run -q --unit=ieload-rxq --collect \
+  -p CPUSchedulingPolicy=fifo -p CPUSchedulingPriority=10 $REMOTE_DIR/bbcmp rxq -every 5ms -out $REMOTE_DIR/rxq.csv"
 
 # Profiles, from the middle of the measured time, on a run of their own.
 if (( PROFILE )); then
@@ -154,6 +159,10 @@ on "$ENGINE" "
 "
 fetch() { rsync -a -e "ssh -o BatchMode=yes" "root@$1:$REMOTE_DIR/$2" "$out/$3"; }
 fetch "$ENGINE" collect.jsonl collect-engine.jsonl
+if [[ -n "${RXQ:-}" ]]; then
+  on "$ENGINE" systemctl stop ieload-rxq
+  fetch "$ENGINE" rxq.csv rxq.csv
+fi
 fetch "$ENGINE" ieload.log ieload.log
 for h in $RESPONDERS; do
   on "$h" "systemctl stop ieload-collect"

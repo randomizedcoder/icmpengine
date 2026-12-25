@@ -209,7 +209,7 @@ del_routes() {
 reset_run() {
   local h
   on "$ENGINE" "
-    systemctl stop ieload ieload-collect 2>/dev/null || true
+    systemctl stop ieload ieload-collect ieload-rxq 2>/dev/null || true
     systemctl reset-failed 'ieload*' 2>/dev/null || true
     sysctl -q -w net.core.rmem_default=$(saved "$ENGINE" rmem_default)
   " || true

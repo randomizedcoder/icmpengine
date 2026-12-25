@@ -31,6 +31,10 @@ func main() {
 		err = cmdDrive(ctx, os.Args[2:])
 	case "collect":
 		err = cmdCollect(ctx, os.Args[2:])
+	case "rxq":
+		err = cmdRxq(ctx, os.Args[2:])
+	case "rises":
+		err = cmdRises(os.Args[2:])
 	case "matrix":
 		err = cmdMatrix(os.Args[2:])
 	case "report":
@@ -45,7 +49,7 @@ func main() {
 }
 
 func usage() {
-	fmt.Fprintln(os.Stderr, "usage: bbcmp drive|collect|matrix|report [flags]")
+	fmt.Fprintln(os.Stderr, "usage: bbcmp drive|collect|rxq|rises|matrix|report [flags]")
 	os.Exit(2)
 }
 
