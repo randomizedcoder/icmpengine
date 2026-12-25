@@ -18,6 +18,7 @@ results; [engine-load.md](../engine-load.md) describes the test bed, the rows
 | [Adaptive sockets, the calibration](auto-sockets-calibration.md) | 2026-12-24 | One run a row. No threshold changed. The mean queue has no value that is right for both 100 targets and a light load in bunches |
 | [Adaptive sockets](auto-sockets.md) | 2026-12-24 | The standing queue wins and becomes the default, up to 4 sockets: within 4 % of the best fixed number in 7 of 8 rows, 18 % below it in A5-c1 |
 | [Adaptive sockets, the final engine](auto-sockets-final.md) | 2026-12-25 | With the losing policies removed, the engine is within 0.5 % of what was measured |
+| [Fewer sockets without losing replies, the calibration](shrink-loss-calibration.md) | 2026-12-25 | The receive buffer takes at least 60 ms from a quarter full to the first drop, so an engine that looks every 10 ms can go back in time. 2 sockets can overflow in H0 as well |
 
 ## Adding one
 

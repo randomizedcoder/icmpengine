@@ -49,3 +49,36 @@ sockets, and go back before one is full. By the fastest time from a quarter full
 
 It is also to try fewer sockets only if no buffer was more than 1/16 full in the calm time
 before. The fill with 2 sockets, in the same runs, shows whether that is a sensible limit.
+
+## Results
+
+2026-12-25, engine `59a8d11`, 6 valid runs of 150 s, in
+`bench/load/results/2026-12-25-shrink-loss-calibration`. The looks were at most 6.6 ms
+apart.
+
+**From a quarter full to the first drop: 60 ms at the least**, up to 220 ms. From an
+eighth: 70 ms at the least.
+
+| run | success % | dropped with 1 socket | dropped with 2 sockets | tries of 1 socket, s |
+|---|---|---|---|---|
+| auto 1 | 99.80 | 30,015 | 0 | 21.2 to 26.3, 86.4 to 87.6 |
+| auto 2 | 99.92 | 3,128 | 9,246 | 21.2 to 25.0, 85.2 to 86.2 |
+| auto 3 | 99.83 | 25,631 | 0 | 21.1 to 22.1, 82.2 to 86.2 |
+| 1 socket | 99.43 to 99.47 | 79,772 to 86,118 | | |
+
+- 4 of the 6 tries lost replies, at least one in each run. The first drop came 0.1 to 1.3 s
+  after the try began. In all 6, the buffer was above a quarter within 0.1 to 0.7 s.
+- **2 sockets are not always enough either.** Their fullest buffer had a peak of 0.18 to
+  0.25 in the median second, and of 0.95 to 1.00 at the most. In run 2 it overflowed twice,
+  6 and 54 s after the try had ended. Samples of one a second had shown at most 8 %.
+- **1/16 would prevent every try in H0.** Looked at every 250 ms for the 30 s before a
+  try, the fullest buffer was above 0.065 whatever the phase of the looks, and 0.36 to 0.50
+  in the median phase.
+
+## Conclusion
+
+By the table above: look every 10 ms, go back above a quarter, and try only if no buffer
+was more than 1/16 full. These are now fixed.
+
+The loss with 2 sockets has another cause, a load whose pulses the standing queue does not
+see, and watching a try does not prevent it.
