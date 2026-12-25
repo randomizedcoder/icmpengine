@@ -40,6 +40,16 @@ const (
 	// shrinkAfter is how long the packet rate has to stay below half of what it
 	// was at the last growth before that growth is undone.
 	shrinkAfter = 10 * time.Second
+
+	// A growth is also undone when the queues have been short: when all that
+	// waited, over probeFirst, would have made queues of at most half the limits
+	// on the sockets before it. A light load that sends in bunches can cause a
+	// growth by chance, and its rate never falls. But short queues may be what the
+	// growth achieved, so this is a try: if the engine has to grow again within
+	// probeRegret, the next try waits twice as long, up to probeMost.
+	probeFirst  = 30 * time.Second
+	probeMost   = 16 * time.Minute
+	probeRegret = 10 * time.Second
 )
 
 // pressureSample is what the shards counted during one interval.
@@ -71,6 +81,17 @@ type governorState struct {
 	depth   int
 	low     time.Duration // how long the rate has been below half that of the last growth
 	backoff time.Duration // how long not to grow
+
+	calm      pressureSample // the sum of the samples since the last look at the queues
+	probeWait time.Duration  // how much it takes for the next look; 0 for probeFirst
+	regret    time.Duration  // how much longer a growth means that the last try was wrong
+}
+
+// undo takes back the last growth.
+func (st *governorState) undo() {
+	st.depth--
+	st.sockets = st.grown[st.depth].from
+	st.pressed, st.low, st.calm = 0, 0, pressureSample{}
 }
 
 // growth is one step up: the number of sockets before it, and the packets per
@@ -87,6 +108,8 @@ func decide(st governorState, s pressureSample) governorState {
 		return st
 	}
 	st.backoff = max(st.backoff-s.interval, 0)
+	st.regret = max(st.regret-s.interval, 0)
+	st.probeWait = max(st.probeWait, probeFirst)
 	rate := float64(s.packets) / s.interval.Seconds()
 
 	if send, reply := s.queues(st.sockets); send > growSendQueue || reply > growReplyQueue {
@@ -98,7 +121,10 @@ func decide(st governorState, s pressureSample) governorState {
 		s.active >= growAddrs*to && st.backoff == 0 {
 		st.grown[st.depth] = growth{from: st.sockets, rate: rate}
 		st.depth++
-		st.sockets, st.pressed, st.low = to, 0, 0
+		st.sockets, st.pressed, st.low, st.calm = to, 0, 0, pressureSample{}
+		if st.regret > 0 {
+			st.probeWait, st.regret = min(2*st.probeWait, probeMost), 0
+		}
 		return st
 	}
 
@@ -108,11 +134,23 @@ func decide(st governorState, s pressureSample) governorState {
 	last := st.grown[st.depth-1]
 	if rate >= last.rate/2 {
 		st.low = 0
+	} else if st.low += s.interval; st.low >= shrinkAfter {
+		st.undo()
+		st.probeWait = probeFirst // it is another load now
 		return st
 	}
-	if st.low += s.interval; st.low >= shrinkAfter {
-		st.depth--
-		st.sockets, st.pressed, st.low = last.from, 0, 0
+
+	st.calm.interval += s.interval
+	st.calm.sendWait += s.sendWait
+	st.calm.replyWait += s.replyWait
+	if st.calm.interval < st.probeWait {
+		return st
+	}
+	send, reply := st.calm.queues(last.from)
+	st.calm = pressureSample{}
+	if send <= growSendQueue/2 && reply <= growReplyQueue/2 {
+		st.undo()
+		st.regret = probeRegret
 	}
 	return st
 }
@@ -148,7 +186,9 @@ func (e *Engine) governor() {
 			e.inUse.Store(int32(next.sockets)) //nolint:gosec // at most maxSockets
 		}
 		if next.sockets != st.sockets && e.debugOn() {
-			e.logger.Debug("sockets per family changed", "from", st.sockets, "to", next.sockets)
+			send, reply := s.queues(st.sockets)
+			e.logger.Debug("sockets per family changed", "from", st.sockets, "to", next.sockets,
+				"sendQueue", send, "replyQueue", reply, "active", s.active, "packets", s.packets)
 		}
 		st = next
 	}

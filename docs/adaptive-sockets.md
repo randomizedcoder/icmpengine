@@ -37,6 +37,12 @@ no Ping is active.
   2 active addresses per socket afterwards, as an address uses one socket.
 - It undoes the last growth when the packet rate has been below half of the rate at
   that growth for 10 s. The gap between the two rules prevents flapping.
+- It also undoes the last growth when the queues have been short: when all that
+  waited in 30 s would have made at most half of those limits on the sockets before
+  the growth. A light load that sends in bunches can cause a growth by chance, and
+  its rate never falls. Short queues may also be what the growth achieved, so this is
+  a try: if the engine has to grow again within 10 s, the next try waits twice as
+  long, up to 16 minutes.
 - If a socket cannot be opened it logs that, and tries again after a minute.
 
 **Changing.** Growing opens the sockets of every available family, or none, starts
@@ -81,6 +87,19 @@ All table-driven, with `description` and `expected`, in
 | corner | growth failed 60 s ago, pressure | grows |
 | corner | sample over a zero-length interval | stays, no division by zero |
 | corner | no Pings active, 4 sockets, for 20 s | 1 |
+| positive | grown by chance: short queues for 30 s, at the same rate | 1 |
+| positive | the same from 4 sockets, for a minute | 1 |
+| negative | the packets to be sent would be too many for 1 socket | stays 2 |
+| negative | the replies would be too many for 1 socket | stays 2 |
+| boundary | short queues for one sample less than 30 s | stays 2 |
+| boundary | queues of exactly half the limits on 1 socket | 1 |
+| corner | some long queues, but short on average | 1 |
+| corner | that was wrong: the next try is after 60 s, not sooner | 2 |
+| corner | and then it comes | 1 |
+| corner | pressure long after a try does not make the next one later | 1 |
+| boundary | after 6 wrong tries, the next is after 16 minutes | 2 |
+| corner | it never waits longer than that | 1 |
+| corner | another load starts from 30 s again | 1 |
 
 `TestPressureSample`: In an interval of 250 ms.
 

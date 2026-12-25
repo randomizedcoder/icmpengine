@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/netip"
 	"runtime"
+	"strings"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -48,9 +49,23 @@ func TestDecide(t *testing.T) {
 		}
 		return st
 	}
+	// quiet has these queues per socket, at the rate of the growth.
+	quiet := func(d time.Duration, send, reply float64) steps {
+		return steps{n: int(d / tick), interval: tick, send: send, reply: reply, rate: busy, active: 1000}
+	}
+	// wrong is n tries with fewer sockets in a row that were wrong, and then the
+	// samples after them.
+	wrong := func(n int, after ...steps) []steps {
+		var all []steps
+		for i := range n {
+			all = append(all, quiet(min(probeFirst<<i, probeMost), 5, 5), pressed(2))
+		}
+		return append(all, after...)
+	}
+	const sec = time.Second
 	failed := func(st governorState) governorState { st.backoff = growBackoff; return st }
 	type result struct{ sockets, changes int }
-	one, four := start(4, 1), start(4, 1, 2, 4)
+	one, two, four := start(4, 1), start(4, 1, 2), start(4, 1, 2, 4)
 	tests := []struct {
 		description string
 		state       governorState
@@ -82,6 +97,19 @@ func TestDecide(t *testing.T) {
 		{"corner: pressure, 59 s after a failure to grow", failed(one), []steps{at(1, 58500*time.Millisecond, busy), pressed(2)}, result{1, 0}},
 		{"corner: pressure, 60 s after a failure to grow", failed(one), []steps{at(1, 59500*time.Millisecond, busy), pressed(2)}, result{2, 1}},
 		{"corner: a sample over no time", one, []steps{pressed(1), {1, 0, 0, 0, time.Second, 0, 1000}, {1, -tick, 0, 0, time.Second, 0, 1000}}, result{1, 0}},
+		{"positive: grown by chance: short queues for 30 s, at the same rate", two, []steps{quiet(30*sec, 5, 5)}, result{1, 1}},
+		{"positive: the same from 4 sockets, for a minute", four, []steps{quiet(60*sec, 2, 2)}, result{1, 2}},
+		{"negative: the packets to be sent would be too many for 1 socket", two, []steps{quiet(120*sec, 9, 0)}, result{2, 0}},
+		{"negative: the replies would be too many for 1 socket", two, []steps{quiet(120*sec, 0, 65)}, result{2, 0}},
+		{"boundary: short queues for one sample less than 30 s", two, []steps{quiet(30*sec-tick, 5, 5)}, result{2, 0}},
+		{"boundary: queues of exactly half the limits on 1 socket", two, []steps{quiet(30*sec, growSendQueue/4, growReplyQueue/4)}, result{1, 1}},
+		{"corner: some long queues, but short on average", two, slices.Repeat([]steps{quiet(9*tick, 1, 1), quiet(tick, 40, 1)}, 12), result{1, 1}},
+		{"corner: that was wrong: the next try is after 60 s, not sooner", two, []steps{quiet(30*sec, 5, 5), pressed(2), quiet(60*sec-tick, 5, 5)}, result{2, 2}},
+		{"corner: and then it comes", two, []steps{quiet(30*sec, 5, 5), pressed(2), quiet(60*sec, 5, 5)}, result{1, 3}},
+		{"corner: pressure long after a try does not make the next one later", two, []steps{quiet(30*sec, 5, 5), at(40, tick, busy), pressed(2), quiet(30*sec, 5, 5)}, result{1, 3}},
+		{"boundary: after 6 wrong tries, the next is after 16 minutes", two, wrong(6, quiet(16*time.Minute-tick, 5, 5)), result{2, 12}},
+		{"corner: it never waits longer than that", two, wrong(6, quiet(16*time.Minute, 5, 5)), result{1, 13}},
+		{"corner: another load starts from 30 s again", two, []steps{quiet(30*sec, 5, 5), pressed(2), at(40, tick, 0), pressed(2), quiet(30*sec, 5, 5)}, result{1, 5}},
 		{"corner: no Ping active for 20 s", four, []steps{{20, governorIdle, 0, 0, 0, 0, 0}}, result{1, 2}},
 	}
 	for _, tc := range tests {
@@ -315,6 +343,7 @@ func TestGovernor(t *testing.T) {
 		warnings    int64
 	}{
 		{"positive: grows within 2 s, shrinks after the load", []phase{light(10 * second), heavy(2 * second), heavy(20 * second), light(9 * second), light(12 * second)}, []int{1, 4, 4, 4, 1}, 0},
+		{"positive: grown by a burst of 1.5 s, back while the rate stays", []phase{light(second), {1500 * time.Millisecond, 10_000, 1000, 1000, false}, light(20 * second), light(45 * second)}, []int{1, 4, 4, 1}, 0},
 		{"positive: grows within 2 s of being idle", []phase{{10 * second, 0, 0, 0, false}, heavy(2 * second)}, []int{1, 4}, 0},
 		{"negative: a light load", []phase{light(60 * second)}, []int{1}, 0},
 		{"boundary: a burst shorter than 2 samples", []phase{light(second), heavy(200 * time.Millisecond), light(5 * second)}, []int{1, 1, 1}, 0},
@@ -432,6 +461,14 @@ func loopbackTargets(n, count int, interval time.Duration) []Target {
 	return targets
 }
 
+// runningReceivers returns how many receivers run. It looks at the stacks, as a
+// difference of runtime.NumGoroutine is wrong if a goroutine of an earlier test
+// was still on its way out when that was counted first.
+func runningReceivers() int {
+	buf := make([]byte, 1<<20)
+	return strings.Count(string(buf[:runtime.Stack(buf, true)]), "icmpengine.(*Engine).receiver(")
+}
+
 // TestGrow checks opening more sockets, with real ones. The governor sees no
 // pressure, so only the test changes the number.
 func TestGrow(t *testing.T) {
@@ -475,7 +512,6 @@ func TestGrow(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.description, func(t *testing.T) {
-			before := runtime.NumGoroutine()
 			var e *Engine
 			started := 0 // calls that Start made
 			rec := recordOpens(t, func(call int, network string) error {
@@ -525,15 +561,9 @@ func TestGrow(t *testing.T) {
 				}
 			}
 			got.sockets, got.open, got.calls = e.Sockets(), rec.open(), rec.calls-started
-			// What runs besides the test: the receivers and the governor, and
-			// for a moment an expirer.
 			want := tc.expected
-			extra := 1
-			if canceled {
-				extra = 0
-			}
 			for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(time.Millisecond) {
-				got.receivers = runtime.NumGoroutine() - before - extra
+				got.receivers = runningReceivers()
 				if got.receivers == want.receivers || time.Now().After(deadline) {
 					break
 				}
