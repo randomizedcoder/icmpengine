@@ -80,21 +80,20 @@ func (e *Engine) handleBatch(s *trackerShard, msgs []rxMsg, receiveTime time.Tim
 		switch {
 		case !ok:
 			res.outcome = batchUnknown
-			s.countReplyWait(slot, unknownDelay(msgs[i].meta.kernel, receiveTime)) //nolint:gosec // bce:ok keys and msgs have the same length
+			slot.reply += unknownDelay(msgs[i].meta.kernel, receiveTime) //nolint:gosec // bce:ok keys and msgs have the same length
 		case !replyMatches(p, msgs[i].b, proto): //nolint:gosec // bce:ok keys and msgs have the same length
 			res.outcome = batchRejected
 			rejected++
 		default:
 			arrival, stamped := arrivalTime(msgs[i].meta.kernel, receiveTime, p.send) //nolint:gosec // bce:ok as above
 			res.stamped, res.delay = stamped, receiveTime.Sub(arrival)
-			s.countReplyWait(slot, res.delay) // 0 if not stamped
+			slot.reply += res.delay // 0 if not stamped
 			if arrival.After(p.expiry) {
 				res.outcome, res.late = batchLate, arrival.Sub(p.expiry)
 				late++
 				break
 			}
 			s.queue.removeEntry(p)
-			s.replies++
 			res.outcome, res.sink = batchSuccess, p.sink
 			sent, wrote := wireSend(p, arrival)
 			res.wrote, res.writeDelay = wrote, sent.Sub(p.send)

@@ -1,19 +1,14 @@
 package icmpengine
 
-import (
-	"fmt"
-	"time"
-)
+import "time"
 
 const (
-	// growSendQueue and growReplyQueue are the mean numbers of packets per
-	// socket waiting to be sent, and of replies waiting to be read, above which
-	// one more socket is worth its cost. In the recorded load tests with one
-	// socket, a load it handled well had 13 to 24 of each, and one that gained
-	// from a second socket had 72 or more to send, or thousands to read. See
-	// docs/adaptive-sockets.md.
-	growSendQueue  = 32
-	growReplyQueue = 256
+	// growSendQueue and growReplyQueue are the standing queues per socket, of
+	// packets to be sent and of replies to be read, above which one more socket is
+	// worth its cost. See standing.go for what stands, and
+	// docs/adaptive-sockets.md for the loads they were chosen by.
+	growSendQueue  = 8
+	growReplyQueue = 64
 	// growSamples is for how many samples in a row that has to last.
 	growSamples = 2
 	// growAddrs is how many active addresses there must be per socket after
@@ -33,74 +28,11 @@ const (
 	probeRegret = 10 * time.Second
 )
 
-// autoPolicy names the policy of WithAutoSockets; empty means queue. It is set
-// when linking, to compare policies in a load test:
-//
-//	-ldflags "-X github.com/randomizedcoder/icmpengine.autoPolicy=queue"
-var autoPolicy string
-
-// policy chooses the number of sockets per family. It is used by one goroutine,
-// starts at 1 socket, and assumes that the number it returned last is in use.
-type policy interface {
-	// next returns the number of sockets to use from now on.
-	next(s pressureSample) int
-	// growFailed says that the last growth could not be made: the number is
-	// what it was before, and the policy leaves it at that for growBackoff.
-	growFailed()
-}
-
-// newPolicy returns the policy with a name, for at most limit sockets.
-func newPolicy(name string, limit int) (policy, error) {
-	switch name {
-	case "", "queue":
-		return newQueuePolicy(limit), nil
-	case "standing":
-		return newStandingPolicy(limit), nil
-	case "climb":
-		return newClimbPolicy(limit), nil
-	}
-	return nil, fmt.Errorf("icmpengine: unknown policy %q for the number of sockets", name)
-}
-
-// ladder is what all policies share: the number of sockets, how it got there, and
-// when it may grow.
-type ladder struct {
-	limit   int // the most sockets
-	sockets int // now
-	// grown holds the growths that have not been undone, the last one at
-	// depth-1. Doubling from 1 to maxSockets takes 6.
-	grown   [8]growth
-	depth   int
-	backoff time.Duration // how long not to grow
-}
-
 // growth is one step up: the number of sockets before it, and the packets per
 // second at the time.
 type growth struct {
 	from int
 	rate float64
-}
-
-// pass lets time pass.
-func (l *ladder) pass(d time.Duration) { l.backoff = max(l.backoff-d, 0) }
-
-// up returns the number of sockets after growing, and whether that is possible
-// with so many active addresses.
-func (l *ladder) up(active int) (to int, ok bool) {
-	to = min(2*l.sockets, l.limit)
-	return to, to > l.sockets && active >= growAddrs*to && l.backoff == 0
-}
-
-func (l *ladder) grow(to int, rate float64) {
-	l.grown[l.depth] = growth{from: l.sockets, rate: rate}
-	l.depth++
-	l.sockets = to
-}
-
-// undo takes back the last growth.
-func (l *ladder) undo() {
-	l.depth--
-	l.sockets = l.grown[l.depth].from
 }
 
 // trial says when to try another number of sockets, where only trying can tell:
@@ -128,19 +60,26 @@ func (t *trial) grew() {
 	}
 }
 
-// thresholdPolicy grows when a queue is longer than a threshold.
+// policy chooses the number of sockets per family by the standing queues, as CoDel
+// does for packets and Shenango for the cores of a process. It is used by one
+// goroutine, starts at 1 socket, and assumes that the number it returned last is in
+// use.
 //
-// It shrinks when the packet rate has fallen, or as a trial when the queues have
-// been short: when all that waited since the last look would have made queues of at
-// most half the thresholds on the sockets before the last growth. A light load can
-// cause a growth by chance, and its rate never falls. But short queues may be what
-// the growth achieved, so only a trial can tell.
-type thresholdPolicy struct {
-	ladder
-	trial
-	// queues returns the queues to be sent and to be read, of all sockets.
-	queues                func(s pressureSample) (send, reply float64)
-	sendLimit, replyLimit float64 // per socket
+// It grows when a standing queue is longer than its limit. It shrinks when the
+// packet rate has fallen, or as a trial when the queues have been short: when all
+// that waited since the last look would have made queues of at most half the limits
+// on the sockets before the last growth. A light load can cause a growth by chance,
+// and its rate never falls. But short queues may be what the growth achieved, so
+// only a trial can tell.
+type policy struct {
+	limit   int // the most sockets
+	sockets int // now
+	// grown holds the growths that have not been undone, the last one at
+	// depth-1. Doubling from 1 to maxSockets takes 6.
+	grown   [8]growth
+	depth   int
+	backoff time.Duration // how long not to grow
+	trial   trial
 
 	pressed int           // samples of pressure in a row
 	low     time.Duration // how long the rate has been below half that of the last growth
@@ -151,47 +90,63 @@ type thresholdPolicy struct {
 	calmSend, calmReply float64
 }
 
-// newQueuePolicy returns the policy that looks at the mean length of the queues,
-// as SEDA's controller of thread pools does.
-func newQueuePolicy(limit int) *thresholdPolicy {
-	return &thresholdPolicy{
-		ladder: ladder{limit: limit, sockets: 1}, trial: newTrial(),
-		queues:    func(s pressureSample) (float64, float64) { return s.queues(1) },
-		sendLimit: growSendQueue, replyLimit: growReplyQueue,
-	}
+// newPolicy returns a policy for at most limit sockets.
+func newPolicy(limit int) *policy {
+	return &policy{limit: limit, sockets: 1, trial: newTrial()}
+}
+
+// up returns the number of sockets after growing, and whether that is possible
+// with so many active addresses.
+func (p *policy) up(active int) (to int, ok bool) {
+	to = min(2*p.sockets, p.limit)
+	return to, to > p.sockets && active >= growAddrs*to && p.backoff == 0
+}
+
+func (p *policy) grow(to int, rate float64) {
+	p.grown[p.depth] = growth{from: p.sockets, rate: rate}
+	p.depth++
+	p.sockets = to
+	p.changed()
+}
+
+// undo takes back the last growth.
+func (p *policy) undo() {
+	p.depth--
+	p.sockets = p.grown[p.depth].from
+	p.changed()
 }
 
 // changed forgets what was seen with another number of sockets.
-func (p *thresholdPolicy) changed() {
+func (p *policy) changed() {
 	p.pressed, p.low = 0, 0
 	p.calm, p.calmSend, p.calmReply = 0, 0, 0
 }
 
-func (p *thresholdPolicy) growFailed() {
+// growFailed says that the last growth could not be made: the number is what it was
+// before, and stays that for growBackoff.
+func (p *policy) growFailed() {
 	p.undo()
-	p.changed()
 	p.backoff = growBackoff
 }
 
-func (p *thresholdPolicy) next(s pressureSample) int {
+// next returns the number of sockets to use from now on.
+func (p *policy) next(s pressureSample) int {
 	if s.interval <= 0 {
 		return p.sockets
 	}
-	p.ladder.pass(s.interval)
+	p.backoff = max(p.backoff-s.interval, 0)
 	p.trial.pass(s.interval)
 	rate := float64(s.packets) / s.interval.Seconds()
-	send, reply := p.queues(s)
 
 	n := float64(p.sockets)
-	if send > p.sendLimit*n || reply > p.replyLimit*n {
+	if s.sendQueue > growSendQueue*n || s.replyQueue > growReplyQueue*n {
 		p.pressed++
 	} else {
 		p.pressed = 0
 	}
 	if to, ok := p.up(s.active); ok && p.pressed >= growSamples {
 		p.grow(to, rate)
-		p.grew()
-		p.changed()
+		p.trial.grew()
 		return p.sockets
 	}
 
@@ -203,24 +158,22 @@ func (p *thresholdPolicy) next(s pressureSample) int {
 		p.low = 0
 	} else if p.low += s.interval; p.low >= shrinkAfter {
 		p.undo()
-		p.changed()
 		p.trial = newTrial() // it is another load now
 		return p.sockets
 	}
 
 	p.calm += s.interval
-	p.calmSend += send * float64(s.interval)
-	p.calmReply += reply * float64(s.interval)
-	if p.calm < p.wait {
+	p.calmSend += s.sendQueue * float64(s.interval)
+	p.calmReply += s.replyQueue * float64(s.interval)
+	if p.calm < p.trial.wait {
 		return p.sockets
 	}
 	most := float64(p.calm) * float64(last.from) / 2
-	short := p.calmSend <= p.sendLimit*most && p.calmReply <= p.replyLimit*most
+	short := p.calmSend <= growSendQueue*most && p.calmReply <= growReplyQueue*most
 	p.calm, p.calmSend, p.calmReply = 0, 0, 0
 	if short {
 		p.undo()
-		p.changed()
-		p.shrunk()
+		p.trial.shrunk()
 	}
 	return p.sockets
 }

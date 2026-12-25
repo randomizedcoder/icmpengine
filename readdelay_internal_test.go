@@ -89,7 +89,7 @@ func TestReadDelays(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.description, func(t *testing.T) {
-			e, err := New(WithFakeSuccess(true), WithReceivers(2, 2))
+			e, err := New(WithFakeSuccess(true), WithReceivers(2, 2), WithSockets(1))
 			if err != nil {
 				t.Fatalf("New: %v", err)
 			}
@@ -134,7 +134,7 @@ func TestWriteDelays(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.description, func(t *testing.T) {
-			e, err := New(WithFakeSuccess(true), WithReceivers(2, 2))
+			e, err := New(WithFakeSuccess(true), WithReceivers(2, 2), WithSockets(1))
 			if err != nil {
 				t.Fatalf("New: %v", err)
 			}

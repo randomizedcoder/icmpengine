@@ -106,10 +106,11 @@ const (
 	defaultReceiveBatch = 32
 	maxReceiveBatch     = 1024
 
-	// defaultSockets and maxSockets bound WithSockets.
-	defaultSockets   = 1
-	maxSockets       = 64
-	receiveBufferMax = 200
+	// defaultAutoSockets is the maximum without WithSockets or
+	// WithAutoSockets; maxSockets bounds both.
+	defaultAutoSockets = 4
+	maxSockets         = 64
+	receiveBufferMax   = 200
 )
 
 type sequence uint16
@@ -161,7 +162,7 @@ func WithTimeout(d time.Duration) Option { return func(c *config) { c.timeout = 
 func WithReadDeadline(d time.Duration) Option { return func(c *config) { c.readDeadline = d } }
 
 // WithReceivers sets the number of receiver goroutines per socket of each
-// protocol; there is one socket per protocol unless WithSockets sets more.
+// protocol; see WithAutoSockets and WithSockets for the number of sockets.
 // Defaults to 2 and 2.
 func WithReceivers(v4, v6 int) Option {
 	return func(c *config) { c.receivers4, c.receivers6 = v4, v6 }
@@ -173,17 +174,20 @@ func WithReceivers(v4, v6 int) Option {
 // echo requests a second; writes to different sockets run in parallel. Each
 // target address always uses the same socket, so its requests keep one ICMP
 // identifier, and more sockets do not speed up pings to a single address.
-// Defaults to 1. It overrides an earlier WithAutoSockets.
+// Without it the engine chooses the number by its load; see WithAutoSockets, which
+// it overrides if that came earlier.
 func WithSockets(n int) Option {
 	return func(c *config) { c.nSockets, c.autoSockets = n, false }
 }
 
 // WithAutoSockets lets the engine choose the number of ICMP sockets per address
 // family itself, from 1 up to maxSockets (1 to 64) or GOMAXPROCS, whichever is
-// lower. It starts with 1. When packets have to queue for the sockets and there
-// are enough target addresses to spread, it doubles the number, and it halves it
-// again once the load has fallen for some seconds. So a quiet engine does not pay
-// for sockets that only a busy one needs. Sockets tells the number in use.
+// lower. This is the default, with a maximum of 4. The engine starts with 1. When
+// packets have to queue for the sockets and there are enough target addresses to
+// spread, it doubles the number. It halves it again once the load has fallen for
+// some seconds, or as a trial when nothing has queued for some time. So a quiet
+// engine does not pay for sockets that only a busy one needs. Sockets tells the
+// number in use.
 //
 // When the number changes, a target can move to another socket between two
 // packets of a Ping. Its requests then carry another ICMP identifier, and may
@@ -303,7 +307,7 @@ type Engine struct {
 	autoSockets  bool
 
 	// policy chooses the number of sockets for the governor, which alone uses it.
-	policy policy
+	policy *policy
 	// inUse is how many of the nSockets the Pings send from; see Sockets. The
 	// sockets below it are open. Only the governor changes it.
 	inUse atomic.Int32
@@ -377,7 +381,8 @@ func New(opts ...Option) (*Engine, error) {
 		readDeadline: time.Second,
 		receivers4:   defaultReceivers4,
 		receivers6:   defaultReceivers6,
-		nSockets:     defaultSockets,
+		nSockets:     defaultAutoSockets,
+		autoSockets:  true,
 		rxBatch:      defaultReceiveBatch,
 		backend:      BackendDaryHeap, // fastest across the benchmarks; see docs/backends.md
 		ttl:          defaultTTL,      // matches the Linux ping / kernel default
@@ -408,10 +413,6 @@ func New(opts ...Option) (*Engine, error) {
 	if c.autoSockets {
 		inUse = 1
 		c.nSockets = min(c.nSockets, runtime.GOMAXPROCS(0))
-	}
-	pol, err := newPolicy(autoPolicy, c.nSockets)
-	if err != nil {
-		return nil, err
 	}
 	if c.rxBatch < 1 || c.rxBatch > maxReceiveBatch {
 		return nil, fmt.Errorf("icmpengine: receive batch must be in [1,%d], got %d", maxReceiveBatch, c.rxBatch)
@@ -456,7 +457,7 @@ func New(opts ...Option) (*Engine, error) {
 		receivers:    map[protocol]int{proto4: c.receivers4, proto6: c.receivers6},
 		nSockets:     c.nSockets,
 		autoSockets:  c.autoSockets,
-		policy:       pol,
+		policy:       newPolicy(c.nSockets),
 		rxBatch:      c.rxBatch,
 		splay:        c.splay,
 		fakeSuccess:  c.fakeSuccess,

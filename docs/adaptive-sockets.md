@@ -1,10 +1,12 @@
 # Adaptive sockets
 
 `WithAutoSockets(max)` lets the engine choose how many sockets per address family
-it sends from. `WithSockets(n)` keeps its meaning: exactly n.
+it sends from. It is the default, with a maximum of 4. `WithSockets(n)` keeps its
+meaning: exactly n.
 
 [adaptive-sockets-design.md](adaptive-sockets-design.md) compares this with other
-approaches, and their history.
+approaches, and their history. The [experiment](experiments/auto-sockets.md) that
+chose this policy has its numbers, and where it falls short of the best fixed number.
 
 ## Why
 
@@ -18,38 +20,40 @@ need: 2.6 % more CPU per packet with 2 sockets, 7 % with 4 and 12 % with 8 at
 The code is in `governor.go`, which measures and changes, and `policy.go`, which
 decides.
 
-**Measuring.** Two mean queue lengths per socket, by Little's law: how long all
-packets of an interval waited, divided by the interval and the sockets.
+**Measuring.** Two *standing queues*: packets that wait to be sent, and replies that
+wait to be read, all the time. A queue that only absorbs a bunch drains again, and
+does not count.
 
-- *Send queue:* from the start of a packet's turn in `Ping` to the end of its
-  write.
-- *Reply queue:* from the kernel's receive timestamp to the read, for every
-  reply, also one whose request has timed out already. Without timestamps it is
-  0, and only the send queue counts.
+- A packet to be sent waits from the start of its turn in `Ping` to the end of its
+  write. It is counted at the Ping's next turn.
+- A reply waits from the kernel's receive timestamp to the read, also one whose
+  request has timed out already. Without timestamps that is 0, and only the packets to
+  be sent count.
 
-The sums are kept in the shards, under locks that a packet takes anyway: no more
-atomics, and no more clock reads. Both queues are needed. In the recorded runs
-with one socket, 1,000 targets in a closed loop had 1,087 packets waiting to be
-sent and 4 replies waiting; 60,000 targets with delayed replies had 3 to 10 to be
-sent and about 10,000 replies waiting.
+Each shard sums the waits in slots of 10 ms, under locks that a packet takes anyway: no
+more atomics, and no more clock reads. A slot's sum divided by 10 ms is its mean queue
+(Little's law). The standing queue is the third shortest of the 25 slots of a sample, so
+that two slots in which the process was held up do not hide a queue. The code is in
+`standing.go`.
 
-**Deciding.** A `policy` gets a sample every 250 ms, or every second while no Ping
-is active, and returns the number of sockets. There are several, to be compared; one
-will stay. For a load test another can be chosen when linking, with `-ldflags "-X
-github.com/randomizedcoder/icmpengine.autoPolicy=NAME"`. The default, `queue`, works
-like this:
+Both queues are needed. In the recorded runs with one socket, 1,000 targets in a closed
+loop had 1,087 packets waiting to be sent and 4 replies waiting; 60,000 targets with
+delayed replies had 3 to 10 to be sent and about 10,000 replies waiting.
 
-- It doubles the sockets when the send queue is above 32 or the reply queue above
-  256 on two samples in a row, up to `max` or GOMAXPROCS. There must be at least
-  2 active addresses per socket afterwards, as an address uses one socket.
+**Deciding.** The policy gets a sample every 250 ms, or every second while no Ping is
+active, and returns the number of sockets:
+
+- It doubles the sockets when more than 8 packets per socket stand to be sent, or more
+  than 64 replies to be read, on two samples in a row, up to `max` or GOMAXPROCS. There
+  must be at least 2 active addresses per socket afterwards, as an address uses one
+  socket.
 - It undoes the last growth when the packet rate has been below half of the rate at
   that growth for 10 s. The gap between the two rules prevents flapping.
-- It also undoes the last growth when the queues have been short: when all that
-  waited in 30 s would have made at most half of those limits on the sockets before
-  the growth. A light load that sends in bunches can cause a growth by chance, and
-  its rate never falls. Short queues may also be what the growth achieved, so this is
-  a try: if the engine has to grow again within 10 s, the next try waits twice as
-  long, up to 16 minutes.
+- It also undoes the last growth when the queues have been short for 30 s: at most half
+  of those limits on the sockets before the growth, on average. Short queues may also be
+  what the growth achieved, so this is a try: if the engine has to grow again within
+  10 s, the next try waits twice as long, up to 16 minutes. A try that is wrong can
+  overflow the receive buffer and lose some replies.
 - If a socket cannot be opened it logs that, and tries again after a minute.
 
 **Changing.** Growing opens the sockets of every available family, or none, starts
@@ -67,55 +71,40 @@ balance load by it. Use `WithSockets` where that matters.
 All table-driven, with `description` and `expected`, in
 `governor_internal_test.go` unless noted. They run with `-race`.
 
-`TestQueuePolicy`: Pure; the maximum is 4 unless stated. The code has a few more boundary rows.
+`TestPolicy`: Pure; the maximum is 4 unless stated. Queues are per socket.
 
 | kind | description | expected |
 |---|---|---|
-| positive | send queue 1,087 for 2 samples, 1 socket, 1,000 addresses | 2 |
-| positive | reply queue 10,000, send queue 5, for 2 samples, 1 socket | 2 |
-| positive | pressure stays high for 4 samples | 4 |
+| positive | 1,087 stand to be sent for 2 samples, 1 socket, 1,000 addresses | 2 |
+| positive | 10,000 replies stand, 5 packets to be sent, for 2 samples | 2 |
+| positive | the pressure lasts 4 samples | 4 |
 | positive | 4 sockets, rate below half for 10 s | 2 |
-| negative | F1 as recorded: send queue 16, reply queue 24 | stays 1 |
-| negative | one sample of pressure, then none | stays 1 |
-| negative | pressure from a single address | stays 1 |
-| boundary | send queue exactly 32 | stays 1 |
-| boundary | send queue just above 32 | 2 |
-| boundary | reply queue exactly 256 | stays 1 |
-| boundary | reply queue just above 256 | 2 |
-| boundary | 3 addresses, 1 socket, pressure | stays 1 |
-| boundary | 4 addresses, 1 socket, pressure | 2 |
-| boundary | already at the maximum, pressure | stays 4 |
-| boundary | rate exactly half of that at growth, for 10 s | stays |
-| boundary | low rate for one sample less than 10 s | stays |
-| corner | maximum 3, at 2 sockets, pressure | 3 |
-| corner | low rate for 9 s, one busy sample, low again | stays; the 10 s start again |
-| corner | rate swings between 60 and 100 % for 100 samples | count never changes |
-| corner | growth failed 59 s ago, pressure | stays |
-| corner | growth failed 60 s ago, pressure | grows |
-| corner | sample over a zero-length interval | stays, no division by zero |
-| corner | no Pings active, 4 sockets, for 20 s | 1 |
 | positive | grown by chance: short queues for 30 s, at the same rate | 1 |
 | positive | the same from 4 sockets, for a minute | 1 |
-| negative | the packets to be sent would be too many for 1 socket | stays 2 |
-| negative | the replies would be too many for 1 socket | stays 2 |
+| negative | 7 to be sent and 60 replies: short queues of both kinds | stays 1 |
+| negative | one sample of pressure, then none | stays 1 |
+| negative | pressure from a single address | stays 1 |
+| negative | the packets to be sent, or the replies, would be too many for 1 socket | stays 2 |
+| boundary | exactly 8 to be sent; just above | stays 1; 2 |
+| boundary | exactly 64 replies; just above | stays 1; 2 |
+| boundary | 3 addresses; 4 addresses | stays 1; 2 |
+| boundary | already at the maximum; the maximum is 1 | stays |
+| boundary | from 1 to 64, the most there can be | 64 after 6 changes |
+| boundary | rate exactly half of that at growth for 10 s; lower for one sample less | stays |
 | boundary | short queues for one sample less than 30 s | stays 2 |
 | boundary | queues of exactly half the limits on 1 socket | 1 |
-| corner | some long queues, but short on average | 1 |
-| corner | that was wrong: the next try is after 60 s, not sooner | 2 |
-| corner | and then it comes | 1 |
-| corner | pressure long after a try does not make the next one later | 1 |
 | boundary | after 6 wrong tries, the next is after 16 minutes | 2 |
 | corner | it never waits longer than that | 1 |
+| corner | the maximum is 3; and then the load ends | 3; 2 |
+| corner | low rate for 9 s, one busy sample, low again | stays; the 10 s start again |
+| corner | rate swings between 60 and 100 % for 100 samples | never changes |
+| corner | growth failed 59 s ago; 60 s ago | stays; grows |
+| corner | samples over no time, or a negative one | stays, no division by zero |
+| corner | no Pings active, 4 sockets, for 20 s | 1 |
+| corner | some longer queues, but short on average | 1 |
+| corner | that was wrong: the next try is after 60 s, not sooner | 2; 1 |
+| corner | pressure long after a try does not make the next one later | 1 |
 | corner | another load starts from 30 s again | 1 |
-
-`TestPolicyName`: the name set when linking.
-
-| kind | description | expected |
-|---|---|---|
-| positive | `queue`, `standing`, `climb` | accepted |
-| corner | none | `queue` |
-| negative | `foo` | `New` fails |
-| boundary | `Queue` | `New` fails |
 
 `TestTrial`: the schedule of tries with fewer sockets.
 
@@ -130,14 +119,14 @@ All table-driven, with `description` and `expected`, in
 | corner | two growths after one try | count once |
 | corner | another load | 30 s again |
 
-`TestPolicies`: every policy in the real governor, in synctest's time, over a model: a
+`TestPolicyLoads`: the policy in the real governor, in synctest's time, over a model: a
 socket sends 110k a second, and what is offered beyond that waits.
 
 | kind | description | expected |
 |---|---|---|
 | positive | closed loop, 1,000 targets | 4 at the end |
 | positive | S1: 25k a second in bunches, a burst from 30 to 60 s | up within 2 s, 1 at the end, at most 6 changes |
-| negative | 25k a second in bunches for 5 minutes | 1 at the end, at most 4 changes; climb 8, as it tries after 1, 30, 60 and 120 s |
+| negative | 25k a second in bunches for 5 minutes | 1 at the end, at most 4 changes |
 | negative | one target, closed loop | always 1 |
 | boundary | 105k a second, just below one socket | the same |
 | corner | S2: a burst every other 10 s | at most 18 changes |
@@ -159,55 +148,29 @@ socket sends 110k a second, and what is offered beyond that waits.
 | corner | a wait of 500 ms ends in one slot | does not raise it |
 | corner | replies read before the latest slot began | count in that slot |
 
-`TestStandingPolicy`: the rows of `TestQueuePolicy` that depend on the limits, 8 to
-send and 64 to read, and
-
-| kind | description | expected |
-|---|---|---|
-| negative | a mean queue of 64 that does not stand | stays 1 |
-
-`TestClimbPolicy`: a try takes 5 samples, the one with the change in it and a second
-to measure.
-
-| kind | description | expected |
-|---|---|---|
-| positive | the rate doubles with each doubling | 4 |
-| positive | it rises to 2 sockets, not beyond | 2 |
-| positive | the load falls to a tenth, or ends, at 4 sockets | 1 |
-| negative | the rate stays the same, or falls with more sockets | back to 1 after the try |
-| negative | fewer than 1,000 replies a second; none at all | no try |
-| boundary | a gain of exactly 5 %; just below | kept; undone |
-| boundary | with fewer, a loss of just below 2 %; exactly 2 % | kept; undone |
-| boundary | at the maximum | only fewer are tried |
-| boundary | 3 addresses; 4 addresses | no try; 2, and no try of 4 |
-| corner | the maximum is 3 | 3 |
-| corner | the rate swings by 3 % for 100 samples | no growth is kept |
-| corner | the load doubles during a try | the try is void; the next a second later |
-| corner | 6 or 7 wrong tries | the next after 16 minutes, never later |
-| corner | another load after wrong tries | climbed at once |
-| corner | 59 s after a failed open; 60 s | no try; a try |
-| corner | a sample over no time | nothing changes |
-
-`TestSampleRaces`: every policy decides on samples taken while 8 Pings send and move
+`TestSampleRaces`: the policy decides on samples taken while 8 Pings send and move
 between shards; the samples hold every packet once.
 
-`TestPressureSample`: In an interval of 250 ms.
+`TestPressureSample`: what the engine counts.
 
 | kind | description | expected |
 |---|---|---|
-| positive | 100 packets waiting 10 ms each in 250 ms, 1 socket | send queue 4 |
-| positive | same, over 2 sockets | send queue 2 |
-| positive | a batch of 32 replies, each 1 ms late | 32 ms added to the reply sum |
-| negative | replies without a kernel timestamp | reply queue 0 |
-| boundary | no packets in the interval | both 0 |
-| corner | sampled twice with nothing between | second sample 0 |
-| corner | wait longer than the interval | counted once, in full |
-| corner | write fails | its wait is still counted |
+| positive | 100 packets wait 10 ms each, with 1 socket or 2 | 1 s to be sent, 100 packets |
+| positive | 32 replies, each read 1 ms late, in a batch or one by one | 32 ms to be read |
+| negative | replies without a kernel timestamp, to known or unknown requests | 0 |
+| boundary | no packets | 0 |
+| corner | sampled before | 0 packets |
+| corner | a wait longer than the interval | counted once, in full, when it ends |
+| corner | the write fails | its waits are still counted |
+| corner | replies read after their requests timed out | counted |
 
 `TestWithAutoSockets`
 
 | kind | description | expected |
 |---|---|---|
+| positive | no option | adaptive, maximum 4 |
+| boundary | no option, GOMAXPROCS 3; 1 | maximum 3; 1 |
+| negative | `WithSockets(1)` | fixed 1 |
 | positive | maximum 4 | accepted, starts at 1 |
 | boundary | maximum 1 | accepted, never grows |
 | boundary | maximum 64 | accepted |
@@ -270,9 +233,7 @@ governor's sample: 0 allocations.
 **Mutation checks.** Each makes a test fail: a move that does not leave the old
 shard, or not count down there; growth that publishes the number before the
 sockets, leaks sockets on failure or ignores the context; a policy without the
-reply queue, the two samples, the wait after a failure, or a longer wait after a
-wrong try; a governor that does not tell it of a failure; the shortest or the fourth shortest slot;
-slots without their number, or a wait in the wrong one; climbing that keeps every
-growth, ignores another load, counts packets sent, measures the change itself or never
-waits longer; replies to unknown
-requests left out of the reply queue.
+reply queue, the two samples, the wait after a failure, the number of addresses, either
+way to shrink, or a longer wait after a wrong try; a governor that does not tell it of a
+failure; the shortest or the fourth shortest slot; slots without their number, or a wait
+in the wrong one; replies to unknown requests left out; another default.

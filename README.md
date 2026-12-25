@@ -100,20 +100,20 @@ no logging dependency to pull in.
 
 ### High packet rates
 
-An engine opens one ICMP socket per address family, and writes to one socket
-take turns. That limits it to roughly 200,000 echo requests a second, whatever
-the number of CPUs. `WithSockets(n)` opens n sockets per family, so that writes
-to different sockets run in parallel. Each has its own receivers: `WithReceivers`
-counts per socket. A target always uses the same socket, so more sockets help
-with many targets, not with many Pings to one. The default is 1.
+Writes to one ICMP socket take turns, which limits it to roughly 200,000 echo
+requests a second, whatever the number of CPUs. More sockets cost a few percent of
+CPU when one would do. So the engine chooses: it starts with one socket per address
+family, doubles them when packets keep queueing for a socket, up to 4, and halves them
+once the load has fallen. `Engine.Sockets()` tells how many it uses, and
+`WithAutoSockets(max)` sets another maximum. See
+[adaptive sockets](docs/adaptive-sockets.md).
 
-More sockets cost a few percent of CPU when one would do. `WithAutoSockets(max)`
-lets the engine choose: it starts with one socket per family, doubles them when
-packets queue for a socket, and halves them once the load has fallen for ten
-seconds. `Engine.Sockets()` tells how many it uses. When the number changes, a
+`WithSockets(n)` fixes the number. A target always uses the same socket, so more
+sockets help with many targets, not with many Pings to one. Each socket has its own
+receivers: `WithReceivers` counts per socket. When the engine changes the number, a
 target can move to another socket between two packets. Its ICMP identifier then
-changes, and so may its path through routers that balance load by it. Use
-`WithSockets` where that matters. See [adaptive sockets](docs/adaptive-sockets.md).
+changes, and so may its path through routers that balance load by it. Use `WithSockets`
+where that matters.
 
 [docs/experiments](docs/experiments/README.md) has the measurements behind the
 defaults, and how to repeat them.

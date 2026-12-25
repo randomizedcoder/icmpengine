@@ -38,12 +38,11 @@ type trackerShard struct {
 	// active counts the Pings in flight per address. The tracker forgets an
 	// address when its last Ping ends.
 	active map[netip.Addr]int
-	// packets, sendWait and replyWait count what the governor samples: the
-	// packets registered, the replies that came in time for one, how long packets waited to be sent, and how long
-	// replies waited to be read. See samplePressure.
-	packets, replies    uint64
-	sendWait, replyWait time.Duration
-	waits               waitSlots // the same waits, by time
+	// packets and waits are what the governor samples: the packets registered,
+	// and how long packets waited to be sent and replies to be read. See
+	// samplePressure.
+	packets uint64
+	waits   waitSlots
 }
 
 // newTrackerShard returns an empty shard. All of an engine have the same epoch.
@@ -57,13 +56,6 @@ func newTrackerShard(b Backend, seed [32]byte, epoch time.Time) *trackerShard {
 	}
 	s.waits.cur = &s.waits.ring[0]
 	return s
-}
-
-// countReplyWait counts how long a reply waited to be read, in the slot of the
-// time when it was. The caller holds s.mu.
-func (s *trackerShard) countReplyWait(slot *waitSlot, d time.Duration) {
-	s.replyWait += d
-	slot.reply += d
 }
 
 // shardFor returns the shard, and so the socket, that a request to addr is to

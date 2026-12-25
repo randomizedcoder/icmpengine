@@ -19,141 +19,6 @@ import (
 	"golang.org/x/net/icmp"
 )
 
-// TestQueuePolicy checks when the queue policy grows and shrinks. The queues are
-// per socket, for as many sockets as there are at each sample.
-func TestQueuePolicy(t *testing.T) {
-	const (
-		tick = governorTick
-		busy = 100_000 // packets per second
-	)
-	// steps are samples that are alike.
-	type steps struct {
-		n           int
-		interval    time.Duration
-		send, reply float64       // queues
-		more        time.Duration // on top of both waits, if there are any
-		rate        float64
-		active      int
-	}
-	pressed := func(n int) steps {
-		return steps{n: n, interval: tick, send: 1087, reply: 4, rate: busy, active: 1000}
-	}
-	at := func(n int, interval time.Duration, rate float64) steps {
-		return steps{n: n, interval: interval, send: 1, reply: 1, rate: rate, active: 1000}
-	}
-	start := func(limit int, grownFrom ...int) *thresholdPolicy { // the last is the present number
-		p := newQueuePolicy(limit)
-		for _, n := range grownFrom[1:] {
-			p.grow(n, busy)
-		}
-		return p
-	}
-	// quiet has these queues per socket, at the rate of the growth.
-	quiet := func(d time.Duration, send, reply float64) steps {
-		return steps{n: int(d / tick), interval: tick, send: send, reply: reply, rate: busy, active: 1000}
-	}
-	// wrong is n tries with fewer sockets in a row that were wrong, and then the
-	// samples after them.
-	wrong := func(n int, after ...steps) []steps {
-		var all []steps
-		for i := range n {
-			all = append(all, quiet(min(probeFirst<<i, probeMost), 5, 5), pressed(2))
-		}
-		return append(all, after...)
-	}
-	const sec = time.Second
-	// failed has just failed to grow.
-	failed := func() *thresholdPolicy {
-		p := start(4, 1)
-		p.grow(2, busy)
-		p.growFailed()
-		return p
-	}
-	type result struct{ sockets, changes int }
-	one := func() *thresholdPolicy { return start(4, 1) }
-	two := func() *thresholdPolicy { return start(4, 1, 2) }
-	four := func() *thresholdPolicy { return start(4, 1, 2, 4) }
-	from := func(limit int, grownFrom ...int) func() *thresholdPolicy {
-		return func() *thresholdPolicy { return start(limit, grownFrom...) }
-	}
-	tests := []struct {
-		description string
-		policy      func() *thresholdPolicy
-		samples     []steps
-		expected    result
-	}{
-		{"positive: 1,087 waiting to be sent, for 2 samples", one, []steps{pressed(2)}, result{2, 1}},
-		{"positive: 10,000 replies waiting and 5 to be sent, for 2 samples", one, []steps{{2, tick, 5, 10_000, 0, busy, 1000}}, result{2, 1}},
-		{"positive: the pressure lasts 4 samples", one, []steps{pressed(4)}, result{4, 2}},
-		{"positive: 4 sockets, below half of the rate for 10 s", four, []steps{at(40, tick, busy/2-1000)}, result{2, 1}},
-		{"negative: F1 as recorded, 16 to be sent and 24 replies", one, []steps{{100, tick, 16, 24, 0, busy, 1000}}, result{1, 0}},
-		{"negative: one sample of pressure, then none", one, []steps{pressed(1), at(1, tick, busy), pressed(1), at(1, tick, busy)}, result{1, 0}},
-		{"negative: pressure from a single address", one, []steps{{100, tick, 1087, 10_000, 0, busy, 1}}, result{1, 0}},
-		{"boundary: exactly 32 to be sent", one, []steps{{10, tick, growSendQueue, 0, 0, busy, 1000}}, result{1, 0}},
-		{"boundary: just above 32 to be sent", one, []steps{{2, tick, growSendQueue, 0, 1, busy, 1000}}, result{2, 1}},
-		{"boundary: exactly 256 replies", one, []steps{{10, tick, 0, growReplyQueue, 0, busy, 1000}}, result{1, 0}},
-		{"boundary: just above 256 replies", one, []steps{{2, tick, 0, growReplyQueue, 1, busy, 1000}}, result{2, 1}},
-		{"boundary: 3 addresses are too few for 2 sockets", one, []steps{{10, tick, 1087, 0, 0, busy, 3}}, result{1, 0}},
-		{"boundary: 4 addresses are enough for 2 sockets", one, []steps{{10, tick, 1087, 0, 0, busy, 4}}, result{2, 1}},
-		{"boundary: already at the maximum", four, []steps{pressed(100)}, result{4, 0}},
-		{"boundary: the maximum is 1", from(1, 1), []steps{pressed(100)}, result{1, 0}},
-		{"boundary: from 1 to 64, the most there can be", from(64, 1), []steps{pressed(100)}, result{64, 6}},
-		{"boundary: exactly half of the rate for 10 s", four, []steps{at(40, tick, busy/2)}, result{4, 0}},
-		{"boundary: a low rate for one sample less than 10 s", four, []steps{at(39, tick, 0)}, result{4, 0}},
-		{"corner: the maximum is 3", from(3, 1), []steps{pressed(100)}, result{3, 2}},
-		{"corner: the maximum is 3, and the load ends", from(3, 1, 2, 3), []steps{at(40, tick, 0)}, result{2, 1}},
-		{"corner: a low rate for 9 s, a busy sample, and low again for 9 s", four, []steps{at(36, tick, 0), at(1, tick, busy), at(36, tick, 0)}, result{4, 0}},
-		{"corner: the rate swings between 60 and 100 %", four, slices.Repeat([]steps{at(1, tick, 0.6*busy), at(1, tick, busy)}, 50), result{4, 0}},
-		{"corner: pressure, 59 s after a failure to grow", failed, []steps{at(1, 58500*time.Millisecond, busy), pressed(2)}, result{1, 0}},
-		{"corner: pressure, 60 s after a failure to grow", failed, []steps{at(1, 59500*time.Millisecond, busy), pressed(2)}, result{2, 1}},
-		{"corner: a sample over no time", one, []steps{pressed(1), {1, 0, 0, 0, time.Second, 0, 1000}, {1, -tick, 0, 0, time.Second, 0, 1000}}, result{1, 0}},
-		{"positive: grown by chance: short queues for 30 s, at the same rate", two, []steps{quiet(30*sec, 5, 5)}, result{1, 1}},
-		{"positive: the same from 4 sockets, for a minute", four, []steps{quiet(60*sec, 2, 2)}, result{1, 2}},
-		{"negative: the packets to be sent would be too many for 1 socket", two, []steps{quiet(120*sec, 9, 0)}, result{2, 0}},
-		{"negative: the replies would be too many for 1 socket", two, []steps{quiet(120*sec, 0, 65)}, result{2, 0}},
-		{"boundary: short queues for one sample less than 30 s", two, []steps{quiet(30*sec-tick, 5, 5)}, result{2, 0}},
-		{"boundary: queues of exactly half the limits on 1 socket", two, []steps{quiet(30*sec, growSendQueue/4, growReplyQueue/4)}, result{1, 1}},
-		{"corner: some long queues, but short on average", two, slices.Repeat([]steps{quiet(9*tick, 1, 1), quiet(tick, 40, 1)}, 12), result{1, 1}},
-		{"corner: that was wrong: the next try is after 60 s, not sooner", two, []steps{quiet(30*sec, 5, 5), pressed(2), quiet(60*sec-tick, 5, 5)}, result{2, 2}},
-		{"corner: and then it comes", two, []steps{quiet(30*sec, 5, 5), pressed(2), quiet(60*sec, 5, 5)}, result{1, 3}},
-		{"corner: pressure long after a try does not make the next one later", two, []steps{quiet(30*sec, 5, 5), at(40, tick, busy), pressed(2), quiet(30*sec, 5, 5)}, result{1, 3}},
-		{"boundary: after 6 wrong tries, the next is after 16 minutes", two, wrong(6, quiet(16*time.Minute-tick, 5, 5)), result{2, 12}},
-		{"corner: it never waits longer than that", two, wrong(6, quiet(16*time.Minute, 5, 5)), result{1, 13}},
-		{"corner: another load starts from 30 s again", two, []steps{quiet(30*sec, 5, 5), pressed(2), at(40, tick, 0), pressed(2), quiet(30*sec, 5, 5)}, result{1, 5}},
-		{"corner: no Ping active for 20 s", four, []steps{{20, governorIdle, 0, 0, 0, 0, 0}}, result{1, 2}},
-	}
-	for _, tc := range tests {
-		t.Run(tc.description, func(t *testing.T) {
-			p := tc.policy()
-			sockets, changes := p.sockets, 0
-			for _, step := range tc.samples {
-				for range step.n {
-					all := float64(step.interval) * float64(sockets)
-					s := pressureSample{
-						interval: step.interval, active: step.active,
-						packets:  uint64(max(step.rate*step.interval.Seconds(), 0)),
-						sendWait: time.Duration(step.send * all), replyWait: time.Duration(step.reply * all),
-					}
-					if step.send > 0 || step.interval <= 0 {
-						s.sendWait += step.more
-					}
-					if step.reply > 0 {
-						s.replyWait += step.more
-					}
-					next := p.next(s)
-					if next != sockets {
-						changes++
-					}
-					sockets = next
-				}
-			}
-			if got := (result{sockets, changes}); got != tc.expected {
-				t.Errorf("%+v, want %+v", got, tc.expected)
-			}
-		})
-	}
-}
-
 // unopenedEngine returns an engine whose Pings write through writePacket, with
 // no sockets and no receivers.
 func unopenedEngine(t *testing.T, opts ...Option) *Engine {
@@ -164,8 +29,22 @@ func unopenedEngine(t *testing.T, opts ...Option) *Engine {
 	return e
 }
 
-// TestPressureSample checks what the shards count for the governor, as the
-// queues that follow from it in an interval of 250 ms. The clock is synctest's.
+// waited returns the waits that the shards have counted and not yet given to the
+// governor, of the last 320 ms with any.
+func waited(e *Engine) (send, reply time.Duration) {
+	for _, s := range e.shards {
+		s.mu.Lock()
+		for _, slot := range s.waits.ring {
+			send += slot.send
+			reply += slot.reply
+		}
+		s.mu.Unlock()
+	}
+	return send, reply
+}
+
+// TestPressureSample checks what the shards count for the governor. The clock is
+// synctest's.
 func TestPressureSample(t *testing.T) {
 	const ms = time.Millisecond
 	// ping sends one packet to each of n targets at once. Nothing answers.
@@ -212,9 +91,8 @@ func TestPressureSample(t *testing.T) {
 		}
 	}
 	type result struct {
-		send, reply float64
+		send, reply time.Duration
 		packets     uint64
-		replies     uint64
 	}
 	tests := []struct {
 		description string
@@ -224,26 +102,29 @@ func TestPressureSample(t *testing.T) {
 		run         func(t *testing.T, e *Engine)
 		expected    result
 	}{
-		{"positive: 100 packets wait 10 ms each", 1, 10 * ms, nil, ping(100), result{4, 0, 100, 0}},
-		{"positive: the same over 2 sockets", 2, 10 * ms, nil, ping(100), result{2, 0, 100, 0}},
-		{"positive: a batch of 32 replies, each read 1 ms late", 1, 0, nil, replies(32, ms, true, true, false), result{0, 32.0 / 250, 0, 32}},
-		{"positive: 32 replies one by one, each read 1 ms late", 1, 0, nil, replies(32, ms, false, true, false), result{0, 32.0 / 250, 0, 32}},
-		{"negative: replies without a kernel timestamp", 1, 0, nil, replies(32, ms, true, false, false), result{0, 0, 0, 32}},
+		{"positive: 100 packets wait 10 ms each", 1, 10 * ms, nil, ping(100), result{1000 * ms, 0, 100}},
+		{"positive: the same over 2 sockets", 2, 10 * ms, nil, ping(100), result{1000 * ms, 0, 100}},
+		{"positive: a batch of 32 replies, each read 1 ms late", 1, 0, nil, replies(32, ms, true, true, false), result{0, 32 * ms, 0}},
+		{"positive: 32 replies one by one, each read 1 ms late", 1, 0, nil, replies(32, ms, false, true, false), result{0, 32 * ms, 0}},
+		{"negative: replies without a kernel timestamp", 1, 0, nil, replies(32, ms, true, false, false), result{}},
 		{"negative: the same, to unknown requests", 1, 0, nil, replies(32, ms, true, false, true), result{}},
 		{"boundary: no packets", 1, 0, nil, func(*testing.T, *Engine) {}, result{}},
-		{"corner: replies read so late that their requests have timed out", 1, 0, nil, replies(32, 500*ms, true, true, true), result{0, 64, 0, 0}},
-		{"corner: the same one by one", 1, 0, nil, replies(32, 500*ms, false, true, true), result{0, 64, 0, 0}},
-		{"corner: sampled before", 1, 10 * ms, nil, func(t *testing.T, e *Engine) { ping(100)(t, e); e.samplePressure(ms) }, result{}},
+		{"corner: replies read so late that their requests have timed out", 1, 0, nil, replies(32, 500*ms, true, true, true), result{0, 16000 * ms, 0}},
+		{"corner: the same one by one", 1, 0, nil, replies(32, 500*ms, false, true, true), result{0, 16000 * ms, 0}},
+		{"corner: sampled before", 1, 0, nil, func(t *testing.T, e *Engine) { ping(100)(t, e); e.samplePressure(ms) }, result{}},
 		{"corner: a packet waits longer than the interval", 1, 1000 * ms, nil, func(t *testing.T, e *Engine) {
 			var wg sync.WaitGroup
 			wg.Go(func() { ping(1)(t, e) })
 			time.Sleep(500 * ms)
-			if s := e.samplePressure(governorTick); s.sendWait != 0 || s.packets != 1 {
-				t.Errorf("while it waits: %+v, want 1 packet and no wait", s)
+			if send, _ := waited(e); send != 0 {
+				t.Errorf("%v counted while it waits, want none yet", send)
+			}
+			if s := e.samplePressure(governorTick); s.packets != 1 {
+				t.Errorf("%d packets while it waits, want 1", s.packets)
 			}
 			wg.Wait()
-		}, result{4, 0, 0, 0}},
-		{"corner: the write fails, 3 times", 1, 10 * ms, syscall.EMSGSIZE, ping(1), result{30.0 / 250, 0, 1, 0}},
+		}, result{1000 * ms, 0, 0}},
+		{"corner: the write fails, 3 times", 1, 10 * ms, syscall.EMSGSIZE, ping(1), result{30 * ms, 0, 1}},
 	}
 	orig := writePacket
 	t.Cleanup(func() { writePacket = orig })
@@ -253,9 +134,9 @@ func TestPressureSample(t *testing.T) {
 				writePacket = func(*icmp.PacketConn, []byte, *net.UDPAddr) error { time.Sleep(tc.write); return tc.writeErr }
 				e := unopenedEngine(t, WithSockets(tc.sockets), WithTimeout(2*time.Second))
 				tc.run(t, e)
+				send, reply := waited(e)
 				s := e.samplePressure(governorTick)
-				send, reply := s.queues(tc.sockets)
-				if got := (result{send, reply, s.packets, s.replies}); got != tc.expected || s.active != 0 {
+				if got := (result{send, reply, s.packets}); got != tc.expected || s.active != 0 {
 					t.Errorf("%+v and %d active, want %+v and none", got, s.active, tc.expected)
 				}
 			})
@@ -263,7 +144,8 @@ func TestPressureSample(t *testing.T) {
 	}
 }
 
-// TestWithAutoSockets checks the range New accepts, and which option wins.
+// TestWithAutoSockets checks the range New accepts, which option wins, and the
+// default.
 func TestWithAutoSockets(t *testing.T) {
 	type result struct {
 		err         bool
@@ -276,6 +158,10 @@ func TestWithAutoSockets(t *testing.T) {
 		procs       int // GOMAXPROCS
 		expected    result
 	}{
+		{"positive: no option", nil, 64, result{first: 1, most: 4, auto: true}},
+		{"boundary: no option with GOMAXPROCS 3", nil, 3, result{first: 1, most: 3, auto: true}},
+		{"corner: no option with GOMAXPROCS 1", nil, 1, result{first: 1, most: 1, auto: true}},
+		{"negative: WithSockets(1) is not adaptive", []Option{WithSockets(1)}, 64, result{first: 1, most: 1}},
 		{"positive: maximum 4", []Option{WithAutoSockets(4)}, 64, result{first: 1, most: 4, auto: true}},
 		{"boundary: maximum 1", []Option{WithAutoSockets(1)}, 64, result{first: 1, most: 1, auto: true}},
 		{"boundary: maximum 64", []Option{WithAutoSockets(64)}, 64, result{first: 1, most: 64, auto: true}},
@@ -344,7 +230,7 @@ func TestGovernor(t *testing.T) {
 		warnings    int64
 	}{
 		{"positive: grows within 2 s, shrinks after the load", []phase{light(10 * second), heavy(2 * second), heavy(20 * second), light(9 * second), light(12 * second)}, []int{1, 4, 4, 4, 1}, 0},
-		{"positive: grown by a burst of 1.5 s, back while the rate stays", []phase{light(second), {1500 * time.Millisecond, 10_000, 1000, 1000, false}, light(20 * second), light(45 * second)}, []int{1, 4, 4, 1}, 0},
+		{"positive: grown by a burst of 1.5 s, back while the rate stays", []phase{light(second), {1500 * time.Millisecond, 10_000, 1000, 1000, false}, light(20 * second), light(75 * second)}, []int{1, 4, 4, 1}, 0},
 		{"positive: grows within 2 s of being idle", []phase{{10 * second, 0, 0, 0, false}, heavy(2 * second)}, []int{1, 4}, 0},
 		{"negative: a light load", []phase{light(60 * second)}, []int{1}, 0},
 		{"boundary: a burst shorter than 2 samples", []phase{light(second), heavy(200 * time.Millisecond), light(5 * second)}, []int{1, 1, 1}, 0},
@@ -389,8 +275,8 @@ func TestGovernor(t *testing.T) {
 					for range p.took / step {
 						time.Sleep(step)
 						s.mu.Lock()
-						s.packets += uint64(p.rate) / 100             //nolint:gosec // positive
-						s.sendWait += step * time.Duration(p.waiting) //nolint:durationcheck // a count
+						s.packets += uint64(p.rate) / 100                              //nolint:gosec // positive
+						s.waits.at(time.Now()).send += step * time.Duration(p.waiting) //nolint:durationcheck // a count
 						s.mu.Unlock()
 					}
 					got = append(got, e.Sockets())

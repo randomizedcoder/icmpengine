@@ -7,7 +7,8 @@
 #   BUILD=old ENGINE_REF=... ./build.sh   the same as ieload-old, next to the
 #                                     others; a run uses it with OVERRIDE="BUILD=old"
 #   POLICY=standing ./build.sh        an engine whose adaptive sockets use that
-#                                     policy (policy.go); recorded in the .env
+#                                     policy; recorded in the .env. Only an engine
+#                                     that has several, as 2f2b862, can do it
 #
 # ieload is built from the working tree, so it measures the engine as it is
 # checked out, including uncommitted changes; build.env records whether the

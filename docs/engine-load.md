@@ -262,7 +262,7 @@ worse. None is assumed to help until a profile points at it.
 |---|---|---|---|
 | 1 | Do not reset the read deadline on every read; closing the socket already ends the receiver | runtime timer functions in the CPU profile | A1, B1 |
 | 2 | `recvmmsg` (own `Syscall6` path, `WithReceiveBatch`, default 32), one `e.mu` hold per batch. **Done:** [results](./experiments/receive-batch.md) | `recvmsg` share in `perf`; few packets per wake-up | A1, A3, B1 |
-| 3 | Several sockets per family (`WithSockets`), each with its receivers; targets hashed to a socket. **Done:** [results](./experiments/sockets.md); the default is still 1 | the socket's spin lock in `perf`; contention in the mutex profile; D3 above A1 | A1–A3, D3, F1 |
+| 3 | Several sockets per family (`WithSockets`), each with its receivers; targets hashed to a socket. **Done:** [results](./experiments/sockets.md); for the default see 13 | the socket's spin lock in `perf`; contention in the mutex profile; D3 above A1 | A1–A3, D3, F1 |
 | 4 | Nonce generator per shard or per Ping, not under the engine lock | ChaCha8 under the lock in the mutex profile | A1 |
 | 5 | Kernel receive timestamps (`SO_TIMESTAMPNS`) for the RTT, and the read delay (read time − kernel time) as a histogram: accuracy first; `recvmmsg` (2) is then safe. **Done:** [results](./experiments/kernel-timestamps.md) | RTT p99 growth in B1; F1's 10 % late at 1.4 cores | A1, F1 |
 | 6 | `sendmmsg` through a sender goroutine, only if sends dominate after 1–3 (it changes when each packet leaves) | `sendmsg` share | A1, B1 |
@@ -272,7 +272,7 @@ worse. None is assumed to help until a profile points at it.
 | 10 | State per Ping not sized by its count: one `pending`, since a Ping waits for one packet at a time. **Done**: 2,528 to 1,216 bytes for a Ping of 10 packets, 172 KB to 41 KB for 1,000 (`BenchmarkPing`) | about 250 B per packet allocated up front: 4 GB of heap in A1-10k, 18 GB in A1-65k at count 1,000 | A1, A5-c1000 |
 | 11 | Nothing that allocates or draws random numbers under `e.mu` (the tracker's map per address, the nonce): a long hold turns the mutex into a convoy | `sendPacket` holds 83 % of the mutex delay in F1 at 55k a second, 1.4 cores busy | F1, A5, E1 |
 | 12 | Split the tracker and `e.mu` into shards by target address. **Done:** [design](./tracker-sharding.md) | with several sockets, the wait for `e.mu` is the largest left in A1-1k, with about 30 % of the CPU idle ([results](./experiments/sockets.md)) | A1, F1 |
-| 13 | An engine that chooses its number of sockets by its load. **Built, off by default:** [design](./adaptive-sockets.md) | no fixed number suits every load: 4 sockets double the ceiling, and cost 7 % more CPU per packet in F1 | A1, F1, H6, S1 |
+| 13 | An engine that chooses its number of sockets by its load. **Done, and the default:** [how it works](./adaptive-sockets.md), [results](./experiments/auto-sockets.md) | no fixed number suits every load: 4 sockets double the ceiling, and cost 7 % more CPU per packet in F1 | A1, F1, H6, S1 |
 
 ### Allocations per Ping
 

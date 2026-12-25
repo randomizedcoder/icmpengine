@@ -26,21 +26,9 @@ type pressureSample struct {
 	interval time.Duration
 	active   int // addresses with a Ping in flight, at the end
 	packets  uint64
-	replies  uint64 // that ended a packet's wait in time
-	// sendWait and replyWait are how long all packets together waited to be
-	// sent, and all replies to be read.
-	sendWait, replyWait time.Duration
-	// standSend and standReply are the packets that stood to be sent, and the
-	// replies that stood to be read, during the last governorTick.
-	standSend, standReply float64
-}
-
-// queues returns the mean number of packets waiting to be sent, and of replies
-// waiting to be read, per socket. By Little's law that is the time they all
-// waited, divided by the interval.
-func (s pressureSample) queues(sockets int) (send, reply float64) {
-	total := float64(s.interval) * float64(sockets)
-	return float64(s.sendWait) / total, float64(s.replyWait) / total
+	// sendQueue and replyQueue are the packets that stood to be sent, and the
+	// replies that stood to be read, during the last governorTick, of all sockets.
+	sendQueue, replyQueue float64
 }
 
 // governor adapts the number of sockets to the load until the engine closes.
@@ -74,9 +62,8 @@ func (e *Engine) governor() {
 			e.inUse.Store(int32(want)) //nolint:gosec // at most maxSockets
 		}
 		if want != have && e.debugOn() {
-			send, reply := s.queues(have)
 			e.logger.Debug("sockets per family changed", "from", have, "to", want,
-				"sendQueue", send, "replyQueue", reply, "active", s.active, "packets", s.packets)
+				"sendQueue", s.sendQueue, "replyQueue", s.replyQueue, "active", s.active, "packets", s.packets)
 		}
 	}
 }
@@ -90,14 +77,11 @@ func (e *Engine) samplePressure(interval time.Duration) pressureSample {
 		s.mu.Lock()
 		sum.active += len(s.active)
 		sum.packets += s.packets
-		sum.replies += s.replies
-		sum.sendWait += s.sendWait
-		sum.replyWait += s.replyWait
-		s.packets, s.replies, s.sendWait, s.replyWait = 0, 0, 0, 0
+		s.packets = 0
 		s.waits.take(now, &slots)
 		s.mu.Unlock()
 	}
-	sum.standSend, sum.standReply = standing(&slots)
+	sum.sendQueue, sum.replyQueue = standing(&slots)
 	return sum
 }
 

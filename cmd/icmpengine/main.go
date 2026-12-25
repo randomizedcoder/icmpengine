@@ -36,8 +36,8 @@ func main() {
 	readDeadline := flag.Duration("readDeadline", 3*time.Second, "Receiver socket read deadline. Bounds how quickly shutdown is noticed.")
 	r4 := flag.Int("rPP4", 2, "Receivers per IPv4 socket")
 	r6 := flag.Int("rPP6", 2, "Receivers per IPv6 socket")
-	sockets := flag.Int("sockets", 1, "ICMP sockets per address family (1-64)")
-	autoSockets := flag.Int("auto-sockets", 0, "Let the engine choose the number of sockets by its load, up to this many (1-64; 0 = off, use -sockets)")
+	sockets := flag.Int("sockets", 0, "ICMP sockets per address family (1-64; 0 = by the load)")
+	autoSockets := flag.Int("auto-sockets", 0, "Let the engine choose the number of sockets by its load, up to this many (1-64; 0 = the default of 4, or as -sockets says)")
 	splayReceivers := flag.Bool("splay", false, "Splay the receiver start times")
 	concurrency := flag.Int("concurrency", 0, "Max concurrent pingers (0 = one per destination)")
 	backend := flag.String("backend", "dary", "Expiry-tracking backend: heap, btree, dary, radix, pairing or wheel")
@@ -87,12 +87,14 @@ func main() {
 		icmpengine.WithTimeout(*timeout),
 		icmpengine.WithReadDeadline(*readDeadline),
 		icmpengine.WithReceivers(*r4, *r6),
-		icmpengine.WithSockets(*sockets),
 		icmpengine.WithSplayReceivers(*splayReceivers),
 		icmpengine.WithExpiryBackend(expiryBackend),
 		icmpengine.WithDSCP(*dscp),
 		icmpengine.WithTTL(*ttl),
 		icmpengine.WithDontFragment(*df),
+	}
+	if *sockets != 0 {
+		opts = append(opts, icmpengine.WithSockets(*sockets))
 	}
 	if *autoSockets != 0 {
 		opts = append(opts, icmpengine.WithAutoSockets(*autoSockets)) // after WithSockets: it wins

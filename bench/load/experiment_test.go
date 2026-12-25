@@ -191,16 +191,22 @@ func TestCheckPolicy(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(old, "engine.go"), []byte("package icmpengine\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	const here = "../.."
+	three := t.TempDir() // one with three, as 2f2b862
+	if err := os.WriteFile(filepath.Join(three, "policy.go"), []byte("package icmpengine\n\nvar autoPolicy string\n\n"+
+		"func f() {\n\tswitch autoPolicy {\n\tcase \"\", \"queue\":\n\tcase \"standing\":\n\tcase \"climb\":\n\t}\n}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	const here = "../.." // has only the one that won
 	tests := []struct {
 		description, dir, policy string
 		expected                 string // part of the error; empty for none
 	}{
-		{"positive: queue", here, "queue", ""},
-		{"positive: standing", here, "standing", ""},
-		{"positive: climb", here, "climb", ""},
-		{"negative: a policy that this engine lacks", here, "foo", `no policy "foo"`},
-		{"boundary: the start of a name", here, "clim", `no policy "clim"`},
+		{"positive: queue", three, "queue", ""},
+		{"positive: standing", three, "standing", ""},
+		{"positive: climb", three, "climb", ""},
+		{"negative: a policy that this engine lacks", three, "foo", `no policy "foo"`},
+		{"boundary: the start of a name", three, "clim", `no policy "clim"`},
+		{"corner: this engine, which has no choice", here, "standing", "no policies to choose from"},
 		{"corner: an engine without policies", old, "queue", "no policies to choose from"},
 	}
 	for _, tc := range tests {

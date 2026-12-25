@@ -23,7 +23,6 @@ func TestWithSockets(t *testing.T) {
 		{"boundary: 65", []Option{WithSockets(65)}, 0},
 		{"negative: 0", []Option{WithSockets(0)}, 0},
 		{"negative: -1", []Option{WithSockets(-1)}, 0},
-		{"corner: not given", nil, 1},
 	}
 	for _, tc := range tests {
 		t.Run(tc.description, func(t *testing.T) {

@@ -5,7 +5,7 @@ import "time"
 // A queue that absorbs a bunch of packets drains again; one that never does means
 // that packets come faster than they are taken. CoDel (RFC 8289) tells them apart
 // by the least there was over a while: the standing queue. The shards count the
-// waits in slots of time for that, next to their sums.
+// waits in slots of time for that.
 
 const (
 	// slotTime is the resolution, and standingSlots how many slots make a sample:
@@ -16,12 +16,6 @@ const (
 	// third: when the process is held up nothing is taken, and two such slots must
 	// not hide a queue.
 	standingRank = 3
-
-	// standingSendQueue and standingReplyQueue are the standing queues per socket
-	// above which standingPolicy grows. They are lower than growSendQueue and
-	// growReplyQueue, as a queue that never drains is a fault at any length.
-	standingSendQueue  = 8
-	standingReplyQueue = 64
 )
 
 // waitSlot sums the waits counted during one slotTime, the n-th since the epoch.
@@ -92,14 +86,4 @@ func standing(slots *[standingSlots]waitSlot) (send, reply float64) {
 		insert(&b, slots[i].reply)
 	}
 	return float64(a[standingRank-1]) / float64(slotTime), float64(b[standingRank-1]) / float64(slotTime)
-}
-
-// newStandingPolicy returns the policy that looks at the standing queues, as CoDel
-// does for packets and Shenango for the cores of a process.
-func newStandingPolicy(limit int) *thresholdPolicy {
-	return &thresholdPolicy{
-		ladder: ladder{limit: limit, sockets: 1}, trial: newTrial(),
-		queues:    func(s pressureSample) (float64, float64) { return s.standSend, s.standReply },
-		sendLimit: standingSendQueue, replyLimit: standingReplyQueue,
-	}
 }
