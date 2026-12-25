@@ -46,11 +46,8 @@ type RunConfig struct {
 	// CloseAfter, if above 0, calls Close this long into the measured time.
 	CloseAfter time.Duration
 	Close      func() error
-	// BurstPct, if above 0, is the share of the targets that ping for the whole
-	// run; the others ping only in the middle third of the measured time.
-	BurstPct int
-	// BurstPeriod, if above 0, makes that every other period of this length.
-	BurstPeriod time.Duration
+	// Burst makes most targets ping only a part of the measured time.
+	Burst Burst
 	// Grace is how long past the last timeout the runner waits for Pings
 	// before cancelling them; 0 for 10 s.
 	Grace time.Duration
@@ -139,7 +136,7 @@ func Run(ctx context.Context, p Pinger, cfg RunConfig) (Summary, error) {
 	if err := validateSchedule(len(cfg.Targets), cfg.Interval); err != nil {
 		return Summary{}, err
 	}
-	if err := validateBurst(cfg.BurstPct, cfg.BurstPeriod); err != nil {
+	if err := cfg.Burst.validate(); err != nil {
 		return Summary{}, err
 	}
 	if len(cfg.Timeouts) == 0 {
@@ -271,7 +268,7 @@ func Run(ctx context.Context, p Pinger, cfg RunConfig) (Summary, error) {
 				}
 				return true
 			}
-			spans := activeSpans(i, len(cfg.Targets), cfg.BurstPct, cfg.BurstPeriod, cfg.Measure)
+			spans := cfg.Burst.activeSpans(i, len(cfg.Targets), cfg.Measure)
 			if spans == nil {
 				during(start, measEnd)
 				return

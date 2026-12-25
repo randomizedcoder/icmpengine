@@ -14,6 +14,8 @@
 # OVERRIDE="RXQ=1" also looks at the receive queues every 5 ms (rxq.csv);
 # OVERRIDE="LOG=debug" sets the engine's log level, and keeps what its governor
 # logged (governor.log);
+# OVERRIDE="BURST_ON_S=30 BURST_OFF_S=45 CYCLES=10" sets the cycles of row S3, and with
+# them MEASURE_S;
 # OVERRIDE="BUILD=old" uses the engine that BUILD=old ./build.sh built.
 
 source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
@@ -36,6 +38,10 @@ BUILD=""
 [[ -z "$OVERRIDE" ]] || eval "$OVERRIDE"
 # shellcheck disable=SC2153  # both come from the row
 [[ -z "$TIMEOUTS" || "$TIMEOUT_MS" == 0 ]] || die "both TIMEOUT_MS=$TIMEOUT_MS and TIMEOUTS=$TIMEOUTS; empty one"
+if [[ "$SPECIAL" == cycles ]]; then
+  BURST_ON_S="${BURST_ON_S-60}" BURST_OFF_S="${BURST_OFF_S-60}" CYCLES="${CYCLES-3}"
+  MEASURE_S="$(cycles_measure_s "$BURST_ON_S" "$BURST_OFF_S" "$CYCLES")"
+fi
 build_env="$BIN/build${BUILD:+-$BUILD}.env"
 [[ -f "$build_env" ]] || die "no build \"$BUILD\": run BUILD=$BUILD ENGINE_REF=... ./build.sh"
 
@@ -46,6 +52,8 @@ rm -f "$out/done"
   echo "$row_env"
   echo "OVERRIDE=\"$OVERRIDE\""
   [[ -z "$OVERRIDE" ]] || echo "$OVERRIDE" | tr ' ' '\n'
+  [[ "$SPECIAL" != cycles ]] ||
+    printf 'BURST_ON_S=%s\nBURST_OFF_S=%s\nCYCLES=%s\nMEASURE_S=%s\n' "$BURST_ON_S" "$BURST_OFF_S" "$CYCLES" "$MEASURE_S"
   echo "RUN=$RUN"
   echo "PROFILED=$PROFILE"
   echo "WARMUP_S=$WARMUP_S"
@@ -98,6 +106,7 @@ case "$SPECIAL" in
   close) extra+=(-close-after 30s) ;;
   burst) extra+=(-burst-pct 10) ;;
   burst-fast) extra+=(-burst-pct 10 -burst-period 10s) ;;
+  cycles) extra+=(-burst-pct 10 -burst-on "${BURST_ON_S}s" -burst-off "${BURST_OFF_S}s") ;;
   *) die "unknown special $SPECIAL" ;;
 esac
 

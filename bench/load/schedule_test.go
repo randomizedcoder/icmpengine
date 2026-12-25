@@ -105,7 +105,32 @@ func TestActiveSpans(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.description, func(t *testing.T) {
-			got := activeSpans(tt.i, tt.n, tt.pct, tt.period, tt.measure)
+			got := Burst{Pct: tt.pct, Period: tt.period}.activeSpans(tt.i, tt.n, tt.measure)
+			if !slices.Equal(got, tt.expected) || (got == nil) != (tt.expected == nil) {
+				t.Errorf("%+v, expected %+v", got, tt.expected)
+			}
+		})
+	}
+}
+
+func TestCycleSpans(t *testing.T) {
+	const sec = time.Second
+	tests := []struct {
+		description      string
+		i                int // of 100 targets, 10 % all the time
+		on, off, measure time.Duration
+		expected         []span // nil: all the time
+	}{
+		{"positive: 60 s on, 60 s off, 3 times", 50, 60 * sec, 60 * sec, 360 * sec, []span{{0, 60 * sec}, {120 * sec, 180 * sec}, {240 * sec, 300 * sec}}},
+		{"positive: one of the 10 %", 9, 60 * sec, 60 * sec, 360 * sec, nil},
+		{"boundary: the time ends with a burst", 50, 10 * sec, 10 * sec, 30 * sec, []span{{0, 10 * sec}, {20 * sec, 30 * sec}}},
+		{"boundary: the time ends before the next burst", 50, 10 * sec, 10 * sec, 20 * sec, []span{{0, 10 * sec}}},
+		{"corner: 10 s on, 30 s off", 50, 10 * sec, 30 * sec, 80 * sec, []span{{0, 10 * sec}, {40 * sec, 50 * sec}}},
+		{"corner: the last burst is cut at the end", 50, 60 * sec, 60 * sec, 150 * sec, []span{{0, 60 * sec}, {120 * sec, 150 * sec}}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.description, func(t *testing.T) {
+			got := Burst{Pct: 10, On: tt.on, Off: tt.off}.activeSpans(tt.i, 100, tt.measure)
 			if !slices.Equal(got, tt.expected) || (got == nil) != (tt.expected == nil) {
 				t.Errorf("%+v, expected %+v", got, tt.expected)
 			}
@@ -116,22 +141,29 @@ func TestActiveSpans(t *testing.T) {
 func TestValidateBurst(t *testing.T) {
 	tests := []struct {
 		description string
-		pct         int
-		period      time.Duration
+		burst       Burst
 		expected    bool // accepted
 	}{
-		{"positive: 10 %", 10, 0, true},
-		{"positive: 10 %, every other 10 s", 10, 10 * time.Second, true},
-		{"boundary: 0, no burst", 0, 0, true},
-		{"boundary: 100 %", 100, 0, true},
-		{"negative: -1", -1, 0, false},
-		{"negative: 101", 101, 0, false},
-		{"negative: a negative period", 10, -1, false},
-		{"negative: a period without a burst", 0, 10 * time.Second, false},
+		{"positive: 10 %", Burst{Pct: 10}, true},
+		{"positive: 10 %, every other 10 s", Burst{Pct: 10, Period: 10 * time.Second}, true},
+		{"boundary: 0, no burst", Burst{Pct: 0}, true},
+		{"boundary: 100 %", Burst{Pct: 100}, true},
+		{"negative: -1", Burst{Pct: -1}, false},
+		{"negative: 101", Burst{Pct: 101}, false},
+		{"negative: a negative period", Burst{Pct: 10, Period: -1}, false},
+		{"positive: 10 %, on for 60 s and off for 30 s", Burst{Pct: 10, On: time.Minute, Off: 30 * time.Second}, true},
+		{"boundary: on and off for 1 ns", Burst{Pct: 10, On: 1, Off: 1}, true},
+		{"negative: on without off", Burst{Pct: 10, On: time.Minute}, false},
+		{"negative: off without on", Burst{Pct: 10, Off: time.Minute}, false},
+		{"negative: on below 0", Burst{Pct: 10, On: -1, Off: 1}, false},
+		{"negative: off below 0", Burst{Pct: 10, On: 1, Off: -1}, false},
+		{"negative: both, and a period", Burst{Pct: 10, Period: 1, On: 1, Off: 1}, false},
+		{"negative: on and off without a share", Burst{On: 1, Off: 1}, false},
+		{"negative: a period without a burst", Burst{Pct: 0, Period: 10 * time.Second}, false},
 	}
 	for _, tt := range tests {
 		t.Run(tt.description, func(t *testing.T) {
-			if err := validateBurst(tt.pct, tt.period); (err == nil) != tt.expected {
+			if err := tt.burst.validate(); (err == nil) != tt.expected {
 				t.Errorf("%v, expected success %t", err, tt.expected)
 			}
 		})

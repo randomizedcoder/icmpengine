@@ -270,7 +270,7 @@ func TestRun(t *testing.T) {
 		{
 			description: "positive: a burst: 1 of 10 targets all the time, the others for a third of it",
 			pinger:      &fakePinger{rtt: rtt},
-			cfg:         RunConfig{Targets: targets(10, 0), Count: 1, Timeouts: []time.Duration{time.Second}, Interval: 10 * time.Millisecond, BurstPct: 10},
+			cfg:         RunConfig{Targets: targets(10, 0), Count: 1, Timeouts: []time.Duration{time.Second}, Interval: 10 * time.Millisecond, Burst: Burst{Pct: 10}},
 			check: func(t *testing.T, s Summary, _ *fakePinger) {
 				if s.SentPerS < 250 || s.SentPerS > 550 {
 					t.Errorf("%g a second sent; expected about 400 of the 1000 that all targets send", s.SentPerS)
@@ -283,7 +283,7 @@ func TestRun(t *testing.T) {
 		{
 			description: "positive: several bursts: the others ping in every other fifth",
 			pinger:      &fakePinger{rtt: rtt},
-			cfg:         RunConfig{Targets: targets(10, 0), Count: 1, Timeouts: []time.Duration{time.Second}, Interval: 10 * time.Millisecond, BurstPct: 10, BurstPeriod: 60 * time.Millisecond},
+			cfg:         RunConfig{Targets: targets(10, 0), Count: 1, Timeouts: []time.Duration{time.Second}, Interval: 10 * time.Millisecond, Burst: Burst{Pct: 10, Period: 60 * time.Millisecond}},
 			check: func(t *testing.T, s Summary, _ *fakePinger) {
 				if s.SentPerS < 300 || s.SentPerS > 650 {
 					t.Errorf("%g a second sent; expected about 460 of the 1000 that all targets send", s.SentPerS)

@@ -42,17 +42,32 @@ func startOffset(i, n int, interval time.Duration) time.Duration {
 	return time.Duration(int64(interval) * int64(i) / int64(n))
 }
 
-// validateBurst checks the share of targets that ping all the time in a run with
-// a burst, and the length of its bursts; 0 is a run without one, and 0 for one
-// burst.
-func validateBurst(pct int, period time.Duration) error {
+// Burst says when most targets do not ping.
+type Burst struct {
+	// Pct, if above 0, is the share of the targets that ping for the whole run; the
+	// others do so only in the bursts. By default that is one, in the middle third of
+	// the measured time.
+	Pct int
+	// Period, if above 0, makes that every other period of this length, the first being
+	// without a burst.
+	Period time.Duration
+	// On and Off, if above 0, make cycles of a burst and the time without one after it.
+	// The first burst starts with the measured time.
+	On, Off time.Duration
+}
+
+func (b Burst) validate() error {
 	switch {
-	case pct < 0 || pct > 100:
-		return fmt.Errorf("burst: %d %% of the targets all the time, want 0 to 100", pct)
-	case period < 0:
-		return fmt.Errorf("burst: negative period %s", period)
-	case period > 0 && pct == 0:
-		return fmt.Errorf("burst: a period of %s, but no burst", period)
+	case b.Pct < 0 || b.Pct > 100:
+		return fmt.Errorf("burst: %d %% of the targets all the time, want 0 to 100", b.Pct)
+	case b.Period < 0 || b.On < 0 || b.Off < 0:
+		return fmt.Errorf("burst: a negative time: period %s, on %s, off %s", b.Period, b.On, b.Off)
+	case (b.On > 0) != (b.Off > 0):
+		return fmt.Errorf("burst: on %s and off %s, want both or none", b.On, b.Off)
+	case b.On > 0 && b.Period > 0:
+		return fmt.Errorf("burst: a period of %s, or on %s and off %s, not both", b.Period, b.On, b.Off)
+	case (b.Period > 0 || b.On > 0) && b.Pct == 0:
+		return fmt.Errorf("burst: its times are given (period %s, on %s, off %s), but no share of the targets", b.Period, b.On, b.Off)
 	}
 	return nil
 }
@@ -60,20 +75,22 @@ func validateBurst(pct int, period time.Duration) error {
 // span is a part of the measured time, from its start.
 type span struct{ from, to time.Duration }
 
-// activeSpans is when target i of n pings. With a burst, only pct percent of the
-// targets (one at least) ping for the whole run, warm-up included, which is nil.
-// The others do so in the middle third of the measured time, or, with a period, in
-// every other one, the first being without them.
-func activeSpans(i, n, pct int, period, measure time.Duration) []span {
-	if pct == 0 || i < max(1, n*pct/100) {
+// activeSpans is when target i of n pings: nil for the whole run, warm-up included,
+// which is what one target at least does.
+func (b Burst) activeSpans(i, n int, measure time.Duration) []span {
+	if b.Pct == 0 || i < max(1, n*b.Pct/100) {
 		return nil
 	}
-	if period == 0 {
+	first, on, cycle := b.Period, b.Period, 2*b.Period
+	switch {
+	case b.On > 0:
+		first, on, cycle = 0, b.On, b.On+b.Off
+	case b.Period == 0:
 		return []span{{measure / 3, 2 * measure / 3}}
 	}
 	spans := []span{}
-	for from := period; from < measure; from += 2 * period {
-		spans = append(spans, span{from, min(from+period, measure)})
+	for from := first; from < measure; from += cycle {
+		spans = append(spans, span{from, min(from+on, measure)})
 	}
 	return spans
 }

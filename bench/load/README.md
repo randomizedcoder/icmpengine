@@ -75,7 +75,15 @@ A run takes about 80 s: 10 s to warm up, 60 s measured, the rest around it.
 | `BUILD=old ENGINE_REF=origin/main ./build.sh` | the same, kept next to the others as `old`; a variant picks it with `BUILD=old` in `OVERRIDE` |
 | `./bin/ieload matrix` | every row; `-row ID` for one |
 | `./watch-sockets.sh > FILE` | until stopped: the number of ICMP sockets open on hp1, at each change |
+| `./bin/ieload cycles DIR...` | for runs of row S3: a CSV line for each cycle, then the rules of [scale-cycles](../../docs/experiments/scale-cycles.md); exits with 1 if a run breaks one |
 | `./bin/ieload judge -dir results/<date>-auto-sockets` | the rules of the [auto-sockets](../../docs/experiments/auto-sockets.md) experiment, applied |
+
+Scaling up and down in cycles, for 12 minutes or for hours:
+
+```sh
+OVERRIDE="AUTO_SOCKETS=4 BURST_ON_S=30 BURST_OFF_S=45 CYCLES=10" ROWS=S3 RUNS=1 ./pass.sh
+./bin/ieload cycles results/<date>/S3/1
+```
 
 Report on a pass:
 
@@ -109,6 +117,7 @@ In `OVERRIDE`, any value `ieload matrix -row ID` prints, and:
 | `RXQ=1` | look at the receive queues every 5 ms too, into `rxq.csv`; read it with `bbcmp rises` or `bbcmp tries` | off |
 | `LOG=debug` | the engine's log level; its governor's lines go to `governor.log` | `warn` |
 | `SPECIAL=rmem-default` | Linux's default receive buffer, 212,992 bytes, for the run | the row's |
+| `BURST_ON_S=30 BURST_OFF_S=45 CYCLES=10` | row S3: seconds of burst and of light load in a cycle, and how many cycles; sets `MEASURE_S` | 60, 60, 3 |
 | `RECEIVERS=8` | receivers per socket | the row's, 2 |
 | `MIX=` | no netem mix of delay and loss (F1 has one) | the row's |
 

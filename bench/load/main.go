@@ -41,6 +41,8 @@ func main() {
 		err = cmdMatrix(os.Args[2:])
 	case "judge":
 		err = cmdJudge(os.Args[2:])
+	case "cycles":
+		err = cmdCycles(os.Args[2:], os.Stdout, os.Stderr)
 	case "report":
 		err = cmdReport(os.Args[2:])
 	default:
@@ -53,7 +55,7 @@ func main() {
 }
 
 func usage() {
-	fmt.Fprintln(os.Stderr, "usage: ieload run|matrix|report|judge [flags]")
+	fmt.Fprintln(os.Stderr, "usage: ieload run|matrix|report|judge|cycles [flags]")
 	os.Exit(2)
 }
 
@@ -107,6 +109,8 @@ func cmdRun(ctx context.Context, args []string) error {
 		auto        = fs.Int("auto-sockets", 0, "let the engine choose the sockets per family, up to this many, instead of -sockets")
 		burst       = fs.Int("burst-pct", 0, "only this share of the targets pings all the time, the others in the middle third of the measured time; 0 for all")
 		burstPeriod = fs.Duration("burst-period", 0, "with -burst-pct: the others ping every other period of this length instead")
+		burstOn     = fs.Duration("burst-on", 0, "with -burst-pct and -burst-off: cycles of a burst of this length and a light load instead, from the start of the measured time")
+		burstOff    = fs.Duration("burst-off", 0, "the length of the light load in each cycle")
 		backend     = fs.String("backend", "dary", "expiry backend")
 		listen      = fs.String("listen", "127.0.0.1:9116", "address for /metrics and /debug/pprof (loopback: pprof has no auth); empty for none")
 		mutexFrac   = fs.Int("mutex-fraction", 0, "runtime.SetMutexProfileFraction; 0 for off")
@@ -213,7 +217,8 @@ func cmdRun(ctx context.Context, args []string) error {
 
 	cfg := RunConfig{
 		Targets: targets, Count: *count, Interval: *interval, Timeouts: each, Payload: *payload,
-		Warmup: *warmup, Measure: *measure, Floors: floors, CloseAfter: *closeAt, Close: eng.Close, BurstPct: *burst, BurstPeriod: *burstPeriod,
+		Warmup: *warmup, Measure: *measure, Floors: floors, CloseAfter: *closeAt, Close: eng.Close,
+		Burst: Burst{Pct: *burst, Period: *burstPeriod, On: *burstOn, Off: *burstOff},
 	}
 	sum, runErr := Run(ctx, eng, cfg)
 	if *linger > 0 {

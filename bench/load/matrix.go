@@ -77,6 +77,7 @@ var specials = map[string]string{
 	"close":           "Engine.Close 30 s into the measured time",
 	"burst":           "10 % of the targets all the time, the others in the middle third of the measured time",
 	"burst-fast":      "as burst, but the others are on and off every 10 s",
+	"cycles":          "10 % of the targets all the time, the others for BURST_ON_S of every BURST_ON_S + BURST_OFF_S seconds, CYCLES times",
 }
 
 var backends = map[string]bool{"dary": true, "heap": true, "pairing": true, "btree": true, "radix": true, "wheel": true}
@@ -492,6 +493,11 @@ func Matrix() []Row {
 		"at most 2 changes of the number of sockets for each start and end of a burst"),
 		func(r *Row) {
 			r.Targets, r.IntervalUS, r.Count, r.Special, r.MeasureS = 10000, 40000, 12, "burst-fast", 90
+		}))
+	add(with(base("S3", "as S1, in cycles of a burst and the light load: BURST_ON_S, BURST_OFF_S, CYCLES (60 s, 60 s, 3)",
+		"sockets grow and shrink in each cycle; `ieload cycles` has the rules"),
+		func(r *Row) {
+			r.Targets, r.IntervalUS, r.Count, r.Special, r.MeasureS = 10000, 40000, 12, "cycles", 360
 		}))
 
 	// H: tens of thousands of requests in flight, with replies out of order.

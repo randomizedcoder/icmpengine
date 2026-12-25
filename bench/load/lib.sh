@@ -58,6 +58,16 @@ check_policy() {
   grep -q "case .*\"$2\"" "$1/policy.go" || die "this engine has no policy \"$2\""
 }
 
+# cycles_measure_s ON OFF CYCLES: the measured time of that many cycles of a burst
+# and the light load after it, in seconds.
+cycles_measure_s() {
+  local n
+  for n in "${1-}" "${2-}" "${3-}"; do
+    [[ "$n" =~ ^[1-9][0-9]{0,5}$ ]] || die "BURST_ON_S=${1-} BURST_OFF_S=${2-} CYCLES=${3-}: want whole numbers above 0"
+  done
+  echo $(( ($1 + $2) * $3 ))
+}
+
 # Packets a netem queue holds: far more than are ever in one, so that it never
 # drops at the tail. netemLimit in matrix.go is the same number.
 NETEM_LIMIT="${NETEM_LIMIT:-100000}"
