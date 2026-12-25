@@ -128,7 +128,9 @@ In `OVERRIDE`, any value `ieload matrix -row ID` prints, and:
 - The delays are upper bounds of buckets that double, so 512 means 256–512 µs.
 - Only valid runs count. `runs (valid)` shows them, and `reason` in the CSV says
   why one is not: the responders or the measuring were the limit, not the
-  engine. Repeat it.
+  engine. Repeat it: move the run's directory elsewhere, as a run that is `done`
+  is skipped, and start the same command again. `experiment` counts such a run as ok,
+  so look at the summaries, or at what `ieload judge` leaves out.
 - A netem queue holds 100,000 packets (`NETEM_LIMIT`). A run in which one gets to
   90 % of that, or drops a reply that the row did not ask it to, is not valid.
 - netem times its delays by the responder's system clock, which PTP sets over the

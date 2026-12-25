@@ -16,7 +16,7 @@ results; [engine-load.md](../engine-load.md) describes the test bed, the rows
 | [Latency and jitter](latency-jitter.md) | 2026-12-24 | `dary` stays the default; `btree` costs 7 % more, `wheel` is unfit for load. Shards double the ceiling with deep trees, to 288k a second. One socket loses replies |
 | [One tracker entry per Ping](one-pending.md) | 2026-12-24 | 2–5 % less CPU per packet, ceiling up 5 %. Looking replies up by socket makes no difference under load |
 | [Adaptive sockets, the calibration](auto-sockets-calibration.md) | 2026-12-24 | One run a row. No threshold changed. The mean queue has no value that is right for both 100 targets and a light load in bunches |
-| [Adaptive sockets](auto-sockets.md) | not run yet | |
+| [Adaptive sockets](auto-sockets.md) | 2026-12-24 | The standing queue wins and becomes the default, up to 4 sockets: within 4 % of the best fixed number in 7 of 8 rows, 18 % below it in A5-c1 |
 
 ## Adding one
 
