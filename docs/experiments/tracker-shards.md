@@ -94,9 +94,9 @@ first table comes from it.
 
 - **Shards work.** With 4 sockets A1-1k sends 94 % more, where 10 % was asked, and
   the wait for the lock falls by 84 %, where half was asked.
-- **The cap of 40 % was wrong.** It took the cost of a packet as fixed, but a packet
-  also gets 13 % cheaper without the fight for the lock, and `cheap` used only 3.7 of
-  the 8 CPUs here, not 71 %.
+- **The cap of 40 % was wrong.** It took the cost of a packet as fixed, and that fell by
+  13 %. The rest of the gain is more CPU put to use: the engine's own CPU time rose from
+  3.7 to 6.3 cores.
 - **One socket pays nothing.** The rate and the CPU per packet stay within 1 %, except
   in A5-c1, which is better by 3 %, about as much as its runs differ.
 - No row is more than 2 % worse in rate or CPU per packet. The RTT is not free: with 4
