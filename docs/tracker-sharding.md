@@ -1,6 +1,7 @@
 # Sharding the tracker
 
-**Status (2026-12-24): plan, nothing built.** Candidate 12 in
+**Status (2026-12-24): steps 0 to 3 are built and step 4 is ready to run.
+Whether the shards stay depends on step 4.** Candidate 12 in
 [engine-load.md](./engine-load.md#optimisation-candidates), and what
 [several sockets per family](./experiments/sockets.md) led to.
 
@@ -81,7 +82,7 @@ the table says so. They help with one socket too, which is what most users run.
 | a | **Look up once.** `tryPush(p) bool` replaces `freeSeq`'s `get` followed by `push`. `removeEntry(p)` replaces `get` followed by `remove` by key: the entry already knows its place in the queue. All six backends get both | 5.5 s of the 8.6 s under the lock is tracker calls | SendRegister, HandleBatch, Tracker |
 | b | **Prepare the entry before the lock.** `time.Now()` and filling in `pending[i]` need no lock: the entry belongs to the Ping until it is pushed. The nonce stays under it, since its generator is shared | 0.9 s under the lock | SendRegister, TrackerContention |
 | c | **Compute the result after the lock.** Once an entry is removed nobody else resolves it, so the RTT, the delays and the `pingSuccess` can wait until after the unlock | about 0.8 s under the lock | HandleBatch |
-| d | **One result channel per Ping.** `success` and `failed` become one channel of `count + 1`; `context.AfterFunc` puts the cancellation in it too. A plain receive replaces a `select` over three | `selectgo` is 11 % of all CPU in that profile, though more than half of that may be the block profiler's own cost. The two channels are 28 % of a Ping's bytes | PingShort, EngineFleet |
+| d | **One result channel per Ping.** `success` and `failed` become one channel of 3, whatever the count; `context.AfterFunc` puts the cancellation in it too. A plain receive replaces a `select` over three | `selectgo` is 11 % of all CPU in that profile, though more than half of that may be the block profiler's own cost. The two channels are 28 % of a Ping's bytes | PingShort, EngineFleet |
 | e | **`started` as an `atomic.Bool`** | every Ping takes the lock once just to read it | PingShort |
 
 Results, on hp1 with `bench/load/microbench.sh` (10 runs of each, 8 threads):
@@ -89,6 +90,11 @@ Results, on hp1 with `bench/load/microbench.sh` (10 runs of each, 8 threads):
 | # | kept | default backend (`dary`) | other backends | got worse |
 |---|---|---|---|---|
 | a | yes | SendRegister -27 %, HandleReply -10 %, HandleBatch -3 to -5 %, PingShort -2 % (sequential) and -8 % (parallel), ExpirerWake -12 to -14 %, Tracker (N=1000) -8 to -13 % | SendRegister -6 to -26 %, Tracker -11 to +1 % | Tracker/uniform/radix by 1.3 %. Two equal builds differed by up to 3 %, so this counts as noise |
+| b | **no** | PingShort parallel -5 % | | TrackerContention +13 % at 4 threads and +26 % at 8; SendRegister about +3 % on five of the six |
+| c | **no** | HandleBatch -6 to -9 %, HandleReply -1 to -2 %, ExpirerWake -4 to -5 % | | TrackerContention +9 % at 4 threads and +10 % at 8 |
+| d | yes, see below | PingShort -16 % (sequential) and -13 % (parallel), HandleBatch -6 to -7 %, EngineFleet with 1,000 targets -12 %, a quarter fewer bytes a Ping | | EngineFleet with 100 targets +7 %; TrackerContention +4 % at 4 threads, none at 1 or 8; SendRegister/wheel +4 % |
+| e | not by itself | PingShort parallel -2 % | | TrackerContention +4 % at 8 threads. The shards need it, so it is part of step 3 |
+| f | yes | `socketIndex` 43 ns → 12 ns (IPv4), 21 ns (IPv6). Not in the plan: found when the shards made it run for every reply | | |
 
 The SendRegister, HandleReply and Tracker benchmarks also time the entry's
 removal or its push, as their setup. In (a) that setup uses the new calls too,
@@ -101,12 +107,53 @@ Looked at and left out:
 - **`replyMatches` outside the lock:** a reply that does not match must leave
   the entry in place, so the check and the removal have to be one step.
 
-**One change in meaning (b):** `WriteDelays` and the timeout will count from
-just before the wait for the lock instead of just after it. That is what a
-caller experiences, but it makes write delays before and after this change not
-quite comparable. The experiment's document has to say so.
+**Why (d) stayed although a benchmark got worse.** This bends the rule above, so
+here is the reason. EngineFleet with 100 targets mostly waits for timers of 50
+to 720 µs, with the CPU idle. The test, fixed before looking, was its CPU time
+for a fixed number of rounds: it fell by 10 % (6.15 s to 5.56 s; 10 runs each),
+and by 15 % with 1,000 targets. So the Pings do less work and the timers fire
+later. The rows for A1-1 and A1-100 in step 4 will show whether real Pings
+notice. A first version, with a pointer to the ICMP error in the channel, cost
+6 to 8 % more in TrackerContention; the error now stays in the request's entry.
+
+**Why (b) and (c) failed.** Both move work out of the lock, and both made it
+slower when several threads want it, which is the case they were for. The
+benchmark is steady enough to say so: the same build against itself differs by
+less than 1 %. The likely reason, not proven, is that a thread that is back
+sooner finds the lock taken more often. So less work under the lock is not a
+gain in itself; (a) helped because it removed work altogether. With (b) gone,
+write delays and timeouts still count from just after the wait for the lock, and
+stay comparable with earlier results.
+
+Each comparison's `benchstat.txt` is in `bench/load/results/microbench/`,
+`2026-12-24-OLD-NEW` with `-contention` and `-fleet` for those benchmarks. The
+commits in most of the names were rebuilt later and are gone; what they were:
+
+| folder | compares |
+|---|---|
+| `cf8abdd-cf8abdd` | a build with itself: the noise |
+| `cf8abdd-5c71ff7` | (a) with (b) |
+| `cf8abdd-0bb42f6` | (a) with (c) |
+| `0bb42f6-ca6a0a0` | (c) with (d), the first version |
+| `cf8abdd-e55a585` | (a) with (d), as kept |
+| `e55a585-0ce7a9c` | (d) with (e) |
+| `0ce7a9c-b6bf6e9` | (e) with the shards, with the old address hash |
+| `f8f67d8-a8dc8f9` | step 2 as kept with the shards as kept |
 
 ## Step 3: shards
+
+**What they cost and gain in the benchmarks** (`f8f67d8` to `a8dc8f9`, on hp1).
+TrackerContention, time per operation:
+
+| sockets | 1 thread | 4 threads | 8 threads |
+|---|---|---|---|
+| 1 | +2.4 % | +11.8 % | +14.5 % |
+| 4 | +1.5 % | -75.9 % | -67.8 % |
+| 8 | +1.0 % | -77.4 % | -85.4 % |
+
+HandleBatch with one socket is 4 to 5 % slower and HandleReply 2 to 3 %. One
+socket is the default, so the shards make the engine slower for a user who
+changes nothing. They have to earn that in step 4, with real traffic, to stay.
 
 ```go
 // trackerShard holds the outstanding requests of the targets that hash to it.
@@ -273,9 +320,10 @@ within 10 s and no goroutine left.
 - `sleepUntil` set after the unlock.
 - `handleBatch` that uses the receiver's shard instead of the address's.
 - `handleBatch` that does not change lock between shards.
-- `Close` that skips the pass over the shard locks. This one may show up only
-  sometimes, even with `-count=20`; if so, the plan for it is a `synctest` row
-  that holds a Ping between its check and its registration.
+- `Close` that skips the pass over the shard locks. The race rows do not catch
+  this one, so `TestCloseWaitsForRegisteringPing` holds a Ping between its check
+  and its registration. It runs in real time: under `synctest` time stands still
+  while a goroutine waits for a mutex.
 - An expirer that clears `expirerRun` after the unlock.
 - `removeEntry` that does not check whose entry it is.
 
@@ -293,7 +341,8 @@ credited with each other's gains:
 | after step 3 | 1, 2, 4 and 8 sockets | the same | 3 |
 | after step 3 | 1, 2, 4 and 8 sockets, profiled | A1-1k | 1 |
 
-That is 148 runs of about 78 s: a little over 3 hours on the hosts. A1-1 is
+One profiled run of step 2 with 4 sockets gives the wait for the lock to compare
+with. That is 149 runs of about 78 s: a little over 3 hours on the hosts. A1-1 is
 there to show what an idle engine pays, which the sockets experiment did not
 measure, and A5-c1 for the cost of short Pings.
 

@@ -1,0 +1,76 @@
+goos: linux
+goarch: amd64
+pkg: github.com/randomizedcoder/icmpengine
+cpu: AMD Ryzen 5 PRO 2400G with Radeon Vega Graphics
+                                     │   old.txt   │              new.txt               │
+                                     │   sec/op    │   sec/op     vs base               │
+SendRegister/heap-8                    258.9n ± 1%   257.8n ± 1%       ~ (p=0.224 n=10)
+SendRegister/btree-8                   321.1n ± 2%   319.0n ± 1%       ~ (p=0.197 n=10)
+SendRegister/dary-8                    245.1n ± 1%   244.8n ± 1%       ~ (p=0.956 n=10)
+SendRegister/radix-8                   867.8n ± 1%   877.2n ± 1%  +1.09% (p=0.035 n=10)
+SendRegister/pairing-8                 276.6n ± 1%   275.1n ± 1%       ~ (p=0.698 n=10)
+SendRegister/wheel-8                   285.4n ± 1%   285.9n ± 1%       ~ (p=0.305 n=10)
+HandleReply/payload=0-8                355.2n ± 1%   349.0n ± 0%  -1.73% (p=0.000 n=10)
+HandleReply/payload=56-8               357.3n ± 1%   351.6n ± 1%  -1.57% (p=0.000 n=10)
+HandleReply/payload=192-8              361.4n ± 1%   356.9n ± 2%  -1.23% (p=0.014 n=10)
+HandleBatch/sockets=one/batch=1-8      465.1n ± 2%   432.3n ± 2%  -7.05% (p=0.000 n=10)
+HandleBatch/sockets=one/batch=8-8      434.1n ± 2%   403.8n ± 2%  -6.98% (p=0.000 n=10)
+HandleBatch/sockets=one/batch=32-8     426.8n ± 2%   401.1n ± 2%  -6.02% (p=0.000 n=10)
+HandleBatch/sockets=mixed/batch=1-8    470.0n ± 3%   429.0n ± 2%  -8.72% (p=0.000 n=10)
+HandleBatch/sockets=mixed/batch=8-8    434.9n ± 2%   403.8n ± 2%  -7.14% (p=0.000 n=10)
+HandleBatch/sockets=mixed/batch=32-8   430.9n ± 2%   401.3n ± 2%  -6.86% (p=0.000 n=10)
+PingShort/sequential-8                 4.776µ ± 1%   4.762µ ± 1%       ~ (p=0.342 n=10)
+PingShort/parallel-8                   3.346µ ± 0%   3.352µ ± 1%       ~ (p=0.956 n=10)
+ExpirerWake/sooner=false-8             547.5n ± 1%   519.6n ± 3%  -5.10% (p=0.000 n=10)
+ExpirerWake/sooner=true-8              608.1n ± 0%   582.9n ± 1%  -4.15% (p=0.000 n=10)
+geomean                                508.1n        492.5n       -3.06%
+
+                                     │    old.txt     │                new.txt                │
+                                     │      B/op      │     B/op      vs base                 │
+SendRegister/heap-8                      0.000 ± 0%       0.000 ± 0%       ~ (p=1.000 n=10) ¹
+SendRegister/btree-8                     0.000 ± 0%       0.000 ± 0%       ~ (p=1.000 n=10) ¹
+SendRegister/dary-8                      0.000 ± 0%       0.000 ± 0%       ~ (p=1.000 n=10) ¹
+SendRegister/radix-8                     0.000 ± 0%       0.000 ± 0%       ~ (p=1.000 n=10) ¹
+SendRegister/pairing-8                   0.000 ± 0%       0.000 ± 0%       ~ (p=1.000 n=10) ¹
+SendRegister/wheel-8                     0.000 ± 0%       0.000 ± 0%       ~ (p=1.000 n=10) ¹
+HandleReply/payload=0-8                  0.000 ± 0%       0.000 ± 0%       ~ (p=1.000 n=10) ¹
+HandleReply/payload=56-8                 0.000 ± 0%       0.000 ± 0%       ~ (p=1.000 n=10) ¹
+HandleReply/payload=192-8                0.000 ± 0%       0.000 ± 0%       ~ (p=1.000 n=10) ¹
+HandleBatch/sockets=one/batch=1-8        0.000 ± 0%       0.000 ± 0%       ~ (p=1.000 n=10) ¹
+HandleBatch/sockets=one/batch=8-8        0.000 ± 0%       0.000 ± 0%       ~ (p=1.000 n=10) ¹
+HandleBatch/sockets=one/batch=32-8       0.000 ± 0%       0.000 ± 0%       ~ (p=1.000 n=10) ¹
+HandleBatch/sockets=mixed/batch=1-8      0.000 ± 0%       0.000 ± 0%       ~ (p=1.000 n=10) ¹
+HandleBatch/sockets=mixed/batch=8-8      0.000 ± 0%       0.000 ± 0%       ~ (p=1.000 n=10) ¹
+HandleBatch/sockets=mixed/batch=32-8     0.000 ± 0%       0.000 ± 0%       ~ (p=1.000 n=10) ¹
+PingShort/sequential-8                 1.188Ki ± 0%     1.188Ki ± 0%       ~ (p=1.000 n=10) ¹
+PingShort/parallel-8                   1.180Ki ± 0%     1.180Ki ± 0%       ~ (p=1.000 n=10)
+ExpirerWake/sooner=false-8               0.000 ± 0%       0.000 ± 0%       ~ (p=1.000 n=10) ¹
+ExpirerWake/sooner=true-8                0.000 ± 0%       0.000 ± 0%       ~ (p=1.000 n=10) ¹
+geomean                                             ²                 +0.00%                ²
+¹ all samples are equal
+² summaries must be >0 to compute geomean
+
+                                     │   old.txt    │               new.txt               │
+                                     │  allocs/op   │ allocs/op   vs base                 │
+SendRegister/heap-8                    0.000 ± 0%     0.000 ± 0%       ~ (p=1.000 n=10) ¹
+SendRegister/btree-8                   0.000 ± 0%     0.000 ± 0%       ~ (p=1.000 n=10) ¹
+SendRegister/dary-8                    0.000 ± 0%     0.000 ± 0%       ~ (p=1.000 n=10) ¹
+SendRegister/radix-8                   0.000 ± 0%     0.000 ± 0%       ~ (p=1.000 n=10) ¹
+SendRegister/pairing-8                 0.000 ± 0%     0.000 ± 0%       ~ (p=1.000 n=10) ¹
+SendRegister/wheel-8                   0.000 ± 0%     0.000 ± 0%       ~ (p=1.000 n=10) ¹
+HandleReply/payload=0-8                0.000 ± 0%     0.000 ± 0%       ~ (p=1.000 n=10) ¹
+HandleReply/payload=56-8               0.000 ± 0%     0.000 ± 0%       ~ (p=1.000 n=10) ¹
+HandleReply/payload=192-8              0.000 ± 0%     0.000 ± 0%       ~ (p=1.000 n=10) ¹
+HandleBatch/sockets=one/batch=1-8      0.000 ± 0%     0.000 ± 0%       ~ (p=1.000 n=10) ¹
+HandleBatch/sockets=one/batch=8-8      0.000 ± 0%     0.000 ± 0%       ~ (p=1.000 n=10) ¹
+HandleBatch/sockets=one/batch=32-8     0.000 ± 0%     0.000 ± 0%       ~ (p=1.000 n=10) ¹
+HandleBatch/sockets=mixed/batch=1-8    0.000 ± 0%     0.000 ± 0%       ~ (p=1.000 n=10) ¹
+HandleBatch/sockets=mixed/batch=8-8    0.000 ± 0%     0.000 ± 0%       ~ (p=1.000 n=10) ¹
+HandleBatch/sockets=mixed/batch=32-8   0.000 ± 0%     0.000 ± 0%       ~ (p=1.000 n=10) ¹
+PingShort/sequential-8                 17.00 ± 0%     17.00 ± 0%       ~ (p=1.000 n=10) ¹
+PingShort/parallel-8                   16.00 ± 0%     16.00 ± 0%       ~ (p=1.000 n=10) ¹
+ExpirerWake/sooner=false-8             0.000 ± 0%     0.000 ± 0%       ~ (p=1.000 n=10) ¹
+ExpirerWake/sooner=true-8              0.000 ± 0%     0.000 ± 0%       ~ (p=1.000 n=10) ¹
+geomean                                           ²               +0.00%                ²
+¹ all samples are equal
+² summaries must be >0 to compute geomean
