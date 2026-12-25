@@ -21,7 +21,7 @@ results; [engine-load.md](../engine-load.md) describes the test bed, the rows
 | [Fewer sockets without losing replies, the calibration](shrink-loss-calibration.md) | 2026-12-25 | The receive buffer takes at least 60 ms from a quarter full to the first drop, so an engine that looks every 10 ms can go back in time. 2 sockets can overflow in H0 as well |
 | [Fewer sockets without losing replies](shrink-loss.md) | 2026-12-25 | A try of fewer sockets lost replies in 11 of 12 cases, and now in none of 6, at no cost that shows. 2 sockets can still overflow without a try |
 | [Growing before a receive buffer overflows, the calibration](grow-by-fill-calibration.md) | 2026-12-25 | 4 sockets hold the pulses that overflow 2 in H0: no drop, 42 % full at most. A light load in bunches stays below the limit |
-| [Growing before a receive buffer overflows](grow-by-fill.md) | 2026-12-25 | Not run yet |
+| [Growing before a receive buffer overflows](grow-by-fill.md) | 2026-12-25 | Pulses no longer overflow the sockets in H0: drops in 5 of 6 runs before, in none of 6 now. Two rules failed: 2 sockets stay after a burst, since fixed, and H2-40 costs 2.8 % more CPU |
 | [Scaling up and down, in cycles](scale-cycles.md) | 2026-12-25 | Not run yet |
 | [Scaling up and down for 4 hours](scale-cycles-soak.md) | 2026-12-25 | Not run yet |
 

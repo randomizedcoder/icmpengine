@@ -83,7 +83,8 @@ reply ([experiment](experiments/shrink-loss.md)).
 The 1 MiB is for small buffers. Linux's default of 212,992 bytes holds about 90 replies: a
 quarter of it is a normal bunch, and the rest can fill in about 1 ms, so no look comes in
 time. There only a drop says that the sockets are too few, and some replies are lost before
-the engine grows ([calibration](experiments/grow-by-fill-calibration.md)). To go back to
+the engine grows ([calibration](experiments/grow-by-fill-calibration.md),
+[experiment](experiments/grow-by-fill.md)). To go back to
 sockets that are open costs nothing, so a quarter is enough for that.
 
 This needs Linux 4.12. Elsewhere the fill is not known and counts as empty: a try that is

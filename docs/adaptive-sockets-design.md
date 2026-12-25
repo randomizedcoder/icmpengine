@@ -226,7 +226,10 @@ An earlier version of this page advised to cut a trial short at the first droppe
 That is too late: the buffer goes from empty to full within a second, and the first drop is
 already an overflow. So the engine goes back when a buffer is a quarter full.
 
-**Next, if it is worth it:** grow also when a receive buffer fills, as 2 sockets sometimes
-overflow in H0 in pulses that the standing queue does not see; and let the standing queue
-decide when to grow, with one climbing step after it, which concerns 1. Neither has been
-tried. Each needs a plan and runs of its own.
+2 sockets could also overflow in H0 without a trial, in pulses that the standing queue does
+not see. Since `0d581f9` the engine also grows when a receive buffer fills: none of 6 runs
+lost a reply, where 5 of 6 had, and S1 has 4 sockets after 0.6 s, which concerns 2:
+[results](experiments/grow-by-fill.md).
+
+**Next, if it is worth it:** let the standing queue decide when to grow, with one climbing
+step after it, which concerns 1. It has not been tried, and needs a plan and runs of its own.

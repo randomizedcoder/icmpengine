@@ -66,3 +66,55 @@ small buffer, there by the drops.
 
 The rule most at risk is that for H0: a pulse can still overflow 2 sockets if the
 engine sees it too late, and nothing prevents one from doing so before 2 have become 4.
+
+## Results
+
+2026-12-25, 55 valid runs, none repeated, in `bench/load/results/2026-12-25-grow-by-fill`.
+hp1 has kernel 7.2.6; Go 1.27.5; harness `452cc87`.
+
+| row | rule | result | holds |
+|---|---|---|---|
+| H0, `base` | drops in at least 2 of 6 runs | in 5 of 6, 2,475 to 12,034 replies | yes |
+| H0, `grow` | no drop, 4 sockets at the end | none in any of 6, 4 in each | yes |
+| H0 | CPU at most 2 % above | 23.73 to 23.11 µs, -2.6 % | yes |
+| F1 | the same | 20.15 to 20.11 µs, -0.2 % | yes |
+| H2-40 | the same | 27.74 to 28.51 µs, +2.8 % | **no** |
+| A1-1k | rate at most 2 % below | 563,989 to 562,056 a second, -0.3 % | yes |
+| A1-1 | the same | 22,135 to 22,140 a second | yes |
+| S1 | 1 socket at the end, at most 6 changes | **2 at the end in each of 3 runs**, 3 changes | **no** |
+| S2 | at most 18 changes | 2 | yes |
+| F1, small buffer | success not below | 87.494 to 87.494 % | yes |
+| | CPU at most 5 % above | 19.91 to 19.77 µs, -0.7 % | yes |
+
+- **S1 does not come down.** `base` went from 4 to 2 sockets 10 s after the burst and to 1
+  after 20 s. `grow` went to 2 after 10 s and stayed there. A growth is undone when the rate
+  falls below half of what it was at that growth. This one comes 0.1 s into the burst, before
+  a sample has seen it, and records the rate of the light load. Then only the trial after 30 s
+  of calm is left, and the run ends before it.
+- **On the way up it gains.** In S1 it has 2 sockets 0.1 s into the burst, not 0.6 s, and 4
+  after 0.5 to 0.6 s, not 3.6 to 10.4 s. Success rises from 99.90–99.94 % to 99.9998 % or
+  more, and in S2 from 99.94 to 100 %.
+- **H2-40 costs more,** as it now runs on 4 sockets from the start, where `base` stays at 2 in
+  2 of 3 runs. The runs do not overlap: 27.74 to 27.92 µs against 28.46 to 28.74. More
+  sockets also cost CPU at 50,000 a second when their number is fixed. One of the `base` runs
+  dropped 2,845 replies, and none of `grow` did.
+- **H0 with 4 sockets** had its fullest buffer at 41 to 71 %; with 2 it was full in 5 of 6 runs
+  and at 97 % in the other. `grow` tried 2 sockets 5 times, in 4 of the 6 runs, and went back
+  after 60 ms to 1.8 s, at 28 to 36 %, without a drop. The median RTT rose from 37 to 41 µs, as
+  expected.
+- **The engine sees what the kernel does.** When it went back in `grow-log`, it read 27.12 %
+  and 7,110,144 bytes; `rxq.csv` has 7,103,232 at that time.
+- **The small buffer** grows by its drops to 4 sockets, as expected, 14 to 25 s into the
+  measured time. Replies are still lost, 99 to 304 in a run, against 158 to 846.
+
+## Conclusion
+
+Pulses no longer overflow the sockets in H0, and bursts lose almost nothing. The change stays,
+but two rules failed:
+
+- **After a burst it keeps 2 sockets for too long.** That is a fault, fixed in `91109d7`:
+  such a growth takes its rate from the first whole sample after it.
+  [scale-cycles](scale-cycles.md) tests it.
+- **H2-40 costs 2.8 % more CPU per packet,** above the limit of 2 %. That is the price of 4
+  sockets where 2 nearly suffice, and the loss that 2 can have there is gone. Nothing was
+  changed for it.
