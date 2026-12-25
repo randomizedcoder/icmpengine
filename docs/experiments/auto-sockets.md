@@ -61,7 +61,15 @@ It makes the builds itself. The variants are in
 beyond 4.
 
 **Calibration.** Before it, every policy runs once on A1-100, A1-1k, F1, H0 and S1.
-These 15 runs are not results. If a threshold is off, it is changed once, and the old
+These 15 runs are not results. After the builds are made, for `queue`, and likewise
+for the others:
+
+```sh
+OUT_ROOT=/tmp/calibrate/queue OVERRIDE="BUILD=queue AUTO_SOCKETS=4" \
+  ROWS="A1-100 A1-1k F1 H0 S1" RUNS=1 nix run .#load -- pass
+```
+
+If a threshold is off, it is changed once, and the old
 and new values are noted here. After that nothing changes; if something has to, all
 runs of that policy are repeated.
 
