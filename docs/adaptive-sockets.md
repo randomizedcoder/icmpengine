@@ -3,6 +3,9 @@
 `WithAutoSockets(max)` lets the engine choose how many sockets per address family
 it sends from. `WithSockets(n)` keeps its meaning: exactly n.
 
+[adaptive-sockets-design.md](adaptive-sockets-design.md) compares this with other
+approaches, and their history.
+
 ## Why
 
 One socket is the limit of a busy engine: 140k packets a second with delayed

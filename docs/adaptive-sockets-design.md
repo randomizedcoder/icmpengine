@@ -1,0 +1,178 @@
+# Adaptive sockets: approaches, history and choice
+
+How should the engine choose its number of sockets? This document compares seven
+approaches, picks three to implement, and says how an experiment on the lab hosts
+chooses between them. [adaptive-sockets.md](adaptive-sockets.md) describes what is
+implemented now.
+
+## Problem
+
+- One ICMP socket is the limit of a busy engine: with delayed replies, one tracker
+  shard and socket handled 144k packets a second, and four 288k
+  ([latency-jitter](experiments/latency-jitter.md)).
+- A quiet engine pays for sockets it does not need: 2.6 % more CPU per packet with 2,
+  7 % with 4, 12 % with 8, at 50k a second ([sockets](experiments/sockets.md)).
+
+So every fixed number is wrong for some load. Two mistakes are possible, and they
+cost differently. Too few sockets loses throughput and, when the receive buffer
+overflows, replies: a target that is up looks down. Too many costs a few percent of
+CPU. **When in doubt, have too many, but not for long.**
+
+The first version showed how it can go wrong. A load of 25k packets a second, which
+one socket handles easily, sends in bunches. By chance two samples saw long queues,
+and the engine grew to 2 sockets and stayed there.
+
+## Requirements
+
+1. Within 5 % of the best fixed number, in rate when busy and in CPU when quiet.
+2. Grow within 2 s of a burst; give the sockets back after it.
+3. No flapping: a change can alter a target's ICMP identifier, and so its path
+   through routers that balance load by it.
+4. No cost per packet that shows: no allocation, no additional clock read, no
+   additional lock.
+5. Nothing for the user to tune. One option, the maximum.
+6. No harm if it is wrong: never lose a reply because the number changed.
+
+## What can be measured
+
+| signal | where | cost per packet | what it does not tell |
+|---|---|---|---|
+| packets to send, waiting | start of the turn in `Ping` to the end of the write | none new: both times are read for the RTT | whether the wait is for a lock another socket would relieve |
+| replies to read, waiting | the kernel's receive timestamp to the read | none new | nothing without kernel timestamps |
+| packets sent, replies read | a counter under the shard's lock | none new | whether more was wanted |
+| active addresses | the shard's map | none | their rate |
+| time a socket is busy | around each system call | two clock reads | |
+| RTT | known | none | whether the network or the host was slow |
+
+By [Little's law](https://econpapers.repec.org/RePEc:inm:oropre:v:9:y:1961:i:3:p:383-387)
+(1961), the mean number waiting is the arrival rate times the mean wait. So the sum of
+all waits in an interval, divided by the interval, is the mean queue length, and the
+queue itself never has to be counted.
+
+## History
+
+Choosing a number of workers from the load is an old problem. The answers differ
+mostly in the signal they trust.
+
+**Queue length.** [SEDA](https://www.cs.princeton.edu/courses/archive/fall04/cos518/papers/seda.pdf)
+(2001) built servers from stages, each with a queue and a pool of threads. A controller
+samples the queue and adds a thread when it is longer than a threshold, up to a
+maximum; threads that stay idle are removed. In the paper's example it samples every
+2 s, with a threshold of 100 entries, at most 20 threads, and removal after 5 s idle.
+Our first version is this design.
+
+**Standing queue.** [CoDel](https://www.rfc-editor.org/rfc/rfc8289.txt) (RFC 8289,
+2018) separates two kinds of queue. One absorbs a burst and then drains, which is what
+a buffer is for. The other never drains, and only adds delay. The *minimum* over an
+interval tells them apart, where a mean does not. It measures the time in the queue,
+which does not depend on the speed of the link.
+
+[Shenango](https://www.usenix.org/system/files/nsdi19-ousterhout.pdf) (2019) applies it
+to CPU cores. Every 5 µs it looks for items that were already queued at the last look,
+and if it finds one the application gets one more core. The authors found that "the
+duration of queuing is a more robust signal than the length of a queue, because using
+queue length requires carefully tuning a threshold parameter".
+[Caladan](https://pdos.csail.mit.edu/papers/caladan:osdi20.pdf) (2020) also uses
+queueing delay, next to signals of interference.
+[McClure et al.](https://www.usenix.org/conference/nsdi22/presentation/mcclure) (2022)
+compared such policies for small tasks. A fixed allocation was often better than a
+changing one, and policies that give a core back only when it finds no work were slow
+to do so. For us: change rarely, and make shrinking an active rule.
+
+**Hill climbing.** Try another number and keep it if throughput improves. The .NET 4
+[thread pool](https://learn.microsoft.com/en-us/archive/msdn-magazine/2010/september/concurrency-throttling-concurrency-in-the-clr-4-0-threadpool)
+does this, described in a
+[paper of 2009](https://research.google/pubs/applying-control-theory-in-the-real-world-experience-with-building-a-controller-for-the-net-thread-pool/).
+Its main trouble was noise. It varies the number of threads as a wave and looks for the
+same wave in the throughput. The article names two drawbacks: it is always off by at
+least one thread, and it adapts slowly.
+[Net DIM](https://docs.kernel.org/networking/net_dim.html) in Linux tunes interrupt
+moderation in the same way. It counts only differences above a percentage, and waits
+longer after steps that brought nothing.
+
+**Utilisation.** Linux's `schedutil` sets the frequency to
+[1.25 × utilisation × maximum](https://docs.kernel.org/admin-guide/pm/cpufreq.html).
+Kubernetes' [autoscaler](https://kubernetes.io/docs/tasks/run-application/horizontal-pod-autoscale/)
+scales the replicas by the ratio of the metric to its target, ignores a difference of
+less than 10 %, and has a stabilisation window against flapping.
+
+**Latency gradient.** [TCP Vegas](https://cs.arizona.edu/sites/default/files/TR94-04.pdf)
+(1994) compares the rate with the one expected from the lowest RTT; the difference is
+its own data queued in the network. Netflix's
+[concurrency-limits](https://github.com/Netflix/concurrency-limits) uses that for the
+number of requests a server accepts.
+
+**One per CPU.** Linux's [XPS](https://docs.kernel.org/networking/scaling.html) maps
+CPUs to transmit queues, so that they do not contend for a queue's lock. The number
+follows from the hardware and not from the load.
+
+## Approaches
+
+| approach | for us | against us |
+|---|---|---|
+| **1. Mean queue length** (SEDA) | implemented; reacts in half a second; no cost | takes a bunch for an overload; absolute thresholds; short queues do not say whether fewer sockets would do |
+| **2. Standing queue** (CoDel, Shenango) | ignores bunches, the fault we saw; its thresholds need less care | a little work per packet; the same blind spot when shrinking |
+| **3. Hill climbing** (.NET, Net DIM) | measures the gain itself, so no queue threshold; shrinks naturally | each try disturbs the load; sees nothing below saturation; misled by noise and by a load that changes |
+| 4. Target utilisation (schedutil, HPA) | simple, proven | two more clock reads per system call; the capacity of a socket must be known, and depends on the host |
+| 5. Latency gradient (Vegas) | no threshold for the rate | the RTT is what our user measures: jitter in the network would open sockets |
+| 6. Number of destinations | trivial; never flaps | rows F1 and H0 have many targets and a low rate: 4 sockets, and 7 % more CPU |
+| 7. A fixed number | predictable | wrong for some load; the baseline to beat |
+
+**Implement 1, 2 and 3.** They are three different signals, all free or nearly so.
+4 and 5 break requirements 4 and 1. For 6, the runs with 4 fixed sockets show the
+cost, so it needs none of its own.
+
+**Expected winner: 2.** The known fault is a bunch taken for an overload, which is
+what a standing queue was invented for. Hill climbing should be weakest: most loads
+of a monitoring tool are far below saturation, where the rate does not depend on the
+number of sockets.
+
+## What they share
+
+One governor calls `next` of a strategy with a sample every 250 ms, or every second
+when idle, and opens or stops using sockets. Independent of the strategy:
+
+- The limit is the option's maximum, or GOMAXPROCS if lower.
+- At least 2 active addresses per socket after growing: an address uses one socket.
+- After a failed open, no growth for a minute.
+- *The trial.* Short queues with 4 sockets do not say whether 2 would do: they may be
+  what the 4 achieved. The only way to know is to try. The first try comes after 30 s;
+  each one that proves wrong doubles the wait, up to 16 minutes.
+
+They differ in this:
+
+| | queue | standing | climb |
+|---|---|---|---|
+| signal | mean queue per socket | queue that remained in all but 2 of 25 slots of 10 ms | replies read per second |
+| grow | above 32 to send or 256 to read, 2 samples | above 8 to send or 64 to read, 2 samples | keep a try that gains 5 % or more |
+| shrink | rate below half for 10 s; trial after calm | the same | keep a try that loses less than 2 % |
+
+A standing threshold is lower than a mean one because a standing queue of any length
+is a fault; a few packets are left for noise. The numbers may be changed once, by the
+calibration runs, before the experiment starts.
+
+## How the experiment decides
+
+Procedure, rows and results: [experiments/auto-sockets.md](experiments/auto-sockets.md).
+The three strategies run against 1, 2 and 4 fixed sockets, 3 times each. The rules are
+fixed before the runs.
+
+**A strategy qualifies** if all of these hold:
+
+- A1-1k, A1-10k, H6: rate within 5 % of the best of 1, 2 and 4 sockets.
+- A1-1, F1, H0: at most 5 % more CPU per packet than the cheapest of 1, 2 and 4.
+- S1 (one burst): grows within 2 s of it, shrinks after it, at most 6 changes.
+- S2 (a burst every 20 s): at most 18 changes, 2 for each edge, and success no lower
+  than with 1 socket.
+- No row has a lower success rate than with 1 socket.
+
+**The winner** has the smallest regret in its worst row. Regret is how many percent it
+misses the best fixed number by: in rate for the closed loops and H6, in CPU per packet
+for the others. Within 1 point of each other the simpler wins: queue, standing, climb.
+
+`WithAutoSockets(4)` then becomes the default, and the losers are removed. If none
+qualifies, the default stays 1 socket.
+
+## Outcome
+
+Not measured yet.
