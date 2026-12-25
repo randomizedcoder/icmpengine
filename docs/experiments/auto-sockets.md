@@ -7,11 +7,16 @@ best fixed number for every load? If so, that can be the default.
 
 ## Change
 
-`WithAutoSockets(max)`, commit `31eee46`. [adaptive-sockets.md](../adaptive-sockets.md)
+`WithAutoSockets(max)`, commit `21705ee`. [adaptive-sockets.md](../adaptive-sockets.md)
 has the design. The engine starts with one socket per family. It doubles them when
 more than 32 packets a socket wait to be sent, or more than 256 replies a socket to
 be read, for half a second. It undoes that when the packet rate has been below half
-of the rate at that growth for 10 s.
+of the rate at that growth for 10 s, or when the queues have been short for 30 s.
+
+The second reason to shrink is newer than `31eee46`. A first look at S1 on hp1, one
+run, showed 2 sockets from the warm-up on, at the light load of 25k a second: that
+load sends in bunches, which made a queue by chance, and its rate never fell. The
+thresholds and the rules below are as they were.
 
 Every variant uses this one engine, so that only the number of sockets differs.
 `ieload` has two new flags. `-auto-sockets` is `AUTO_SOCKETS` in an `OVERRIDE`.
