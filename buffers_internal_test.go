@@ -8,6 +8,7 @@ import (
 	"runtime"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -142,12 +143,13 @@ func TestWatch(t *testing.T) {
 					return e.Sockets() == n
 				}
 				play(300*ms, 0, 0)
-				if n := looks.Load(); n != 0 {
-					t.Errorf("%d looks with 1 socket that was never left, want none", n)
+				if n := looks.Load(); n > 2 { // a socket per family
+					t.Errorf("%d looks in 300 ms with 1 socket that was never left, want one each %v", n, governorTick)
 				}
 				if !play(time.Second, 1000, 2) {
 					t.Fatal("did not grow")
 				}
+				looks.Store(0)
 				play(10*time.Second, 0, 0)
 				if n := looks.Load(); n > 4*41 { // 4 sockets
 					t.Errorf("%d looks in 10 s with the most sockets there were, want one each %v", n, governorTick)
@@ -174,17 +176,160 @@ func TestWatch(t *testing.T) {
 	}
 }
 
+// TestWatchGrows checks when the governor goes to more than the sockets there ever were as
+// a receive buffer fills, in synctest's time. The buffers are empty until the event.
+func TestWatchGrows(t *testing.T) {
+	const (
+		ms    = time.Millisecond
+		never = time.Duration(-1)
+		large = 26_214_400
+		small = 212_992
+		mib   = 1 << 20
+	)
+	type states func(p protocol, i int, since time.Duration) (bufferState, bool)
+	constant := func(used, size, drops uint32) states {
+		return func(protocol, int, time.Duration) (bufferState, bool) { return bufferState{used, size, drops}, true }
+	}
+	// pulse fills a buffer to a half, and is read within 600 ms. It comes each 2 s. Half of
+	// that time it is above a quarter, so that a look each 250 ms does not miss it.
+	pulse := func(_ protocol, _ int, since time.Duration) (bufferState, bool) {
+		if left := 600*ms - since%(2*time.Second); left > 0 {
+			return bufferState{uint32(float64(large) / 2 * float64(left) / float64(600*ms)), large, 0}, true
+		}
+		return bufferState{0, large, 0}, true
+	}
+	// second fills only the socket that a growth has opened: by the standing queue before
+	// the event, or as the first one was full, until 300 ms after it.
+	second := func(first bool) states {
+		return func(_ protocol, i int, since time.Duration) (bufferState, bool) {
+			if first && since < 300*ms && i == 0 || (!first || since > 400*ms) && i == 1 {
+				return bufferState{large / 2, large, 0}, true
+			}
+			return bufferState{0, large, 0}, true
+		}
+	}
+	type result struct {
+		sockets  int // at the end
+		warnings int64
+		grew     time.Duration // the first time, after the event; never: it did not
+	}
+	tests := []struct {
+		description string
+		sockets     int // before the event
+		state       states
+		fails       bool // opening a socket, from the event on
+		took        time.Duration
+		slack       time.Duration // how late it may grow
+		expected    result
+	}{
+		{"positive: 2 of 4 sockets, 30 % full", 2, constant(large*3/10, large, 0), false, 900 * ms, watchTick, result{4, 0, 0}},
+		{"positive: 1 socket that was never left", 1, constant(large*3/10, large, 0), false, 900 * ms, governorTick, result{2, 0, 0}},
+		{"positive: a small buffer drops 5", 2, constant(0, small, 5), false, 900 * ms, watchTick, result{4, 0, 0}},
+		{"positive: only the IPv6 buffer fills", 2, func(p protocol, _ int, _ time.Duration) (bufferState, bool) {
+			if p == proto4 {
+				return bufferState{0, large, 0}, true
+			}
+			return bufferState{large / 2, large, 0}, true
+		}, false, 900 * ms, watchTick, result{4, 0, 0}},
+		{"positive: only the socket opened for a standing queue fills", 2, second(false), false, 900 * ms, watchTick, result{4, 0, 0}},
+		{"positive: only the socket opened for a full buffer fills", 1, second(true), false, 900 * ms, governorTick, result{4, 0, 0}},
+		{"negative: a small buffer 90 % full, without a drop", 2, constant(small*9/10, small, 0), false, 5 * time.Second, 0, result{2, 0, never}},
+		{"negative: 5 % full, more than 1 MiB", 2, constant(large/20, large, 0), false, 5 * time.Second, 0, result{2, 0, never}},
+		{"boundary: exactly a quarter full", 2, constant(large/4, large, 0), false, 5 * time.Second, 0, result{2, 0, never}},
+		{"boundary: just above a quarter", 2, constant(large/4+1, large, 0), false, 900 * ms, watchTick, result{4, 0, 0}},
+		{"boundary: 1 byte less than 1 MiB", 2, constant(mib-1, 3*mib, 0), false, 5 * time.Second, 0, result{2, 0, never}},
+		{"boundary: 1 MiB", 2, constant(mib, 3*mib, 0), false, 900 * ms, watchTick, result{4, 0, 0}},
+		{"corner: one pulse, read within 600 ms: one step", 1, pulse, false, 1900 * ms, governorTick, result{2, 0, 0}},
+		{"corner: the next pulse: another one", 1, pulse, false, 2100 * ms, governorTick, result{4, 0, 0}},
+		{"corner: no socket can be opened: tried once a minute", 2, constant(large/2, large, 0), true, 150 * time.Second, 0, result{2, 3, never}},
+		{"corner: the buffers cannot be read", 2, func(protocol, int, time.Duration) (bufferState, bool) { return bufferState{large, large, 9}, false }, false, 5 * time.Second, 0, result{2, 0, never}},
+	}
+	origListen, origConfigure := listenPacket, configure
+	t.Cleanup(func() { listenPacket, configure = origListen, origConfigure })
+	configure = func(*icmp.PacketConn, protocol, int, int, bool) error { return nil }
+	for _, tc := range tests {
+		t.Run(tc.description, func(t *testing.T) {
+			defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(4))
+			synctest.Test(t, func(t *testing.T) {
+				var event atomic.Pointer[time.Time]
+				listenPacket = func(string, string) (*icmp.PacketConn, error) {
+					if tc.fails && event.Load() != nil {
+						return nil, syscall.EMFILE
+					}
+					return new(icmp.PacketConn), nil
+				}
+				fakeBuffers(t, func(p protocol, i int) (bufferState, bool) {
+					at := event.Load()
+					if at == nil {
+						return bufferState{0, large, 0}, true
+					}
+					return tc.state(p, i, time.Since(*at))
+				})
+				var warnings atomic.Int64
+				e, err := New(WithAutoSockets(4), WithReceivers(0, 1), WithKernelTimestamps(false),
+					WithLogger(slog.New(countingHandler{msg: "opening more sockets", n: &warnings})))
+				if err != nil {
+					t.Fatalf("New: %v", err)
+				}
+				e.receivers[proto6] = 0 // the sockets are not real
+				e.policy.trial.wait = time.Hour
+				if err := e.Start(context.Background()); err != nil {
+					t.Fatalf("Start: %v", err)
+				}
+				defer func() { _ = e.Close() }()
+				s := e.shards[0]
+				s.mu.Lock()
+				for i := range 100 {
+					s.active[benchAddr(i)] = 1
+				}
+				s.mu.Unlock()
+				for i := 0; e.Sockets() < tc.sockets; i++ {
+					if i > 2000 {
+						t.Fatal("did not grow")
+					}
+					time.Sleep(ms)
+					s.mu.Lock()
+					s.waits.at(time.Now()).send += 1000 * ms
+					s.mu.Unlock()
+					synctest.Wait()
+				}
+				time.Sleep(603 * ms) // settled, and not at the time of a look
+				if n := e.Sockets(); n != tc.sockets {
+					t.Fatalf("%d sockets before the event, want %d", n, tc.sockets)
+				}
+				at := time.Now()
+				event.Store(&at)
+				got := result{grew: never}
+				for time.Since(at) < tc.took {
+					time.Sleep(ms)
+					synctest.Wait()
+					if got.grew == never && e.Sockets() > tc.sockets {
+						got.grew = max(time.Since(at)-tc.slack, 0)
+					}
+				}
+				got.sockets, got.warnings = e.Sockets(), warnings.Load()
+				if got != tc.expected {
+					t.Errorf("%+v, want %+v", got, tc.expected)
+				}
+			})
+		})
+	}
+}
+
 // TestWatchRaces has the governor look at the buffers and go back while Pings move between
 // the shards. It is meant for the race detector.
 func TestWatchRaces(t *testing.T) {
 	const ms = time.Millisecond
 	tests := []struct {
 		description string
+		grow        bool          // there never were more sockets, so it grows
 		closeAt     time.Duration // 0: at the end
-		expected    int           // times that it went back at least
+		expected    int           // times that it went to more sockets, at least
 	}{
-		{"positive: 200 Pings while it goes back", 0, 20},
-		{"corner: Close meanwhile", 55 * ms, 0},
+		{"positive: 200 Pings while it goes back", false, 0, 20},
+		{"positive: 200 Pings while it grows", true, 0, 20},
+		{"corner: Close while it goes back", false, 55 * ms, 0},
+		{"corner: Close while it grows", true, 55 * ms, 0},
 	}
 	for _, tc := range tests {
 		t.Run(tc.description, func(t *testing.T) {
@@ -193,7 +338,7 @@ func TestWatchRaces(t *testing.T) {
 				e.policy = newPolicy(4)
 				e.policy.grow(2, 1)
 				e.policy.grow(4, 1)
-				fakeBuffers(t, func(protocol, int) (bufferState, bool) { return bufferState{500, 1000, 0}, true })
+				fakeBuffers(t, func(protocol, int) (bufferState, bool) { return bufferState{5e6, 1e7, 0}, true })
 				gauges := make(bufferGauges, 0, 4)
 				for i := range 4 {
 					gauges = append(gauges, bufferGauge{index: i, read: newBufferReader(nil, proto4)})
@@ -207,17 +352,23 @@ func TestWatchRaces(t *testing.T) {
 						}
 					})
 				}
-				backs := 0
+				more := 0
 				governor.Go(func() {
 					for e.sleepCtx(ms) && e.pingsActive() {
 						e.policy.undo()
-						e.inUse.Store(int32(e.policy.sockets)) //nolint:gosec // small
-						if !e.sleepCtx(ms) {
+						if tc.grow {
+							e.policy.most = e.policy.sockets
+						}
+						e.policy.looked(bufferLook{}, 200) // settled
+						have, ok := e.use(e.policy.sockets, 4, "test")
+						if !ok || !e.sleepCtx(ms) {
 							return
 						}
-						if full, _ := gauges.look(e.Sockets()); full > backFill {
-							e.inUse.Store(int32(e.policy.goBack())) //nolint:gosec // small
-							backs++
+						if want := e.policy.looked(gauges.look(have), 200); want > have {
+							if _, ok := e.use(want, have, "test"); !ok {
+								return
+							}
+							more++
 						}
 					}
 				})
@@ -227,8 +378,8 @@ func TestWatchRaces(t *testing.T) {
 				}
 				pings.Wait()
 				governor.Wait()
-				if backs < tc.expected {
-					t.Errorf("went back %d times, want at least %d", backs, tc.expected)
+				if more < tc.expected {
+					t.Errorf("went to more sockets %d times, want at least %d", more, tc.expected)
 				}
 				_ = e.Close()
 			})
@@ -436,7 +587,9 @@ func TestWatchLooks(t *testing.T) {
 	const ms = time.Millisecond
 	tests := []struct {
 		description string
-		grown       int // sockets
+		limit       int
+		unknown     bool // the buffers cannot be read
+		grown       int  // sockets
 		tries       bool
 		idle        bool
 		from        time.Duration // after it has grown; looks are counted for a second
@@ -444,13 +597,16 @@ func TestWatchLooks(t *testing.T) {
 		between  bool
 		expected [3]int // the least and the most looks, and the sockets at the end
 	}{
-		{"positive: the first 10 s of a try: every 10 ms", 2, true, false, time.Second, false, [3]int{95, 105, 1}},
-		{"negative: never more than 1 socket", 1, false, false, time.Second, false, [3]int{0, 0, 1}},
-		{"negative: as many sockets as there ever were", 2, false, false, time.Second, false, [3]int{4, 4, 2}},
-		{"boundary: just before the 10 s are over", 2, true, false, 9200 * ms, false, [3]int{95, 105, 1}},
-		{"boundary: after them: with each sample", 2, true, false, 10500 * ms, false, [3]int{4, 4, 1}},
-		{"corner: no Ping active: once a second", 2, true, true, 3500 * ms, false, [3]int{1, 1, 1}},
-		{"corner: a buffer that is fuller only between the samples prevents a try", 4, true, false, 4 * time.Second, true, [3]int{95, 105, 2}},
+		{"positive: the first 10 s of a try: every 10 ms", 2, false, 2, true, false, time.Second, false, [3]int{95, 105, 1}},
+		{"positive: 2 of 4 sockets: every 10 ms", 4, false, 2, false, false, time.Second, false, [3]int{95, 105, 2}},
+		{"negative: never more than 1 socket: with each sample", 4, false, 1, false, false, time.Second, false, [3]int{4, 4, 1}},
+		{"negative: the most sockets there may be: with each sample", 2, false, 2, false, false, time.Second, false, [3]int{4, 4, 2}},
+		{"boundary: just before the 10 s are over", 2, false, 2, true, false, 9200 * ms, false, [3]int{95, 105, 1}},
+		{"boundary: after them, back at 1 socket: with each sample", 2, false, 2, true, false, 10500 * ms, false, [3]int{4, 4, 1}},
+		{"corner: no Ping active: once a second", 2, false, 2, true, true, 3500 * ms, false, [3]int{1, 1, 1}},
+		{"corner: 2 of 4 sockets, no Ping active: once a second", 4, false, 2, false, true, 3500 * ms, false, [3]int{1, 1, 2}},
+		{"corner: 2 of 4 sockets, but they cannot be read: with each sample", 4, true, 2, false, false, time.Second, false, [3]int{4, 4, 2}},
+		{"corner: a buffer that is fuller only between the samples prevents a try", 4, false, 4, true, false, 4 * time.Second, true, [3]int{95, 105, 2}},
 	}
 	origListen, origConfigure := listenPacket, configure
 	t.Cleanup(func() { listenPacket, configure = origListen, origConfigure })
@@ -458,13 +614,16 @@ func TestWatchLooks(t *testing.T) {
 	configure = func(*icmp.PacketConn, protocol, int, int, bool) error { return nil }
 	for _, tc := range tests {
 		t.Run(tc.description, func(t *testing.T) {
-			defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(max(tc.grown, 2)))
+			defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(tc.limit))
 			synctest.Test(t, func(t *testing.T) {
 				start := time.Now() // the samples are at multiples of governorTick from here
 				var looks atomic.Int64
 				fakeBuffers(t, func(_ protocol, i int) (bufferState, bool) {
 					if i == 0 {
 						looks.Add(1)
+					}
+					if tc.unknown {
+						return bufferState{}, false
 					}
 					if since := time.Since(start) % governorTick; tc.between && since > 50*ms && since < 200*ms {
 						return bufferState{100, 1000, 0}, true
@@ -523,10 +682,7 @@ func TestWatchLooks(t *testing.T) {
 
 // TestBufferLook checks what is made of the states of several sockets.
 func TestBufferLook(t *testing.T) {
-	type result struct {
-		fill    float64
-		dropped uint32
-	}
+	type result = bufferLook
 	type states []bufferState // one per socket
 	tests := []struct {
 		description string
@@ -534,16 +690,18 @@ func TestBufferLook(t *testing.T) {
 		looks       []states
 		expected    result // of the last look
 	}{
-		{"positive: the fullest counts", 2, []states{{{10, 100, 0}, {30, 100, 0}}}, result{0.3, 0}},
-		{"positive: drops of both add up", 2, []states{{{0, 100, 1}, {0, 100, 2}}, {{0, 100, 3}, {5, 100, 5}}}, result{1, 5}},
-		{"negative: drops from before the first look", 1, []states{{{10, 100, 9}}}, result{0.1, 0}},
-		{"negative: drops are counted once", 1, []states{{{0, 100, 0}}, {{0, 100, 4}}, {{0, 100, 4}}}, result{0, 0}},
-		{"negative: a socket not in use", 1, []states{{{10, 100, 0}, {0, 100, 0}}, {{10, 100, 0}, {99, 100, 4}}}, result{0.1, 0}},
-		{"boundary: no sockets", 1, []states{{}}, result{0, 0}},
-		{"boundary: exactly full", 1, []states{{{100, 100, 0}}}, result{1, 0}},
-		{"corner: more than its size", 1, []states{{{140, 100, 0}}}, result{1, 0}},
-		{"corner: the drops wrap", 1, []states{{{0, 100, 1<<32 - 2}}, {{0, 100, 3}}}, result{1, 5}},
-		{"corner: one that cannot be read", 2, []states{{{0, 0, 0}, {20, 100, 0}}}, result{0.2, 0}},
+		{"positive: the fullest counts", 2, []states{{{10, 100, 0}, {30, 100, 0}}}, result{0.3, 30, 0, true}},
+		{"positive: drops of both add up", 2, []states{{{0, 100, 1}, {0, 100, 2}}, {{0, 100, 3}, {5, 100, 5}}}, result{1, 5, 5, true}},
+		{"negative: drops from before the first look", 1, []states{{{10, 100, 9}}}, result{0.1, 10, 0, true}},
+		{"negative: drops are counted once", 1, []states{{{0, 100, 0}}, {{0, 100, 4}}, {{0, 100, 4}}}, result{0, 0, 0, true}},
+		{"negative: a socket not in use", 1, []states{{{10, 100, 0}, {0, 100, 0}}, {{10, 100, 0}, {99, 100, 4}}}, result{0.1, 10, 0, true}},
+		{"boundary: no sockets", 1, []states{{}}, result{}},
+		{"boundary: exactly full", 1, []states{{{100, 100, 0}}}, result{1, 100, 0, true}},
+		{"corner: more than its size", 1, []states{{{140, 100, 0}}}, result{1, 140, 0, true}},
+		{"corner: the drops wrap", 1, []states{{{0, 100, 1<<32 - 2}}, {{0, 100, 3}}}, result{1, 0, 5, true}},
+		{"corner: one that cannot be read", 2, []states{{{0, 0, 0}, {20, 100, 0}}}, result{0.2, 20, 0, true}},
+		{"corner: none can be read", 2, []states{{{0, 0, 0}, {0, 0, 0}}}, result{}},
+		{"corner: a small buffer is the fuller one, a large one has more in it", 2, []states{{{90, 100, 0}, {500, 1000, 0}}}, result{0.9, 500, 0, true}},
 	}
 	for _, tc := range tests {
 		t.Run(tc.description, func(t *testing.T) {
@@ -554,7 +712,7 @@ func TestBufferLook(t *testing.T) {
 			}
 			var got result
 			for _, now = range tc.looks {
-				got.fill, got.dropped = g.look(tc.inUse)
+				got = g.look(tc.inUse)
 			}
 			if got != tc.expected {
 				t.Errorf("%+v, want %+v", got, tc.expected)

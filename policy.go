@@ -28,11 +28,18 @@ const (
 	probeRegret = 10 * time.Second
 
 	// tryFill is how full a receive buffer may have been, as a share of its size, for a
-	// trial with fewer sockets, and backFill above which fewer sockets are too few. A
+	// trial with fewer sockets, and backFill above which the sockets are too few. A
 	// buffer took at least 60 ms from a quarter to full: see
 	// docs/experiments/shrink-loss-calibration.md.
 	tryFill  = 1.0 / 16
 	backFill = 1.0 / 4
+	// growBytes is how much there must be in a buffer that is more than backFill full for
+	// more sockets than there ever were, if none was dropped. A quarter of a small buffer
+	// is a normal bunch, and the rest fills faster than anyone can look.
+	growBytes = 1 << 20
+	// growSettle is how long after a growth a full buffer may still be the backlog from
+	// before it, unless a look has seen it emptier meanwhile.
+	growSettle = time.Second
 )
 
 // growth is one step up: the number of sockets before it, and the packets per
@@ -79,9 +86,9 @@ func (t *trial) grew() {
 // and its rate never falls. But short queues may be what the growth achieved, so
 // only a trial can tell.
 //
-// Both kinds of short queues can hide pulses that nearly fill a receive buffer. So there
-// is no trial if a buffer was more than tryFill full, and the governor calls goBack
-// if one gets too full with fewer sockets than there were.
+// Both kinds of short queues can hide pulses that fill a receive buffer. So there is no
+// trial if a buffer was more than tryFill full, and the governor tells looked about the
+// buffers between the samples too, which goes to more sockets if one gets too full.
 type policy struct {
 	limit   int // the most sockets
 	sockets int // now
@@ -91,6 +98,7 @@ type policy struct {
 	grown   [8]growth
 	depth   int
 	backoff time.Duration // how long not to grow
+	settle  time.Duration // how long full buffers may still be from before the last growth
 	trial   trial
 	tried   bool    // the last change was to fewer sockets
 	rate    float64 // packets per second in the last sample
@@ -122,6 +130,7 @@ func (p *policy) grow(to int, rate float64) {
 	p.sockets = to
 	p.most = max(p.most, to)
 	p.tried = false
+	p.settle = growSettle
 	p.changed()
 }
 
@@ -146,9 +155,30 @@ func (p *policy) growFailed() {
 	p.backoff = growBackoff
 }
 
-// goBack says that a receive buffer is too full, and returns the number of sockets to use
-// from now on: that before the last step down, if there was one. That step was wrong.
-// It needs no socket opened, so growBackoff does not matter, and no more addresses.
+// looked says how full the receive buffers are, with so many active addresses, and
+// returns the number of sockets to use from now on. It doubles them at once if a buffer is
+// too full, but only once for the same backlog.
+func (p *policy) looked(l bufferLook, active int) int {
+	if l.fill <= backFill {
+		p.settle = 0
+		return p.sockets
+	}
+	if p.settle > 0 {
+		return p.sockets
+	}
+	if p.sockets < p.most {
+		return p.goBack()
+	}
+	// No try can be wrong here: after one there are open sockets to go back to.
+	if to, ok := p.up(active); ok && (l.dropped > 0 || l.used >= growBytes) {
+		p.grow(to, p.rate)
+	}
+	return p.sockets
+}
+
+// goBack returns to the number of sockets before the last step down, if there was one.
+// That step was wrong. It needs no socket opened, so growBackoff does not matter, and no
+// more addresses.
 func (p *policy) goBack() int {
 	if p.sockets == p.most {
 		return p.sockets
@@ -167,6 +197,7 @@ func (p *policy) next(s pressureSample) int {
 		return p.sockets
 	}
 	p.backoff = max(p.backoff-s.interval, 0)
+	p.settle = max(p.settle-s.interval, 0)
 	p.trial.pass(s.interval)
 	rate := float64(s.packets) / s.interval.Seconds()
 	p.rate = rate

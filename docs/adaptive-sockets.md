@@ -57,6 +57,10 @@ active, and returns the number of sockets:
 - It goes back at once, without waiting for a sample, if a receive buffer gets more than a
   quarter full, or drops anything, while fewer sockets are in use than there were. If the
   step down was the last change, that counts as a wrong try.
+- Beyond the number there was, it doubles the sockets at once if a buffer is more than a
+  quarter full with at least 1 MiB in it, or drops anything. The next such growth waits
+  until a look has seen all buffers at a quarter or less without drops, or for 1 s: the
+  backlog from before a growth is still there after it.
 - If a socket cannot be opened it logs that, and tries again after a minute.
 
 **Watching the receive buffers.** Replies can come in pulses that fill a buffer in less than
@@ -64,19 +68,24 @@ a second and are gone again: the standing queue ignores them, as it was made to.
 governor also asks the kernel how full each socket's buffer is and what it dropped
 (`getsockopt` with `SO_MEMINFO`):
 
-- every 10 ms in the 10 s after a step down, and otherwise with each sample;
-- not at all as long as there never was more than 1 socket;
+- every 10 ms while 2 or more sockets are in use but fewer than `max`, and in the 10 s after
+  a step down, if Pings are active and the buffers can be read;
+- otherwise with each sample;
 - only of the sockets in use: late replies on another one say nothing about these.
 
 A look takes about 0.5 µs per socket and allocates nothing. A buffer took at least 60 ms
 from a quarter full to the first drop
 ([calibration](experiments/shrink-loss-calibration.md)), and since then no try has lost a
-reply ([experiment](experiments/shrink-loss.md)). It does not make the engine grow beyond
-the number it had before, so pulses can still overflow sockets that were never too few by
-the queues.
+reply ([experiment](experiments/shrink-loss.md)).
+
+The 1 MiB is for small buffers. Linux's default of 212,992 bytes holds about 90 replies: a
+quarter of it is a normal bunch, and the rest can fill in about 1 ms, so no look comes in
+time. There only a drop says that the sockets are too few, and some replies are lost before
+the engine grows ([calibration](experiments/grow-by-fill-calibration.md)). To go back to
+sockets that are open costs nothing, so a quarter is enough for that.
 
 This needs Linux 4.12. Elsewhere the fill is not known and counts as empty: a try that is
-wrong can then overflow the buffer and lose some replies. The same holds if the sockets
+wrong, or pulses, can then overflow a buffer and lose some replies. The same holds if the sockets
 cannot be read.
 
 **Changing.** Growing opens the sockets of every available family, or none, starts
@@ -164,6 +173,10 @@ The model also has a receive buffer per socket that can overflow:
 | positive | the pulses begin when 1 socket is in use again | back to 2, nothing lost |
 | negative | the pulses are small enough for 1 socket | 1 at the end |
 | corner | each look at the buffers comes 30 ms late | back to 2, nothing lost |
+| positive | pulses that fill 2 buffers to 40 %, then some that overflow 2 but not 4, for 10 minutes | 4, nothing lost |
+| negative | pulses that fill 2 buffers to 20 % | stays 2 |
+| corner | the growing pulses, and each look comes 30 ms late | 4, nothing lost |
+| corner | S1 with pulses in the burst only | 1 at the end, at most 6 changes |
 
 `TestPolicyBuffers`: what the fill of the receive buffers changes; the maximum is 4.
 
@@ -183,7 +196,28 @@ The model also has a receive buffer per socket that can overflow:
 | corner | back after a growth that failed | goes back: those sockets are open |
 | corner | a growth that failed gave nothing up | no change |
 
-`TestWatch` (in `buffers_internal_test.go`, as the next five): when the governor goes back,
+`TestPolicyOverfull`: when full buffers make it grow; the maximum is 4, and the queues are
+short.
+
+| kind | description | expected |
+|---|---|---|
+| positive | 1 socket; 2 sockets, settled | 2; 4 |
+| positive | a drop, from a small buffer | 2 |
+| positive | calm for 30 s after it; that was wrong | a try of 2; 4, the next after 60 s |
+| negative | again before it settled | stays 2 |
+| negative | a single active address; a small buffer without a drop | stays 1 |
+| boundary | exactly a quarter; exactly 1 MiB | stays 1; 2 |
+| boundary | 7 addresses for 4 sockets; 8 | stays 2; 4 |
+| boundary | a sample less than 1 s after a growth; 1 s | stays 2; 4 |
+| boundary | at the maximum; the maximum is 1 | stays |
+| corner | the maximum is 3 | 3 |
+| corner | less than a minute after a growth failed; a minute | stays 1; 2 |
+| corner | back from 1 to 2, and still too full; settled, and the next pulse | stays 2; 4 |
+| corner | back in a small buffer without a drop | 2: that needs no 1 MiB |
+| corner | the standing queue grows before it settled | 4: that rule does not wait |
+| corner | then the rate falls below half for 10 s | 2 |
+
+`TestWatch` (in `buffers_internal_test.go`, as the next six): when the governor goes back,
 in synctest's time, with made-up buffers. The time is from the event.
 
 | kind | description | expected |
@@ -199,25 +233,44 @@ in synctest's time, with made-up buffers. The time is from the event.
 | corner | the buffers cannot be read any more; a size of 0 | stays 1 |
 | corner | no Ping active | 2 within 1 s |
 
+`TestWatchGrows`: when the governor goes beyond the sockets there were, in the same way.
+
+| kind | description | expected |
+|---|---|---|
+| positive | 2 of 4 sockets, 30 % full with 8 MB | 4 within 10 ms |
+| positive | 1 socket that was never left, the same | 2 within 250 ms |
+| positive | a small buffer drops 5; only the IPv6 buffer fills | 4 within 10 ms |
+| positive | only the socket fills that a growth has opened, by the queue or by fill | 4 |
+| negative | a small buffer 90 % full without a drop; 5 % full with 1.3 MB | stays 2 |
+| boundary | exactly a quarter full; just above | stays 2; 4 |
+| boundary | 1 byte less than 1 MiB; 1 MiB | stays 2; 4 |
+| corner | one pulse, read within 600 ms, from 1 socket; the next one, 2 s later | 2; 4 |
+| corner | no socket can be opened | stays 2; one warning a minute |
+| corner | the buffers cannot be read | stays 2 |
+
 `TestWatchLooks`: how often it looks.
 
 | kind | description | expected |
 |---|---|---|
 | positive | the first 10 s of a try | every 10 ms |
-| negative | never more than 1 socket | never |
-| negative | as many sockets as there ever were | with each sample |
-| boundary | just before the 10 s are over; after them | every 10 ms; with each sample |
-| corner | no Ping active | once a second |
+| positive | 2 of 4 sockets | every 10 ms |
+| negative | never more than 1 socket | with each sample |
+| negative | the most sockets there may be | with each sample |
+| boundary | just before the 10 s are over; after them, back at 1 socket | every 10 ms; with each sample |
+| corner | no Ping active, in a try or with 2 of 4 sockets | once a second |
+| corner | 2 of 4 sockets that cannot be read | with each sample |
 | corner | a buffer that is fuller only between the samples | prevents a try |
 
 `TestBufferLook`: the states of several sockets.
 
 | kind | description | expected |
 |---|---|---|
-| positive | two sockets | the fullest; the sum of the drops |
+| positive | two sockets | the fullest and its bytes; the sum of the drops |
 | negative | drops from before the first look, or counted already; a socket not in use | 0 |
 | boundary | no sockets; exactly full | 0; 1 |
 | corner | more than its size; the drops wrap; one cannot be read | 1; counted right; the other one |
+| corner | none can be read | not known |
+| corner | a small buffer is the fuller one, a large one has more in it | the fill of one, the bytes of the other |
 
 `TestSocketBufferReader`: real sockets on loopback, skipped without permission.
 
@@ -233,7 +286,7 @@ in synctest's time, with made-up buffers. The time is from the event.
 
 | kind | description | expected |
 |---|---|---|
-| positive | 200 Pings while it goes back at least 20 times | all answered |
+| positive | 200 Pings while it goes back, or grows, at least 20 times | all answered |
 | corner | `Close` meanwhile | the Pings return an error |
 | corner | `Close` between two looks; at the time of one | returns at once, no goroutine left |
 
@@ -327,7 +380,7 @@ permission) and `TestMoveRaces`
 |---|---|---|
 | positive | 1 to 4 to 1 during 50 targets × 100 packets | 5,000 successes, 0 rejected |
 | corner | the number changes 40 times during that | the same |
-| corner | `Close` during growth, 200 times | returns; no socket or goroutine left |
+| corner | `Close` during growth, 200 times, also by fill | returns; no socket or goroutine left |
 | positive | 200 Pings while the number changes every millisecond | all answered; every shard empty |
 | corner | `Close` during those moves | the Pings return an error; every shard empty |
 
@@ -346,4 +399,8 @@ And for the receive buffers: the fill, the drops or one family ignored; drops fr
 the step, or sockets not in use, counted; going back not taken as a wrong try, or always; no
 check before a try, or one that does not start the calm time again; a watch that never ends,
 is always on, goes on without Pings or is not fast; a fill seen only between the samples
-lost; `>=` for `>` at either limit.
+lost; `>=` for `>` at either limit. For growing by fill: the 1 MiB or the drops ignored; no
+settling, or one that ends only by time or only by a look; no wait after a failure, or the
+addresses not checked; fast looks at the maximum, with 1 socket, or
+where the buffers cannot be read, or none with 2 of 4; no gauge for the first socket or for
+new ones; the 1 MiB asked for when going back.

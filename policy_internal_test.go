@@ -217,6 +217,82 @@ func TestPolicyBuffers(t *testing.T) {
 	}
 }
 
+// TestPolicyOverfull checks when full receive buffers make the policy grow. The maximum is
+// 4 sockets, unless stated, and the queues are short.
+func TestPolicyOverfull(t *testing.T) {
+	const (
+		tick = governorTick
+		sec  = time.Second
+		busy = 100_000 // packets per second
+	)
+	type step func(p *policy)
+	sample := func(d time.Duration, rate, send float64) step {
+		return func(p *policy) {
+			for range d / tick {
+				p.next(pressureSample{interval: tick, active: 1000, packets: uint64(rate * tick.Seconds()), sendQueue: send * float64(p.sockets)})
+			}
+		}
+	}
+	calm := func(d time.Duration) step { return sample(d, busy, 1) }
+	look := func(l bufferLook, active int) step { return func(p *policy) { p.looked(l, active) } }
+	over := bufferLook{fill: 0.3, used: 8 << 20, known: true}
+	full := look(over, 1000)
+	settled := look(bufferLook{fill: backFill, known: true}, 1000)
+	failed := step(func(p *policy) { p.growFailed() })
+	start := func(limit int, grown ...int) *policy {
+		p := newPolicy(limit)
+		for _, n := range grown {
+			p.grow(n, busy)
+		}
+		return p
+	}
+	type result struct {
+		sockets int
+		wait    time.Duration // until the next try
+	}
+	tests := []struct {
+		description string
+		policy      *policy
+		steps       []step
+		expected    result
+	}{
+		{"positive: 1 socket", start(4), []step{full}, result{2, 30 * sec}},
+		{"positive: 2 sockets, settled", start(4, 2), []step{settled, full}, result{4, 30 * sec}},
+		{"positive: a drop, from a small buffer", start(4), []step{look(bufferLook{fill: 1, used: 0, dropped: 1, known: true}, 1000)}, result{2, 30 * sec}},
+		{"positive: calm for 30 s after it: a try", start(4, 2), []step{settled, full, calm(30 * sec)}, result{2, 30 * sec}},
+		{"positive: that try was wrong", start(4, 2), []step{settled, full, calm(30 * sec), calm(5 * sec), full}, result{4, 60 * sec}},
+		{"negative: again before it settled", start(4), []step{full, full}, result{2, 30 * sec}},
+		{"negative: a single active address", start(4), []step{look(over, 1)}, result{1, 30 * sec}},
+		{"negative: a small buffer, without a drop", start(4), []step{look(bufferLook{fill: 1, used: growBytes - 1, known: true}, 1000)}, result{1, 30 * sec}},
+		{"boundary: exactly a quarter", start(4), []step{look(bufferLook{fill: backFill, used: 8 << 20, known: true}, 1000)}, result{1, 30 * sec}},
+		{"boundary: exactly 1 MiB", start(4), []step{look(bufferLook{fill: 0.3, used: growBytes, known: true}, 1000)}, result{2, 30 * sec}},
+		{"boundary: 7 addresses for 4 sockets", start(4, 2), []step{settled, look(over, 7)}, result{2, 30 * sec}},
+		{"boundary: 8 addresses for 4 sockets", start(4, 2), []step{settled, look(over, 8)}, result{4, 30 * sec}},
+		{"boundary: a sample less than 1 s after a growth", start(4), []step{full, calm(sec - tick), full}, result{2, 30 * sec}},
+		{"boundary: 1 s after a growth", start(4), []step{full, calm(sec), full}, result{4, 30 * sec}},
+		{"boundary: at the maximum", start(4, 2, 4), []step{settled, full}, result{4, 30 * sec}},
+		{"boundary: the maximum is 1", start(1), []step{full}, result{1, 30 * sec}},
+		{"corner: the maximum is 3", start(3, 2), []step{settled, full}, result{3, 30 * sec}},
+		{"corner: less than a minute after a growth failed", start(4), []step{full, failed, calm(60*sec - tick), full}, result{1, 30 * sec}},
+		{"corner: a minute after a growth failed", start(4), []step{full, failed, calm(60 * sec), full}, result{2, 30 * sec}},
+		{"corner: back from 1 to 2, and still too full", start(4, 2), []step{calm(30 * sec), full, full}, result{2, 60 * sec}},
+		{"corner: back from 1 to 2, settled, and the next pulse", start(4, 2), []step{calm(30 * sec), full, settled, full}, result{4, 60 * sec}},
+		{"corner: back in a small buffer without a drop", start(4, 2), []step{calm(30 * sec), look(bufferLook{fill: 0.3, used: 100, known: true}, 1000)}, result{2, 60 * sec}},
+		{"corner: the standing queue grows before it settled", start(4), []step{full, sample(2*tick, busy, 1000)}, result{4, 30 * sec}},
+		{"corner: then the rate falls below half for 10 s", start(4, 2), []step{calm(sec), full, sample(10*sec, busy/10, 1)}, result{2, 30 * sec}},
+	}
+	for _, tc := range tests {
+		t.Run(tc.description, func(t *testing.T) {
+			for _, s := range tc.steps {
+				s(tc.policy)
+			}
+			if got := (result{tc.policy.sockets, tc.policy.trial.wait}); got != tc.expected {
+				t.Errorf("%+v, want %+v", got, tc.expected)
+			}
+		})
+	}
+}
+
 func TestTrial(t *testing.T) {
 	// again is a try with fewer sockets, and a growth so long after it.
 	again := func(after time.Duration) func(*trial) {
@@ -291,6 +367,9 @@ func (m *modelLoad) set(to *modelLoad) {
 // modelBuffer is the replies that a receive buffer of modelLoad holds.
 const modelBuffer = 11_000
 
+// replyBytes makes modelBuffer about the 26 MB of the test bed.
+const replyBytes = 2383
+
 // buffer is the bufferReader of socket i.
 func (m *modelLoad) buffer(i int) (bufferState, bool) {
 	if m.pulse == nil {
@@ -301,7 +380,7 @@ func (m *modelLoad) buffer(i int) (bufferState, bool) {
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	return bufferState{used: uint32(m.fills[i]), size: modelBuffer, drops: uint32(m.drops[i])}, true
+	return bufferState{used: uint32(m.fills[i] * replyBytes), size: modelBuffer * replyBytes, drops: uint32(m.drops[i])}, true
 }
 
 func (m *modelLoad) dropped() (sum int) {
@@ -404,6 +483,19 @@ func TestPolicyLoads(t *testing.T) {
 			return 0
 		}
 	}
+	// strong is the same with 400k, which is too much for 2 sockets.
+	strong := func(d time.Duration) func(time.Duration) float64 {
+		return func(at time.Duration) float64 { return pulses(d)(at) * 400 / 250 }
+	}
+	// growing has pulses that fill 2 buffers to 40 %, and after 20 s some that would
+	// overflow them.
+	growing := func(at time.Duration) float64 {
+		if at < 20*second {
+			return strong(50 * time.Millisecond)(at)
+		}
+		return strong(150 * time.Millisecond)(at)
+	}
+	inBurst := func(at time.Duration) bool { return at >= 30*second && at < 60*second }
 	after := func(start time.Duration, f func(time.Duration) float64) func(time.Duration) float64 {
 		return func(at time.Duration) float64 {
 			if at < start {
@@ -444,6 +536,15 @@ func TestPolicyLoads(t *testing.T) {
 		{"positive: the pulses begin when 1 socket is in use again", modelLoad{active: 1000, wait: chance, offers: steady(100_000), pulse: after(35*second, pulses(100*time.Millisecond))}, false, 10 * time.Minute, 0, 3, result{2, 2, 0, 0}},
 		{"negative: the pulses are small enough for 1 socket", modelLoad{active: 1000, wait: chance, offers: steady(100_000), pulse: pulses(5 * time.Millisecond)}, false, 10 * time.Minute, 0, 2, result{1, 2, 0, 0}},
 		{"corner: each look at the buffers comes 30 ms late", modelLoad{active: 1000, wait: chance, offers: steady(100_000), pulse: after(35*second, pulses(100*time.Millisecond)), late: 30 * time.Millisecond}, false, 10 * time.Minute, 0, 3, result{2, 2, 0, 0}},
+		{"positive: pulses that fill 2 buffers to 40 %, then some that overflow 2 but not 4", modelLoad{active: 1000, wait: chance, offers: steady(100_000), pulse: after(2*second, growing)}, false, 10 * time.Minute, 0, 14, result{4, 4, 0, 0}},
+		{"negative: pulses that fill 2 buffers to 20 %", modelLoad{active: 1000, wait: chance, offers: steady(100_000), pulse: after(2*second, strong(24*time.Millisecond))}, false, 10 * time.Minute, 0, 1, result{2, 2, 0, 0}},
+		{"corner: the growing pulses, and each look comes 30 ms late", modelLoad{active: 1000, wait: chance, offers: steady(100_000), pulse: after(2*second, growing), late: 30 * time.Millisecond}, false, 10 * time.Minute, 0, 14, result{4, 4, 0, 0}},
+		{"corner: S1, with pulses in the burst only", modelLoad{active: 1000, wait: bunches, offers: burst(inBurst), pulse: func(at time.Duration) float64 {
+			if inBurst(at) {
+				return strong(50 * time.Millisecond)(at)
+			}
+			return 0
+		}}, false, 90 * second, 30 * second, 6, result{1, 4, 0, 0}},
 	}
 	var load modelLoad
 	origListen, origConfigure := listenPacket, configure

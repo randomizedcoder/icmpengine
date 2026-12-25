@@ -19,8 +19,9 @@ const (
 	// often while no Ping is active.
 	governorTick = 250 * time.Millisecond
 	governorIdle = time.Second
-	// watchTick is how often the receive buffers are looked at in the first watchFor
-	// after a change to fewer sockets. Later it is with each sample.
+	// watchTick is how often the receive buffers are looked at while several sockets are
+	// in use but not all that may be, and in the first watchFor after a change to fewer.
+	// Otherwise it is with each sample.
 	watchTick = 10 * time.Millisecond
 	watchFor  = 10 * time.Second
 )
@@ -34,75 +35,77 @@ type pressureSample struct {
 	// replies that stood to be read, during the last governorTick, of all sockets.
 	sendQueue, replyQueue float64
 	// fill is how full the fullest receive buffer in use was at any look, from 0 to 1.
-	// It is 0 if that is not known, or if there never was more than one socket.
+	// It is 0 if that is not known.
 	fill float64
 }
 
 // governor adapts the number of sockets to the load until the engine closes. It
 // samples the pressure every governorTick, and looks at the receive buffers more often
-// when fewer sockets are being tried.
+// when more sockets may be needed soon.
 func (e *Engine) governor() {
 	defer e.governorWG.Done()
 	var (
 		timer    sleepTimer
-		buffers  bufferGauges // none until there is more than one socket
+		buffers  bufferGauges
 		fill     float64      // the most since the last sample
+		active   int          // addresses, at the last sample
 		last     = time.Now() // the last sample
 		looked   = last
 		due      = last.Add(governorTick) // the next one
-		watching time.Time                // until when
+		watching time.Time                // until when, after a step down
 	)
 	defer timer.stop()
+	buffers.add(e)
 	for wait := governorTick; timer.sleepOrWake(e.ctx, wait, nil) == sleepDone; {
 		now := time.Now()
 		have := e.Sockets()
-		full, dropped := buffers.look(have)
-		if full > backFill {
-			if n := e.policy.goBack(); n != have {
-				e.inUse.Store(int32(n)) //nolint:gosec // at most maxSockets
+		l := buffers.look(have)
+		if want := e.policy.looked(l, active); want != have {
+			n, ok := e.use(want, have, "receive buffer too full",
+				"fill", l.fill, "bytes", l.used, "dropped", l.dropped, "sinceLastLook", now.Sub(looked))
+			if !ok {
+				return
+			}
+			buffers.add(e)
+			have, watching = n, time.Time{}
+		}
+		fill, looked = max(fill, l.fill), now
+
+		if !now.Before(due) {
+			s := e.samplePressure(now.Sub(last))
+			s.fill = fill
+			last, fill, active = now, 0, s.active
+			next := governorTick
+			if active == 0 {
+				next = governorIdle
+			}
+			due = now.Add(next)
+			if want := e.policy.next(s); want != have {
+				n, ok := e.use(want, have, "sample",
+					"sendQueue", s.sendQueue, "replyQueue", s.replyQueue, "fill", s.fill, "active", s.active, "packets", s.packets)
+				if !ok {
+					return
+				}
+				buffers.add(e)
 				watching = time.Time{}
-				if e.debugOn() {
-					e.logger.Debug("receive buffer too full, back to more sockets per family", "from", have, "to", n,
-						"fill", full, "dropped", dropped, "sinceLastLook", now.Sub(looked))
+				if n < have {
+					watching = now.Add(watchFor)
 				}
 				have = n
 			}
 		}
-		fill, looked = max(fill, full), now
-
-		active := true
-		if !now.Before(due) {
-			s := e.samplePressure(now.Sub(last))
-			s.fill = fill
-			last, fill, active = now, 0, s.active > 0
-			next := governorTick
-			if !active {
-				next = governorIdle
-			}
-			due = now.Add(next)
-			want, ok := e.follow(s, have)
-			if !ok {
-				return
-			}
-			switch {
-			case want > have:
-				buffers.add(e)
-				watching = time.Time{}
-			case want < have:
-				watching = now.Add(watchFor)
-			}
-		}
 		wait = due.Sub(now)
-		if active && now.Before(watching) {
+		few := have > 1 && have < e.policy.limit
+		if active > 0 && l.known && (few || now.Before(watching)) {
 			wait = min(wait, watchTick)
 		}
 	}
 }
 
-// follow asks the policy what to do about a sample, with have sockets per family in use,
-// and does it. It returns how many are in use then, and false if the engine is closing.
-func (e *Engine) follow(s pressureSample, have int) (int, bool) {
-	want := e.policy.next(s)
+// use makes the Pings use want sockets per family instead of have, as the policy has
+// decided, and tells the policy if that fails. It returns how many are in use then, and
+// false if the engine is closing. The reason and its details are for the log.
+func (e *Engine) use(want, have int, reason string, details ...any) (int, bool) {
 	if want > have {
 		if err := e.grow(want); err != nil {
 			if e.ctx.Err() != nil {
@@ -112,14 +115,13 @@ func (e *Engine) follow(s pressureSample, have int) (int, bool) {
 			e.policy.growFailed()
 			return have, true
 		}
-	} else if want < have {
+	} else {
 		// The sockets stay open: replies to them still come, and growing
 		// again costs nothing.
 		e.inUse.Store(int32(want)) //nolint:gosec // at most maxSockets
 	}
-	if want != have && e.debugOn() {
-		e.logger.Debug("sockets per family changed", "from", have, "to", want,
-			"sendQueue", s.sendQueue, "replyQueue", s.replyQueue, "fill", s.fill, "active", s.active, "packets", s.packets)
+	if e.debugOn() {
+		e.logger.Debug("sockets per family changed", append([]any{"from", have, "to", want, "reason", reason}, details...)...)
 	}
 	return want, true
 }

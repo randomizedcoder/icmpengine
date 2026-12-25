@@ -743,9 +743,11 @@ func TestCloseDuringGrow(t *testing.T) {
 	tests := []struct {
 		description string
 		repeats     int
-		expected    int // sockets and goroutines left
+		byFill      bool // it grows by the fill of a buffer
+		expected    int  // sockets and goroutines left
 	}{
-		{"corner: Close during growth, 200 times", 200, 0},
+		{"corner: Close during growth, 200 times", 200, false, 0},
+		{"corner: Close during growth by fill, 200 times", 200, true, 0},
 	}
 	for _, tc := range tests {
 		t.Run(tc.description, func(t *testing.T) {
@@ -761,6 +763,10 @@ func TestCloseDuringGrow(t *testing.T) {
 				}
 				// As the governor does, so that Close waits for it.
 				e.governorWG.Go(func() {
+					if tc.byFill { // long before the governor's first look
+						e.use(e.policy.looked(bufferLook{fill: 1, dropped: 1, known: true}, 1000), 1, "test")
+						return
+					}
 					if err := e.grow(4); err != nil && !errors.Is(err, context.Canceled) {
 						t.Errorf("grow: %v", err)
 					}

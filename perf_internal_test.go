@@ -282,8 +282,7 @@ func TestHotPathAllocs(t *testing.T) {
 		{
 			description: "positive: the governor's look at the receive buffers",
 			fn: func() {
-				fill, _ := gauges.look(1)
-				sinkOK = fill < 1
+				sinkOK = autoEngine.policy.looked(gauges.look(1), 1) == 1
 			},
 		},
 		{
