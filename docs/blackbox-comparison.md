@@ -137,8 +137,14 @@ ip -6 route add fd21:21::/64 via fd10:10:12::2
 - **Dead targets:** `10.21.0.0/16` and `fd21:21::/64`. hp2 has no route for them
   and does not forward, so it drops them without an error. The probe waits for
   the whole timeout.
-- **Delay, jitter and loss:** `tc qdisc add dev enp1s0f0np0 root netem …` on
-  hp2, on the replies. This replaces the `mq`/`fq_codel` qdisc there; teardown
+- **Delay, jitter and loss:** on hp2, on the echo replies only: an `nft` rule
+  sends them to a `netem` in the second band of a `prio` qdisc. Everything else
+  stays in the first band, which has no `netem`. The link also carries the PTP
+  messages that set hp1's and hp2's clocks, and `netem` measures its delays with
+  those clocks. (Until 2026-12-24 `netem` sat at the root and delayed PTP as well,
+  so the delay and loss rows measured before then ran with clocks that could be
+  steered off. Their jitter was also uniform, not normal. The internet mix always
+  used `prio`.) This replaces the `mq`/`fq_codel` qdisc there; teardown
   puts it back. Every `netem` has `limit 100000` packets, far more than any
   row queues, so `netem` never drops for lack of room.
 - **Internet mix:** targets on the internet are 20–200 ms away, with jitter
@@ -156,7 +162,7 @@ ip -6 route add fd21:21::/64 via fd10:10:12::2
   priority of each echo reply from its source address, `ip saddr & 0.0.0.7`
   and `ip6 saddr & ::7`. A `prio` qdisc with 9 bands reads that priority and
   has one `netem` per band; its first band has no `netem` and takes
-  everything else (ARP, neighbour discovery). `prio` has no rate limit. Loss
+  everything else (PTP, ARP, neighbour discovery). `prio` has no rate limit. Loss
   is on the replies only, so 2 % of probes fail, each after the full timeout.
 
 The smoke test confirmed that a `local` route answers echo for the range, for

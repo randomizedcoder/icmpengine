@@ -47,10 +47,61 @@ on() {
 # netem never drops for lack of room.
 NETEM_LIMIT="${NETEM_LIMIT:-100000}"
 
+# netem_args DELAY_MS JITTER_MS LOSS_PCT: the options of one netem. Jitter is
+# one standard deviation of a normal distribution; without "distribution" netem
+# would take it as the half-width of a uniform one.
+netem_args() {
+  local args="limit $NETEM_LIMIT"
+  (( $1 > 0 ))     && args+=" delay ${1}ms"
+  (( $2 > 0 ))     && args+=" ${2}ms distribution normal"
+  [[ "$3" != 0 ]]  && args+=" loss ${3}%"
+  echo "$args"
+}
+
+# Only echo replies may go through a netem. The test links also carry the PTP
+# messages that set the hosts' clocks, and netem times its delays by those
+# clocks: with PTP delayed too, a clock is steered off, and the delays with it.
+# So the root qdisc is always a prio, whose band 1:1 has no netem and takes
+# everything that no nft rule sorts into another band (PTP, ARP, neighbour
+# discovery). bench/load/lib.sh has the same functions.
+
+# prio_tc IF BANDS: that root qdisc.
+prio_tc() {
+  echo "tc qdisc replace dev $1 root handle 1: prio bands $2 priomap 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0"
+}
+
+# replies_nft IF BAND4 BAND6: nft rules that send echo replies to the bands
+# that the two expressions give. Feed them to "nft -f -".
+replies_nft() {
+  cat <<EOF
+table inet bbcmp
+delete table inet bbcmp
+table inet bbcmp {
+  chain replies {
+    type filter hook postrouting priority filter; policy accept;
+    oifname "$1" icmp type echo-reply meta priority set $2
+    oifname "$1" icmpv6 type echo-reply meta priority set $3
+  }
+}
+EOF
+}
+
+# netem_nft IF: all echo replies to the band of netem_tc.
+netem_nft() { replies_nft "$1" 1:2 1:2; }
+
+# netem_tc IF DELAY_MS JITTER_MS LOSS_PCT: the commands that put one netem on
+# an interface's echo replies (with netem_nft), or nothing if there is nothing
+# for it to do.
+netem_tc() {
+  local dev="$1"; shift
+  [[ "$1" == 0 && "$3" == 0 ]] && return
+  prio_tc "$dev" 2
+  echo "tc qdisc add dev $dev parent 1:2 handle 20: netem $(netem_args "$@")"
+}
+
 # A mix gives each target one of several RTT bands (bbcmp matrix -mix NAME).
 # nft sorts the echo replies into bands by the last three bits of their
 # source address; a prio qdisc sends each band through its own netem.
-# Band 1:1 has no netem and takes everything else (ARP, neighbour discovery).
 
 # mix_nft MIX IF: print the nft rules. Feed them to "nft -f -".
 mix_nft() {
@@ -60,26 +111,15 @@ mix_nft() {
     map6+="${map6:+, }::$band : 1:$((band + 2))"
   done < <("$BIN/bbcmp" matrix -mix "$mix")
   [[ -n "$map4" ]] || die "no mix $mix"
-  cat <<EOF
-table inet bbcmp
-delete table inet bbcmp
-table inet bbcmp {
-  chain replies {
-    type filter hook postrouting priority filter; policy accept;
-    oifname "$dev" icmp type echo-reply meta priority set ip saddr & 0.0.0.7 map { $map4 }
-    oifname "$dev" icmpv6 type echo-reply meta priority set ip6 saddr & ::7 map { $map6 }
-  }
-}
-EOF
+  replies_nft "$dev" "ip saddr & 0.0.0.7 map { $map4 }" "ip6 saddr & ::7 map { $map6 }"
 }
 
 # mix_tc MIX IF: print the tc commands. Feed them to a shell.
 mix_tc() {
   local mix="$1" dev="$2" band delay jitter loss
-  echo "tc qdisc replace dev $dev root handle 1: prio bands 9 priomap 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0"
+  prio_tc "$dev" 9
   while read -r band delay jitter loss; do
-    echo "tc qdisc add dev $dev parent 1:$((band + 2)) handle $((band + 2))0: netem limit $NETEM_LIMIT" \
-      "delay ${delay}ms ${jitter}ms distribution normal loss ${loss}%"
+    echo "tc qdisc add dev $dev parent 1:$((band + 2)) handle $((band + 2))0: netem $(netem_args "$delay" "$jitter" "$loss")"
   done < <("$BIN/bbcmp" matrix -mix "$mix")
 }
 
