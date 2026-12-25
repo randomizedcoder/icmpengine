@@ -228,7 +228,7 @@ all validated by the same correctness suite:
 - `icmpengine.BackendPairing` — pairing heap.
 - `icmpengine.BackendBTree` — [`github.com/google/btree`](https://github.com/google/btree).
 - `icmpengine.BackendRadix` — fixed-base radix trie.
-- `icmpengine.BackendTimingWheel` — hierarchical timing wheel + btree overflow.
+- `icmpengine.BackendTimingWheel` — hierarchical timing wheel + btree overflow. **Do not use it under load**: it gets slower as the engine ages ([why](docs/backends.md#backendtimingwheel--hierarchical-timing-wheel)).
 
 ```go
 eng, _ := icmpengine.New(icmpengine.WithExpiryBackend(icmpengine.BackendHeap)) // opt into the stdlib heap

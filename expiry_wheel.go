@@ -8,11 +8,16 @@ package icmpengine
 // past the coarsest level spill into an exact-ordered google/btree overflow, and
 // peek returns min(earliest wheel entry, overflow.Min()).
 //
-// Honest limitation: because base is fixed (there is no external "now" tick in
-// this abstraction), a wide spread of timeouts inserted min-last pushes much of
-// the working set into the overflow btree, so under heterogeneous timeouts the
-// wheel degrades toward btree performance. It is at its best under near-monotonic
-// (uniform-timeout) load. It keeps its own addr->seq index and ignores pending.index.
+// Do not use it under load. The base never moves, because nothing tells this
+// structure the time, so the wheel gets coarser as the engine ages: a second
+// after the first push every new entry lands in the level of 1-second slots,
+// and after 17 minutes in that of 1000-second slots. A slot then holds most of
+// the outstanding requests, and an insert walks its sorted list. With 12,500
+// entries an insert and a removal take 2 µs when the wheel is new and 79 µs
+// when it is 5 s old; the default heap takes 2.3 µs at any age. Timeouts that
+// differ widely also push entries into the overflow btree.
+//
+// It keeps its own addr->seq index and ignores pending.index.
 
 import (
 	"math/bits"

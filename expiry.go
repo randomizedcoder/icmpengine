@@ -87,7 +87,9 @@ const (
 	// BackendPairing uses a pairing heap (O(1) push/peek).
 	BackendPairing
 	// BackendTimingWheel uses a hierarchical absolute-time timing wheel with a
-	// btree overflow. Best under near-monotonic load; see expiry_wheel.go.
+	// btree overflow. Do not use it under load: an insert gets slower as the
+	// engine ages, because its slots are relative to the first request and grow
+	// into long lists. It is kept for comparison; see docs/backends.md.
 	BackendTimingWheel
 
 	// daryFanout is the fan-out for BackendDaryHeap (8 benchmarks best; see
