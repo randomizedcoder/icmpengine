@@ -43,6 +43,8 @@ func main() {
 		err = cmdJudge(os.Args[2:])
 	case "cycles":
 		err = cmdCycles(os.Args[2:], os.Stdout, os.Stderr)
+	case "slow-sends":
+		err = cmdSlowSends(os.Args[2:], os.Stdout)
 	case "report":
 		err = cmdReport(os.Args[2:])
 	default:
@@ -55,7 +57,7 @@ func main() {
 }
 
 func usage() {
-	fmt.Fprintln(os.Stderr, "usage: ieload run|matrix|report|judge|cycles [flags]")
+	fmt.Fprintln(os.Stderr, "usage: ieload run|matrix|report|judge|cycles|slow-sends [flags]")
 	os.Exit(2)
 }
 

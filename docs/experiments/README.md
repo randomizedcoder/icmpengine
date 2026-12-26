@@ -24,6 +24,7 @@ results; [engine-load.md](../engine-load.md) describes the test bed, the rows
 | [Growing before a receive buffer overflows](grow-by-fill.md) | 2026-12-25 | Pulses no longer overflow the sockets in H0: drops in 5 of 6 runs before, in none of 6 now. Two rules failed: 2 sockets stay after a burst, since fixed, and H2-40 costs 2.8 % more CPU |
 | [Scaling up and down, in cycles](scale-cycles.md) | 2026-12-25 | The way down is fixed: 1 socket 20 s after each burst. Not all rules hold: a burst that meets 1 socket can lose thousands of pings before the engine grows |
 | [Scaling up and down for 4 hours](scale-cycles-soak.md) | 2026-12-25 | Not run, as the cycles above did not pass |
+| [Growing when sends are slow, the calibration](slow-sends-calibration.md) | 2026-12-25 | Not run yet |
 
 ## Adding one
 
