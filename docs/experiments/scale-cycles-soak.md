@@ -7,8 +7,10 @@ descriptors or goroutines?
 
 ## Change
 
-None. This is the engine of [scale-cycles](scale-cycles.md), `91109d7`, and its load: 120
-cycles of a burst of 60 s and a light load of 60 s. It is run only if that experiment passes.
+None. This is the engine of [slow-sends](slow-sends.md), `904b718`, and the load of its
+`quick`: 120 cycles of a burst of 60 s and a light load of 60 s. It is run only if that
+experiment passes. It was planned for `91109d7`, which did not pass
+[scale-cycles](scale-cycles.md).
 
 ## Run it
 
@@ -18,7 +20,7 @@ cycles of a burst of 60 s and a light load of 60 s. It is run only if that exper
 ```sh
 nix run .#load -- experiment scale-cycles-soak
 cd bench/load/results/DATE-scale-cycles-soak
-../../bin/ieload cycles soak/S3/1
+../../bin/ieload cycles -up 250ms soak/S3/1
 ```
 
 The raw data stay on this machine. For another length, change `CYCLES` in the conf, or use
@@ -26,8 +28,8 @@ The raw data stay on this machine. For another length, change `CYCLES` in the co
 
 ## Expect
 
-Written before the run. The rules of [scale-cycles](scale-cycles.md) for each cycle and the
-run, and:
+Written before the run. The rules of [slow-sends](slow-sends.md) for `quick`, for each cycle
+and the run, and for when a run is valid, and:
 
 | what | rule |
 |---|---|
@@ -39,5 +41,4 @@ fails, that is reported, and no limit is changed to fit.
 
 ## Results
 
-Not run. [scale-cycles](scale-cycles.md) did not pass: pings are lost at the start of a burst,
-until the engine has more than 1 socket.
+Not run yet.
