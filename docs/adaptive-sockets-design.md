@@ -240,7 +240,9 @@ If a burst meets 1 socket and fills no buffer, only the standing queue helped, a
 wakes the governor, which grows after 3 looks, 10 ms apart, that each found one. The numbers
 are from a [calibration](experiments/slow-sends-calibration.md), and its test is
 [slow-sends](experiments/slow-sends.md). A Ping learns the wait from
-the clock it reads after each write anyway, so this costs one comparison a packet.
+the clock it reads after each write anyway, so this costs one comparison a packet. In all runs
+the engine had 2 sockets within 0.08 s of a burst, and at least 99.999 % of the pings
+succeeded.
 
 **Later, if it is worth it:** let the standing queue decide when to grow, with one climbing
 step after it, which concerns 1. It has not been tried, and needs a plan and runs of its own.

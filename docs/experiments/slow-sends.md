@@ -78,3 +78,45 @@ lost pings, so this cannot make the engine look better. No rule for the engine w
 
 The rule most at risk is that for replies. The calibration saw a burst after 0.08 s at the
 latest, and the timeout is 0.1 s. What waits by then still has to be sent.
+
+## Results
+
+2026-12-25, hp1 to hp3. All 50 runs are valid, and every rule holds.
+
+| what | `91109d7` | `904b718` | holds |
+|---|---|---|---|
+| replies, `quick` run | 99.943 to 99.990 % | 99.9993 to 100 % | yes |
+| pings lost in a `quick` run of 49.5 million | 4,799; 21,951; 28,304 | 25 to 305 | |
+| replies, all other runs of cycles | | 99.9999 % or more | yes |
+| the worst cycle | 99.930 % | 99.999 % | yes |
+| 2 sockets after | 0.07 to 0.72 s | 0.05 to 0.08 s | yes |
+| 4 sockets after | 0.53 to 2.64 s | 0.36 to 0.57 s | yes |
+| 1 socket after | 20.1 to 20.4 s | 20.0 to 20.4 s | yes |
+| changes in a cycle: `quick`, `long`; `flapping` | 4 | 4; 0 to 2 | yes |
+| `flapping`: drift and leaks | | none in 3 runs of 30 cycles | yes |
+| S1; S2 | | back at 1, 4 changes; 4 changes | yes |
+| H0: dropped after the warm-up, sockets at the end | 0, 4 | 0, 4 | yes |
+| CPU per packet: H0 | 23.34 µs | 23.25 µs, -0.4 % | yes |
+| F1 | 20.28 µs | 20.32 µs, +0.2 % | yes |
+| H2-40 | 28.83 µs | 28.69 µs, -0.5 % | yes |
+| rate: A1-1k | 559,981 a second | 556,733 a second, -0.6 % | yes |
+| A1-1 | 22,170 a second | 22,152 a second, -0.1 % | yes |
+
+- **The runs prove something, but only just.** `91109d7` had to miss the rule for replies in 2
+  of 3 `quick` runs, and missed it in 2. In the third, 2 of the 3 bursts filled a receive
+  buffer, so it grew after 0.08 s.
+- **Two runs were repeated**, `flapping` 2 and `long` 1. The repeats answered every request,
+  so they are valid by the rule from before the change above too: the result does not depend
+  on it. The first ones pass as well when judged by the new rule, with at least 99.9998 % in
+  each cycle.
+- **`quick46`** had 2 sockets after 0.06 to 0.07 s and lost no ping. It had 4 after 5.9 to
+  7.4 s, for which it has no rule.
+
+## Conclusion
+
+The change stays. The engine has 2 sockets within 0.08 s of a burst, before the timeout of the
+lab, and a burst loses a handful of pings, not thousands. It costs nothing that these rows can
+show. The [run of 4 hours](scale-cycles-soak.md) can follow.
+
+What it does not show: a timeout much shorter than 0.1 s. Until the engine has grown, packets
+wait 40 ms or more.
