@@ -25,6 +25,7 @@ results; [engine-load.md](../engine-load.md) describes the test bed, the rows
 | [Scaling up and down, in cycles](scale-cycles.md) | 2026-12-25 | The way down is fixed: 1 socket 20 s after each burst. Not all rules hold: a burst that meets 1 socket can lose thousands of pings before the engine grows |
 | [Scaling up and down for 4 hours](scale-cycles-soak.md) | 2026-12-25 | Not run, as the cycles above did not pass |
 | [Growing when sends are slow, the calibration](slow-sends-calibration.md) | 2026-12-25 | A send that waits over 40 ms in 3 looks, 10 ms apart, shows a burst after 0.08 s at most, where the engine took 0.5 to 0.8 s, and never fires in a light load |
+| [Growing when sends are slow](slow-sends.md) | 2026-12-25 | Not run yet |
 
 ## Adding one
 

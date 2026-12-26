@@ -238,7 +238,8 @@ If a burst meets 1 socket and fills no buffer, only the standing queue helped, a
 0.8 s. Until then 2 to 5 % of the pings timed out waiting to be sent:
 [results](experiments/scale-cycles.md). So a packet that waited more than 40 ms to be sent now
 wakes the governor, which grows after 3 looks, 10 ms apart, that each found one. The numbers
-are from a [calibration](experiments/slow-sends-calibration.md). A Ping learns the wait from
+are from a [calibration](experiments/slow-sends-calibration.md), and its test is
+[slow-sends](experiments/slow-sends.md). A Ping learns the wait from
 the clock it reads after each write anyway, so this costs one comparison a packet.
 
 **Later, if it is worth it:** let the standing queue decide when to grow, with one climbing
