@@ -81,6 +81,12 @@ than the exporter was the limit:
 - the exporter or the responder was not sampled;
 - in a mix row, the median RTT of a band is more than 10 % from its delay.
 
+## Do not read the list of ping sockets
+
+The collector on the exporter's host runs with `-no-ping-sockets`. Reading
+`/proc/net/icmp` once a second made the native prober fail row D2, where it has
+21,000 ping sockets open. See "The adaptive engine" in the comparison document.
+
 ## The internet mix
 
 Rows N1 to N3 give each target one of 8 RTT bands (20 to 200 ms, 15 % jitter,

@@ -559,48 +559,52 @@ socket carries easily, so the results should be those of v1.3.0:
 
 N-R is expected to fail D2 again.
 
-**Results.** Medians of 2 runs.
-CSV: [`results.csv`](../bench/blackbox/results/2026-12-26-adaptive/results.csv).
+**Results.** Medians of 2 runs, all valid but those marked as failed.
+CSV: [six rows](../bench/blackbox/results/2026-12-26-adaptive/results.csv); N-U and E of
+D1 and D2 are from [the repeat](../bench/blackbox/results/2026-12-26-no-socket-list/results.csv),
+for the reason below.
 
 | row | N-U µs | N-R µs | E µs | RSS MB (N-U / N-R / E) | fds (N-U / N-R / E) |
 |---|---|---|---|---|---|
 | T6 | 787 | 794 | 666 | 51 / 53 / 51 | 41 / 45 / 35 |
 | R2-65k | 649 | 675 | 636 | 266 / 267 / 154 | 1838 / 1833 / 937 |
-| D1 | 697 | 819 | 683 | 1078 / 1264 / 513 | 8389 / 8424 / 4251 |
-| D2 | not conclusive | failed | 744 | – / – / 2376 | – / – / 21710 |
+| D1 | 686 | 819 | 686 | 1039 / 1264 / 511 | 8372 / 8424 / 4286 |
+| D2 | 788 | failed | 743 | 5089 / – / 2373 | 42993 / – / 21348 |
 | C1-65k | failed | failed | 414 | – / – / 39 | – / – / 48 |
 | N1-65k | 668 | 705 | 657 | 362 / 371 / 200 | 2628 / 2670 / 1327 |
 
-- **E does what was expected in every row that N-U can be compared in,** and carries all
-  six: 100 % success, 98 % in the mix. CPU per probe is 15 % below N-U in T6 and about
-  2 % below in R2-65k, D1 and N1-65k, which is inside the noise. In D1 it needs 48 % of
-  the memory and 51 % of the descriptors.
-- **No change from v1.3.0:** E's CPU per probe is 0–3 % lower than in the first pass,
-  and 4 % lower in the mix, about as much as the noise.
-- **C1-65k:** N-U and N-R fail as before, with 58–66 % success.
-- **N-R** fails D2 as expected, and costs 17 % more CPU than N-U in D1.
+- **All that was expected of E holds but one detail:** in D2 its CPU per probe is 6 % below
+  N-U's, not within 5 %. It carries all six rows: 100 % success, 98 % in the mix.
+- **CPU per probe:** 15 % below N-U in T6, 6 % in D2, and the same within 2 % in R2-65k, D1
+  and N1-65k.
+- **Memory and descriptors** in D1 and D2: 47–51 % of N-U's.
+- **No change from v1.3.0:** E's CPU per probe is 0–4 % lower than in the first pass, about
+  as much as the noise.
+- **C1-65k:** N-U and N-R fail as in the first pass, with 58–66 % success.
+- **N-R** fails D2 as expected, and costs 19 % more CPU than N-U in D1.
 
-**D2 with N-U is not conclusive.** In the first pass it succeeded, with 787 µs. Now it
-answers the live targets, but 26–32 % of all requests time out in the driver, and the
-exporter uses 3.7 CPUs of system time instead of 0.83, from the first seconds on. Both runs
-are invalid: the driver fell behind. Four more runs of the row looked for the cause:
+**The collector made N-U fail D2 at first.** Since `f819314` (2026-12-24) `bbcmp collect` also
+read `/proc/net/icmp`, the list of all ping sockets, once a second. N-U then failed D2 in all
+eight runs with it: 19–47 % of the requests timed out, and the exporter used 3.7 CPUs of system
+time instead of 0.83. In a profile 41 % of its CPU was spinning on the kernel's one lock for
+ping sockets, which every probe of N-U takes to open and to close its socket. The likely
+mechanism is that the kernel holds that lock while it writes the list, here of 21,000 sockets.
 
-| exporter | runs | requests timed out |
-|---|---|---|
-| `1f29718`, this build (profiled) | 1 | 45 % |
-| `8ef45b8`, without the raw-socket merge, Go 1.27.3 | 2 | 19–25 % |
-| `d0b6e55`, the commit of the first pass, Go 1.27.4 | 1 | 26 % |
+| exporter | hp1 | list read | N-U, D2 |
+|---|---|---|---|
+| `1f29718` | up 2.7 days | yes | failed, 3 of 3 |
+| `8ef45b8`, `d0b6e55` (first pass) | up 2.7 days | yes | failed, 3 of 3 |
+| `1f29718` | restarted | yes | failed, 2 of 2 |
+| `1f29718` | same boot | **no** | **passed, 2 of 2, as in the first pass** |
 
-- **It is not the exporter:** the commit that passed on 2026-12-20 fails too. D1 with that
-  commit is as before (699 µs against 687).
-- **Where the time goes:** 41 % of the exporter's CPU spins on the kernel's one lock for all
-  ping sockets, half in `ping_get_port` (bind) and half in `ping_unhash` (close). The native
-  prober takes it for each probe; E opens no socket per probe and does not notice.
-- **What changed is not known.** The kernel and the settings looked at are the same, but
-  hp1 has been up for 2.7 days with billions of pings, and had restarted within hours of
-  the first pass. A restart of hp1 and D2 again would show whether that is it.
-- So D2 does not show that N-U fails at this load. It shows that N-U can, depending on
-  the state of the host.
+- So neither the exporter nor the state of hp1 was the cause. `run.sh` now gives the
+  exporter's collector `-no-ping-sockets`.
+- D1 was affected a little: N-U's p99 scrape time is 1.8 ms without the list, 4.4 ms with it.
+  The other rows have fewer sockets open, and N-U's results in them are those of the first
+  pass.
+- **It can happen outside a test:** anything that reads `/proc/net/icmp` often on a host with
+  many native probes open may slow them down. E has a few sockets, and D2 with and without the
+  list is the same.
 
 ### What the profiles suggest, in order
 

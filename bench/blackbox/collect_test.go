@@ -181,6 +181,12 @@ func TestCollectorSample(t *testing.T) {
 			absent:      []string{"proc.utime_s", "exp.go_goroutines"},
 		},
 		{
+			description: "negative: without the list of ping sockets; the rest is still sampled",
+			collector:   Collector{Root: "testdata/proc", Pid: 4242, NoPingSockets: true},
+			expected:    Sample{"Icmp.InEchos": 5, "proc.fds": 3, "cpu.softirq_s": 0.3},
+			absent:      []string{"icmp.sock_drops", "icmp.rxq_max_bytes", "icmp6.sock_drops", "icmp6.rxq_max_bytes"},
+		},
+		{
 			description: "negative: process is gone; the rest is still sampled",
 			collector:   Collector{Root: "testdata/proc", Pid: 1},
 			expected:    Sample{"Icmp.InEchos": 5},

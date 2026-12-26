@@ -131,6 +131,7 @@ func cmdCollect(ctx context.Context, args []string) error {
 		ifaces  = fs.String("ifaces", "", "comma-separated NICs whose ethtool -S counters are sampled; empty for none")
 		ethtool = fs.String("ethtool", "ethtool", "ethtool binary")
 		tc      = fs.String("tc", "", "tc binary, to sample the netem queues of -ifaces; empty for not")
+		noPing  = fs.Bool("no-ping-sockets", false, "do not read the list of ping sockets: that holds up a process with thousands of them")
 	)
 	_ = fs.Parse(args)
 	w := os.Stdout
@@ -142,7 +143,7 @@ func cmdCollect(ctx context.Context, args []string) error {
 		defer f.Close()
 		w = f
 	}
-	c := &Collector{Pid: *pid, MetricsURL: *metrics, Ethtool: *ethtool, Tc: *tc}
+	c := &Collector{Pid: *pid, MetricsURL: *metrics, Ethtool: *ethtool, Tc: *tc, NoPingSockets: *noPing}
 	if *ifaces != "" {
 		c.Ifaces = strings.Split(*ifaces, ",")
 	}

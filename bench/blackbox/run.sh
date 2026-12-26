@@ -91,7 +91,7 @@ on "$EXPORTER" "
   curl -sf -o /dev/null http://127.0.0.1:9115/-/healthy || { echo 'exporter did not start'; journalctl -u bbcmp-exporter --no-pager | tail -20; exit 1; }
   pid=\$(systemctl show -p MainPID --value bbcmp-exporter)
   systemd-run -q --unit=bbcmp-collect --collect \
-    $REMOTE_DIR/bbcmp collect -pid \$pid -metrics http://127.0.0.1:9115/metrics -out $REMOTE_DIR/collect.jsonl \
+    $REMOTE_DIR/bbcmp collect -no-ping-sockets -pid \$pid -metrics http://127.0.0.1:9115/metrics -out $REMOTE_DIR/collect.jsonl \
       -kill-below-mb $GUARD_AVAIL_MB -abort-file $REMOTE_DIR/aborted.txt
 "
 

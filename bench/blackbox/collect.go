@@ -344,7 +344,12 @@ type Collector struct {
 	Ifaces     []string // NICs whose ethtool -S counters are sampled
 	Ethtool    string   // ethtool binary; "ethtool" if empty
 	Tc         string   // tc binary, to sample the netem queues of Ifaces; empty for not
-	client     *http.Client
+	// NoPingSockets leaves out the list of ping sockets, and with it their
+	// drops and receive queues. The kernel holds its one lock for all ping
+	// sockets while it writes the list. With thousands of sockets that takes
+	// so long that a process which opens and closes them is held up.
+	NoPingSockets bool
+	client        *http.Client
 }
 
 // Sample takes one reading. A source that cannot be read is skipped and
@@ -380,8 +385,10 @@ func (c *Collector) Sample(ctx context.Context) (Sample, error) {
 	withFile("net/snmp6", func(r io.Reader) error { return parseSNMP6(r, snmp6Keep, s) })
 	withFile("net/softnet_stat", func(r io.Reader) error { return parseSoftnet(r, s) })
 	withFile("meminfo", func(r io.Reader) error { return parseMeminfo(r, s) })
-	withFile("net/icmp", func(r io.Reader) error { return parseICMPSockets(r, "icmp", s) })
-	withFile("net/icmp6", func(r io.Reader) error { return parseICMPSockets(r, "icmp6", s) })
+	if !c.NoPingSockets {
+		withFile("net/icmp", func(r io.Reader) error { return parseICMPSockets(r, "icmp", s) })
+		withFile("net/icmp6", func(r io.Reader) error { return parseICMPSockets(r, "icmp6", s) })
+	}
 	withFile("stat", func(r io.Reader) error { return parseCPUSoftirq(r, s) })
 	if ppm, ok, err := clockRate(); err != nil {
 		note(fmt.Errorf("adjtimex: %w", err))
