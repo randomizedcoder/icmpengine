@@ -485,7 +485,6 @@ func (e *Engine) sendPacket(ps *pingSend, i int, drop bool) (sendStatus, *ICMPEr
 		sawPacketErr, werr := writeWithRetry(ps.socket, ps.pkt.wire(p.seq, p.nonce), ps.dst)
 		written := time.Now()
 		ps.sendWait += written.Sub(ps.loopStart)
-		e.slow.count(written.Sub(ps.loopStart))
 		if werr == nil {
 			// The RTT counts from here: the time since send is spent
 			// waiting to write (the socket, the scheduler), not on the wire.

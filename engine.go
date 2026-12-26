@@ -350,7 +350,6 @@ type Engine struct {
 	receiversWG sync.WaitGroup
 	expirerWG   sync.WaitGroup
 	governorWG  sync.WaitGroup
-	slow        slowCounts
 	pingersWG   sync.WaitGroup
 
 	errMu sync.Mutex
@@ -515,9 +514,8 @@ func (e *Engine) Start(ctx context.Context) error {
 		}
 		e.startReceivers()
 		if e.autoSockets && e.nSockets > 1 {
-			e.governorWG.Add(2)
+			e.governorWG.Add(1)
 			go e.governor()
-			go e.logSlowSends()
 		}
 
 		e.started.Store(true)
