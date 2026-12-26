@@ -75,7 +75,7 @@ A run takes about 80 s: 10 s to warm up, 60 s measured, the rest around it.
 | `BUILD=old ENGINE_REF=origin/main ./build.sh` | the same, kept next to the others as `old`; a variant picks it with `BUILD=old` in `OVERRIDE` |
 | `./bin/ieload matrix` | every row; `-row ID` for one |
 | `./watch-sockets.sh > FILE` | until stopped: the number of ICMP sockets open on hp1, at each change |
-| `./bin/ieload cycles DIR...` | for runs of row S3: a CSV line for each cycle, then the rules of [scale-cycles](../../docs/experiments/scale-cycles.md); exits with 1 if a run breaks one |
+| `./bin/ieload cycles [-up 2s] [-full 5s] DIR...` | for runs of row S3: a CSV line for each cycle, then the rules of [scale-cycles](../../docs/experiments/scale-cycles.md); exits with 1 if a run breaks one |
 | `./bin/ieload slow-sends DIR...` | for runs of [slow-sends-calibration](../../docs/experiments/slow-sends-calibration.md): when an engine that grows by slow sends would have done so |
 | `./bin/ieload judge -dir results/<date>-auto-sockets` | the rules of the [auto-sockets](../../docs/experiments/auto-sockets.md) experiment, applied |
 

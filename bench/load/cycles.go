@@ -2,17 +2,17 @@ package main
 
 import (
 	"errors"
+	"flag"
 	"fmt"
 	"io"
 	"math"
 	"path/filepath"
 	"strconv"
+	"time"
 )
 
 // The rules of docs/experiments/scale-cycles.md. Times are in seconds, shares in %.
 const (
-	cycleUp         = 2.0   // from the start of a burst to 2 sockets
-	cycleFull       = 5.0   // and to all
 	cycleDown       = 25.0  // from its end to 1; no rule for a light load that is shorter
 	cycleRunOK      = 99.99 // success of the run
 	cycleOK         = 99.9  // success of each cycle
@@ -23,6 +23,14 @@ const (
 	driftGoroutines = 10.0  // and have this many goroutines more
 	driftRSSPct     = 10.0  // and this much more memory
 )
+
+// cycleLimits are the limits that an experiment can set, in seconds.
+type cycleLimits struct {
+	up   float64 // from the start of a burst to 2 sockets
+	full float64 // and to all; 0 for no rule
+}
+
+var defaultLimits = cycleLimits{up: 2, full: 5}
 
 // cycle is one burst and the light load after it.
 type cycle struct {
@@ -143,7 +151,7 @@ func maxChanges(on float64) int {
 }
 
 // faults are the rules that the run breaks, one line each.
-func (r cycleRun) faults() []string {
+func (r cycleRun) faults(most cycleLimits) []string {
 	var out []string
 	add := func(format string, args ...any) { out = append(out, fmt.Sprintf(format, args...)) }
 	// The times have an error of a poll, 10 ms, but the limits are taken as they are;
@@ -154,11 +162,11 @@ func (r cycleRun) faults() []string {
 	}
 	limit := maxChanges(r.on)
 	for i, c := range r.cycles {
-		if c.up > cycleUp+tiny {
-			add("cycle %d: 2 sockets %s after the burst began, want at most %g s", i+1, after(c.up), cycleUp)
+		if c.up > most.up+tiny {
+			add("cycle %d: 2 sockets %s after the burst began, want at most %g s", i+1, after(c.up), most.up)
 		}
-		if c.full > cycleFull+tiny {
-			add("cycle %d: all sockets %s after the burst began, want at most %g s", i+1, after(c.full), cycleFull)
+		if most.full > 0 && c.full > most.full+tiny {
+			add("cycle %d: all sockets %s after the burst began, want at most %g s", i+1, after(c.full), most.full)
 		}
 		if r.off >= cycleDown && c.down > cycleDown+tiny {
 			add("cycle %d: 1 socket %s after the burst ended, want at most %g s", i+1, after(c.down), cycleDown)
@@ -189,7 +197,9 @@ func (r cycleRun) faults() []string {
 		}
 	}
 	slower("2 sockets", func(c cycle) float64 { return c.up })
-	slower("all sockets", func(c cycle) float64 { return c.full })
+	if most.full > 0 {
+		slower("all sockets", func(c cycle) float64 { return c.full })
+	}
 	if r.off >= cycleDown {
 		slower("1 socket", func(c cycle) float64 { return c.down })
 	}
@@ -223,8 +233,21 @@ func cell(s float64) string {
 // cmdCycles writes a CSV line for each cycle of the runs in args to w, and what the
 // rules say about each run to verdicts. It fails if a run breaks one.
 func cmdCycles(args []string, w, verdicts io.Writer) error {
+	fs := flag.NewFlagSet("cycles", flag.ContinueOnError)
+	fs.SetOutput(verdicts)
+	seconds := func(s float64) time.Duration { return time.Duration(s * float64(time.Second)) }
+	up := fs.Duration("up", seconds(defaultLimits.up), "2 sockets this long after a burst began, at most")
+	full := fs.Duration("full", seconds(defaultLimits.full), "and all of them; 0 for no such rule")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if *up < 0 || *full < 0 {
+		return fmt.Errorf("-up %s and -full %s, want none below 0", *up, *full)
+	}
+	most := cycleLimits{up.Seconds(), full.Seconds()}
+	args = fs.Args()
 	if len(args) == 0 {
-		return errors.New("usage: ieload cycles DIR...")
+		return errors.New("usage: ieload cycles [-up 2s] [-full 5s] DIR...")
 	}
 	fmt.Fprintln(w, "run,cycle,up_s,full_s,down_s,changes,sent,success_pct,rss_mb,fds,goroutines")
 	bad := 0
@@ -245,7 +268,7 @@ func cmdCycles(args []string, w, verdicts io.Writer) error {
 			fmt.Fprintf(w, "%s,%d,%s,%s,%s,%d,%d,%.4f,%.1f,%g,%g\n", dir, i+1, cell(c.up), cell(c.full), cell(c.down),
 				c.changes, c.sent, c.successPct(), c.rss/(1<<20), c.fds, c.goroutines)
 		}
-		faults := run.faults()
+		faults := run.faults(most)
 		if !r.Valid {
 			faults = append([]string{"not valid, repeat it: " + r.Reason}, faults...)
 		}

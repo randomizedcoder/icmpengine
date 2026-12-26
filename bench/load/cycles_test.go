@@ -204,8 +204,38 @@ func TestCycles(t *testing.T) {
 			if len(got.cycles) != m.n {
 				t.Errorf("%d cycles, expected %d", len(got.cycles), m.n)
 			}
-			faults := got.faults()
+			faults := got.faults(defaultLimits)
 			if !slices.EqualFunc(faults, tt.expected, strings.HasPrefix) {
+				t.Errorf("faults %q, expected %q", faults, tt.expected)
+			}
+		})
+	}
+}
+
+func TestCycleLimits(t *testing.T) {
+	tests := []struct {
+		description string
+		change      func(m *madeCycles)
+		expected    []string // as in TestCycles
+		limits      cycleLimits
+	}{
+		{"positive: 0.1 s with a limit of 0.25 s", func(*madeCycles) {}, nil, cycleLimits{0.25, 5}},
+		{"negative: 0.5 s in cycle 2 with a limit of 0.25 s", func(m *madeCycles) { m.setChanges(1, 0.5, 0.6, 70, 80) }, []string{"cycle 2: 2 sockets 0.50 s after the burst began, want at most 0.25 s"}, cycleLimits{0.25, 5}},
+		{"boundary: exactly 0.25 s", func(m *madeCycles) { m.setChanges(1, 0.25, 0.6, 70, 80) }, nil, cycleLimits{0.25, 5}},
+		{"boundary: just after 0.25 s", func(m *madeCycles) { m.setChanges(1, 0.26, 0.6, 70, 80) }, []string{"cycle 2: 2 sockets 0.26 s"}, cycleLimits{0.25, 5}},
+		{"corner: no rule for all sockets, and never at 4", func(m *madeCycles) {
+			m.sum.Sockets.Changes = append([]SocketChange{{-5, 2}, {80, 1}}, m.sum.Sockets.Changes[4:]...)
+		}, nil, cycleLimits{up: 2}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.description, func(t *testing.T) {
+			m := makeCycles(60, 60, 3)
+			tt.change(m)
+			got, err := cyclesOf(RunResult{Params: m.params, Summary: m.sum}, m.samples)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if faults := got.faults(tt.limits); !slices.EqualFunc(faults, tt.expected, strings.HasPrefix) {
 				t.Errorf("faults %q, expected %q", faults, tt.expected)
 			}
 		})
@@ -303,19 +333,23 @@ func TestCmdCycles(t *testing.T) {
 	tests := []struct {
 		description string
 		run         func() *madeCycles // nil: no argument
+		flags       []string
 		lines       int
 		verdict     string
 		expected    string // the error; empty for none
 	}{
-		{"positive: a good run", good, 4, "passes, 3 cycles", ""},
-		{"negative: a run that breaks a rule", func() *madeCycles { m := good(); m.setChanges(1, 0.1, 0.5, 70); return m }, 4, "FAILS: cycle 2: 1 socket never", "1 of 1 runs fail"},
-		{"negative: a run that is not valid", func() *madeCycles { m := good(); m.sum.Live.Pings = 0; return m }, 4, "FAILS: not valid", "1 of 1 runs fail"},
-		{"corner: a run without cycles", func() *madeCycles { m := good(); m.params["SPECIAL"] = ""; return m }, 1, "", "not a run in cycles"},
-		{"boundary: no run", nil, 0, "", "usage"},
+		{"positive: a good run", good, nil, 4, "passes, 3 cycles", ""},
+		{"negative: a run that breaks a rule", func() *madeCycles { m := good(); m.setChanges(1, 0.1, 0.5, 70); return m }, nil, 4, "FAILS: cycle 2: 1 socket never", "1 of 1 runs fail"},
+		{"negative: a run that is not valid", func() *madeCycles { m := good(); m.sum.Live.Pings = 0; return m }, nil, 4, "FAILS: not valid", "1 of 1 runs fail"},
+		{"corner: a run without cycles", func() *madeCycles { m := good(); m.params["SPECIAL"] = ""; return m }, nil, 1, "", "not a run in cycles"},
+		{"negative: a limit that the run breaks", good, []string{"-up", "50ms"}, 4, "FAILS: cycle 1: 2 sockets 0.10 s", "1 of 1 runs fail"},
+		{"negative: a limit below 0", good, []string{"-up", "-1s"}, 0, "", "want none below 0"},
+		{"negative: not a time", good, []string{"-full", "5"}, 0, "invalid value", "invalid value"},
+		{"boundary: no run", nil, nil, 0, "", "usage"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.description, func(t *testing.T) {
-			var args []string
+			args := tt.flags
 			if tt.run != nil {
 				args = append(args, write(t, tt.run()))
 			}
