@@ -49,8 +49,10 @@ let
         "--- PASS: TestPing"
         "--- PASS: TestHopLimitLoopback"
       ];
+      # TestScaleCycles is a load test that is off without -scale-cycles. It is left
+      # out by name, so that any other skip still fails the run.
       guest.script = ''
-        ${bin}/icmpengine.test -test.count=1 -test.v -test.timeout=5m
+        ${bin}/icmpengine.test -test.count=1 -test.v -test.timeout=5m -test.skip '^TestScaleCycles$'
         ${bin}/icmpengine-race.test -test.count=1 -test.timeout=5m
       '';
     };
