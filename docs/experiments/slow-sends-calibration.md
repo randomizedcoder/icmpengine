@@ -66,7 +66,7 @@ in bunches, so 10 ms may be too low.
 | **40 ms, 3** | 0.080 s | 0 | 0 | 0 |
 
 - The engine itself had 2 sockets 0.5 to 0.8 s after the start of the bursts of S3.
-- F1 was at 1 or 2 sockets for at least part of the time, and none of its sends waited 5 ms.
+- F1 went between 1 and 2 sockets in all 3 runs, and none of its sends waited 5 ms.
 - **H2-40 proves nothing here:** it had 4 sockets all the time, where no alarm counts. It had
   looks with sends slower than 40 ms, so with fewer sockets there would be alarms, and rightly.
 
