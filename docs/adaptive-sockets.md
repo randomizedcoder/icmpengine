@@ -315,6 +315,7 @@ The next three are in `slow_sends_internal_test.go`.
 | positive | slow sends 10 ms after a sample; 2 ms before one; the first after a minute without Pings | 2 within N+1 looks |
 | positive | a signal 100 ms before a sample; 1 ms | the sample is on time |
 | negative | no slow sends for 10 s; the process was held up once | 1; looks only with the samples |
+| boundary | slow for one look too few, not counting the wake-up; the same just before a sample | stays 1 |
 | boundary | slow all the time, with the most sockets | looks only with the samples |
 | corner | no socket can be opened | 100 looks a second, one warning a minute |
 | corner | `Close` with the signal; at the look after it | no goroutine left |
