@@ -2,8 +2,8 @@
 
 A test plan for comparing the two ICMP backends of blackbox_exporter on real
 hardware, and for finding what to tune in each. **Status: first pass done**
-(2026-12-20): the core rows and the internet mix, without tuning. See
-[Results](#results). The other rows and the tuning work have not run.
+(2026-12-20): the core rows and the internet mix, without tuning. Six rows were repeated
+with the adaptive engine on 2026-12-26. See [Results](#results). The other rows and the tuning work have not run.
 
 Everything under [Testbed](#testbed) was read from the hosts on 2026-12-19.
 
@@ -374,7 +374,7 @@ Findings:
 
 - **Success and latency are the same** for all three wherever the exporter has
   spare CPU and memory: 100 % success in T1–T6, R2 (N-U, E), D1–D3 (N-U, E).
-- **CPU: E uses 12–19 % less per probe at LAN RTT** (T1–T6, C1). At 200 ms RTT
+- **CPU: E uses 14–21 % less per probe at LAN RTT** (T1–T6, C1). At 200 ms RTT
   and with dead targets there is no difference between N-U and E.
 - **The probe is a small part of the exporter's CPU.** In the T6 CPU profile
   `ProbeICMP` is 13 % (N-U), 14 % (N-R), 8 % (E). The rest is the same for
@@ -518,6 +518,89 @@ from before 2026-12-24 have not been. The exporter and `bbcmp` on the hosts were
 found there (blackbox `8ef45b8`, icmpengine v1.4.0), older than the scripts. `params.env`
 of this run names others, as it copies the last build on this machine: run `build.sh`
 first when the numbers are to be kept.
+
+### The adaptive engine, 2026-12-26
+
+The results above are for icmpengine v1.3.0. Since then the engine got a sharded tracker,
+one socket or more per family that it adds and removes by load, and a check of every reply
+(v1.4.0). These six rows check that none of it made the exporter slower or less reliable.
+
+**Build:** blackbox `1f29718`, which is `icmp-engine-backend` (`8ef45b8`) merged with
+`icmp-raw-connect` (`c0c5a9b`), so N-R has connected sockets; icmpengine `7efc659`;
+Go 1.27.4 (1.27.3 before). The merge exists only locally. To make it again:
+
+```sh
+git clone ~/src/blackbox_exporter /tmp/bbx && cd /tmp/bbx
+git checkout -b compare origin/icmp-engine-backend && git merge --no-edit c0c5a9b
+```
+
+**Run:** hosts and settings as in the first pass, but the driver has the settings for many
+dead targets in every row.
+
+```sh
+cd bench/blackbox
+BLACKBOX_DIR=/tmp/bbx BLACKBOX_REF=compare ICMPENGINE_REF=7efc659 ./build.sh
+export DRIVER_FD_TABLE=262144 DRIVER_GOGC=off DRIVER_GOMEMLIMIT=48GiB
+export OUT_ROOT=$PWD/results/2026-12-26-adaptive
+ROWS="T6 R2-65k D1 D2 C1-65k N1-65k" RUNS=2 ./pass.sh
+./bin/bbcmp report -dir $OUT_ROOT -csv $OUT_ROOT/results.csv -summary $OUT_ROOT/summary.md
+```
+
+**Expect,** written before the runs. The load is at most 4,400 probes a second, which one
+socket carries easily, so the results should be those of v1.3.0:
+
+| rows | expected of E |
+|---|---|
+| T6, R2-65k, D1, D2, C1-65k | 100 % success of the live targets; N1-65k: 98 % |
+| T6 | at least 10 % less CPU per probe than N-U |
+| R2-65k, D1, D2, N1-65k | CPU per probe within 5 % of N-U |
+| D1, D2 | at most 60 % of N-U's memory and file descriptors |
+| C1-65k | E carries the load; N-U and N-R do not |
+
+N-R is expected to fail D2 again.
+
+**Results.** Medians of 2 runs.
+CSV: [`results.csv`](../bench/blackbox/results/2026-12-26-adaptive/results.csv).
+
+| row | N-U µs | N-R µs | E µs | RSS MB (N-U / N-R / E) | fds (N-U / N-R / E) |
+|---|---|---|---|---|---|
+| T6 | 787 | 794 | 666 | 51 / 53 / 51 | 41 / 45 / 35 |
+| R2-65k | 649 | 675 | 636 | 266 / 267 / 154 | 1838 / 1833 / 937 |
+| D1 | 697 | 819 | 683 | 1078 / 1264 / 513 | 8389 / 8424 / 4251 |
+| D2 | not conclusive | failed | 744 | – / – / 2376 | – / – / 21710 |
+| C1-65k | failed | failed | 414 | – / – / 39 | – / – / 48 |
+| N1-65k | 668 | 705 | 657 | 362 / 371 / 200 | 2628 / 2670 / 1327 |
+
+- **E does what was expected in every row that N-U can be compared in,** and carries all
+  six: 100 % success, 98 % in the mix. CPU per probe is 15 % below N-U in T6 and about
+  2 % below in R2-65k, D1 and N1-65k, which is inside the noise. In D1 it needs 48 % of
+  the memory and 51 % of the descriptors.
+- **No change from v1.3.0:** E's CPU per probe is 0–3 % lower than in the first pass,
+  and 4 % lower in the mix, about as much as the noise.
+- **C1-65k:** N-U and N-R fail as before, with 58–66 % success.
+- **N-R** fails D2 as expected, and costs 17 % more CPU than N-U in D1.
+
+**D2 with N-U is not conclusive.** In the first pass it succeeded, with 787 µs. Now it
+answers the live targets, but 26–32 % of all requests time out in the driver, and the
+exporter uses 3.7 CPUs of system time instead of 0.83, from the first seconds on. Both runs
+are invalid: the driver fell behind. Four more runs of the row looked for the cause:
+
+| exporter | runs | requests timed out |
+|---|---|---|
+| `1f29718`, this build (profiled) | 1 | 45 % |
+| `8ef45b8`, without the raw-socket merge, Go 1.27.3 | 2 | 19–25 % |
+| `d0b6e55`, the commit of the first pass, Go 1.27.4 | 1 | 26 % |
+
+- **It is not the exporter:** the commit that passed on 2026-12-20 fails too. D1 with that
+  commit is as before (699 µs against 687).
+- **Where the time goes:** 41 % of the exporter's CPU spins on the kernel's one lock for all
+  ping sockets, half in `ping_get_port` (bind) and half in `ping_unhash` (close). The native
+  prober takes it for each probe; E opens no socket per probe and does not notice.
+- **What changed is not known.** The kernel and the settings looked at are the same, but
+  hp1 has been up for 2.7 days with billions of pings, and had restarted within hours of
+  the first pass. A restart of hp1 and D2 again would show whether that is it.
+- So D2 does not show that N-U fails at this load. It shows that N-U can, depending on
+  the state of the host.
 
 ### What the profiles suggest, in order
 
