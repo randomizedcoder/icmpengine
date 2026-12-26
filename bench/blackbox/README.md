@@ -41,6 +41,7 @@ change; `teardown.sh` fails loudly if a host is not left as it was found.
 ```sh
 export BLACKBOX_DIR=~/src/blackbox_exporter BLACKBOX_REF=icmp-engine-backend
 ./build.sh
+#   ICMPENGINE_REF=HEAD ./build.sh               # with this checkout's icmpengine, not a release
 ./setup.sh
 ./setup.sh --routes-only                         # again after any restart of hp1
 
