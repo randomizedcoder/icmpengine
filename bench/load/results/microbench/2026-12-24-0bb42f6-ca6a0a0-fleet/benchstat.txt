@@ -1,0 +1,28 @@
+goos: linux
+goarch: amd64
+pkg: github.com/randomizedcoder/icmpengine
+cpu: AMD Ryzen 5 PRO 2400G with Radeon Vega Graphics
+                                 │   old.txt   │               new.txt               │
+                                 │   sec/op    │   sec/op     vs base                │
+EngineFleet/dary8/targets=100-8    4.088m ± 2%   4.402m ± 1%   +7.70% (p=0.000 n=10)
+EngineFleet/dary8/targets=1000-8   15.35m ± 1%   13.76m ± 2%  -10.35% (p=0.000 n=10)
+geomean                            7.921m        7.784m        -1.74%
+
+                                 │   old.txt   │               new.txt                │
+                                 │ packets/op  │ packets/op   vs base                 │
+EngineFleet/dary8/targets=100-8     500.0 ± 0%    500.0 ± 0%       ~ (p=1.000 n=10) ¹
+EngineFleet/dary8/targets=1000-8   5.000k ± 0%   5.000k ± 0%       ~ (p=1.000 n=10) ¹
+geomean                            1.581k        1.581k       +0.00%
+¹ all samples are equal
+
+                                 │    old.txt    │               new.txt                │
+                                 │     B/op      │     B/op      vs base                │
+EngineFleet/dary8/targets=100-8     318.6Ki ± 0%   241.4Ki ± 0%  -24.24% (p=0.000 n=10)
+EngineFleet/dary8/targets=1000-8    3.200Mi ± 0%   2.367Mi ± 0%  -26.03% (p=0.000 n=10)
+geomean                            1021.9Ki        765.0Ki       -25.14%
+
+                                 │   old.txt   │               new.txt               │
+                                 │  allocs/op  │  allocs/op   vs base                │
+EngineFleet/dary8/targets=100-8    2.618k ± 0%   2.211k ± 0%  -15.55% (p=0.000 n=10)
+EngineFleet/dary8/targets=1000-8   27.00k ± 0%   22.20k ± 0%  -17.78% (p=0.000 n=10)
+geomean                            8.407k        7.005k       -16.67%

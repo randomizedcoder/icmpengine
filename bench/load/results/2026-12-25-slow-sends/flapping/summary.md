@@ -1,0 +1,3 @@
+| row | runs (valid) | sent/s | ok/s | µs CPU/packet | CPU cores | RTT p50 µs | p99 µs | success % | impossible | rejected | late | read delay p50 µs | p99 µs | write delay p50 µs | p99 µs | sockets min | max | end | changes |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| S3 | 3 (3) | 138381 | 138381 | 18.67 | 2.58 | 83 | 318 | 100.00 | 0 | 0 | 0 | 32 | 32768 | 16 | 4096 | 1 | 4 | 4 | 28 |

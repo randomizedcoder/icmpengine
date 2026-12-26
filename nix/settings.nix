@@ -15,10 +15,11 @@
     hash = "sha256-cri6xmlmaxpycG8HA7q/iTbzFhg6/UzcR5rbKlmzR3k=";
   };
 
-  # Vendor hashes of the two Go modules (nix/lib/goModules.nix). After a
+  # Vendor hashes of the Go modules (nix/lib/goModules.nix). After a
   # go.mod change, set the stale one to "" and build: Nix prints the new hash.
   vendorHash = "sha256-e5sz5/58nj6Q9RovsP+2rJeGL6C7WwszbePjQ28qajg=";
   cmdVendorHash = "sha256-OhLM0NWSXBx3VsyPoXkxw7IKMy10zXTY08INd8JVlPU=";
+  loadVendorHash = "sha256-fxDz7cXP+aaWY7e4qjgvaPtnkT2mZLXu9ticIWTxtc8=";
 
   # Static linking, no libc — icmpengine is pure Go.
   tags = [

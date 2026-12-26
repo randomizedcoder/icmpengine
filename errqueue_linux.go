@@ -49,9 +49,11 @@ const errQueueBufSize = 128
 // enableErrQueue turns on, and possibly IPV6_PKTINFO). A buffer sized for
 // RECVERR alone is truncated (MSG_CTRUNC). For IPv4 the cut fell just after
 // the offender address, so entries still parsed; for IPv6 it removed the
-// address, so every ICMPv6 error was dropped as unparseable.
-var errQueueOOBSize = unix.CmsgSpace(4) + unix.CmsgSpace(unix.SizeofInet6Pktinfo) +
-	unix.CmsgSpace(sizeofSockExtendedErr+unix.SizeofSockaddrInet6)
+// address, so every ICMPv6 error was dropped as unparseable. With receive
+// timestamps on (enableTimestamps), the kernel stamps error-queue entries too,
+// and that message comes first.
+var errQueueOOBSize = unix.CmsgSpace(sizeofTimespec64) + unix.CmsgSpace(4) +
+	unix.CmsgSpace(unix.SizeofInet6Pktinfo) + unix.CmsgSpace(sizeofSockExtendedErr+unix.SizeofSockaddrInet6)
 
 // enableErrQueue turns on error-queue reporting (IP_RECVERR / IPV6_RECVERR)
 // and reply TTL / hop-limit control messages on the socket.

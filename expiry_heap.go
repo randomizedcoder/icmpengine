@@ -50,16 +50,17 @@ func newHeapExpiry() *heapExpiry {
 	}
 }
 
-func (q *heapExpiry) push(p *pending) {
-	if m, ok := q.index[p.addr]; ok {
-		if old, ok := m[p.seq]; ok {
-			heap.Remove(&q.h, old.index)
-		}
-	} else {
-		q.index[p.addr] = make(map[sequence]*pending)
+func (q *heapExpiry) tryPush(p *pending) bool {
+	m, ok := q.index[p.addr]
+	if !ok {
+		m = make(map[sequence]*pending)
+		q.index[p.addr] = m
+	} else if _, taken := m[p.seq]; taken {
+		return false
 	}
-	q.index[p.addr][p.seq] = p
+	m[p.seq] = p
 	heap.Push(&q.h, p)
+	return true
 }
 
 func (q *heapExpiry) peek() (*pending, bool) {
@@ -77,18 +78,14 @@ func (q *heapExpiry) get(addr netip.Addr, seq sequence) (*pending, bool) {
 	return p, true
 }
 
-func (q *heapExpiry) remove(addr netip.Addr, seq sequence) (*pending, bool) {
-	m, ok := q.index[addr]
-	if !ok {
-		return nil, false
-	}
-	p, ok := m[seq]
-	if !ok {
-		return nil, false
+func (q *heapExpiry) removeEntry(p *pending) bool {
+	// The index of an entry that is not in the heap means nothing: compare.
+	if i := p.index; i < 0 || i >= len(q.h) || q.h[i] != p {
+		return false
 	}
 	heap.Remove(&q.h, p.index)
-	delete(m, seq)
-	return p, true
+	delete(q.index[p.addr], p.seq)
+	return true
 }
 
 func (q *heapExpiry) deleteAddr(addr netip.Addr) {

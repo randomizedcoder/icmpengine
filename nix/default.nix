@@ -41,7 +41,12 @@ let
       inherit (callPackage ./lib/go.nix { }) go goFloor;
       buildGoModule = pkgs.buildGoModule.override { inherit (self) go; };
       goSrc = callPackage ./lib/goSource.nix { };
-      inherit (callPackage ./lib/goModules.nix { }) vendoredSource cmdVendoredSource goModules;
+      inherit (callPackage ./lib/goModules.nix { })
+        vendoredSource
+        cmdVendoredSource
+        loadVendoredSource
+        goModules
+        ;
       vulndbIndex = callPackage ./lib/vulndb.nix { };
 
       # Builders.
@@ -55,6 +60,7 @@ let
       formatter = callPackage ./formatter.nix { };
       checkTools = callPackage ./checks/tools.nix { };
       tests = callPackage ./tests { };
+      loadHarness = callPackage ./load { };
       inherit (self.tests) fuzz-all testBinaries;
       quality-report = callPackage ./quality-report { };
       govulncheck-fresh = callPackage ./govulncheck-fresh.nix { };
@@ -116,6 +122,7 @@ in
       test-fuzz = tests.fuzz;
       test-bench-smoke = tests.bench-smoke;
       test-pgo-args = tests.pgo-args;
+      inherit (scope.loadHarness) load-test load-args;
     }
     // vms.checks or { };
 
@@ -123,6 +130,7 @@ in
     {
       default = scope.icmpengine;
       inherit (scope) quality-report govulncheck-fresh;
+      inherit (scope.loadHarness) load;
       inherit (tests)
         fuzz-all
         bench

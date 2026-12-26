@@ -74,28 +74,57 @@ func (e *Engine) receiver(proto protocol, index int, socket socketReader) {
 	defer e.receiversWG.Done()
 
 	e.logger.Debug("receiver started", "proto", proto, "index", index)
+	shard := e.receiverShard(proto, index) // bce:ok once per receiver
+
+	// With batching, read up to its size per system call.
+	br, _ := socket.(batchReader)
+	var sc *batchScratch
+	if br != nil && br.batchSize() > 1 {
+		sc = newBatchScratch(br.batchSize())
+	} else {
+		br = nil
+	}
 
 	for timeoutsInARow, errsInARow := 0, 0; ; {
+		// The deadline goes before the check: Close cancels and then sets a
+		// deadline of now, so either that one stands or the check sees the
+		// cancellation. The socket's other receivers share its deadline and
+		// read one at a time, so one that leaves must not leave them a
+		// deadline to wait for.
+		readDeadline := time.Duration(float64(e.readDeadline) * timeoutsInARowCalculator(timeoutsInARow))
+		_ = socket.SetReadDeadline(time.Now().Add(readDeadline))
+
 		select {
 		case <-e.ctx.Done():
+			_ = socket.SetReadDeadline(time.Now())
 			return
 		default:
 		}
 
 		buf := bufPool.Get().(*[]byte)
 
-		readDeadline := time.Duration(float64(e.readDeadline) * timeoutsInARowCalculator(timeoutsInARow))
-		_ = socket.SetReadDeadline(time.Now().Add(readDeadline))
-
-		n, hopLimit, peer, err := socket.readMsg(*buf)
+		var (
+			n    int
+			meta rxMeta
+			peer net.Addr
+			msgs []rxMsg
+			err  error
+		)
+		if br != nil {
+			msgs, err = br.readBatch()
+		} else {
+			n, meta, peer, err = socket.readMsg(*buf)
+		}
 		receiveTime := time.Now()
 
 		var netErr net.Error
 		switch {
 		case err == nil:
 			timeoutsInARow, errsInARow = 0, 0
-			if n > 0 {
-				e.handleReply((*buf)[:n], hopLimit, peer, receiveTime, proto, index) // bce:ok n is the read's return value
+			if len(msgs) > 0 {
+				e.handleBatch(shard, msgs, receiveTime, proto, index, sc)
+			} else if n > 0 {
+				e.handleReplyMsg(shard, (*buf)[:n], meta, peer, receiveTime, proto, index) // bce:ok n is the read's return value
 			}
 		case errors.As(err, &netErr) && netErr.Timeout():
 			timeoutsInARow++
@@ -116,7 +145,7 @@ func (e *Engine) receiver(proto protocol, index int, socket socketReader) {
 			// A pending ICMP error surfaces as a read error: drain and
 			// dispatch the error queue. If that explained it, carry on at
 			// full speed; otherwise back off.
-			if e.drainErrQueue(socket) > 0 {
+			if e.drainErrQueue(shard, socket) > 0 {
 				errsInARow = 0
 				break
 			}
@@ -134,14 +163,15 @@ func (e *Engine) receiver(proto protocol, index int, socket socketReader) {
 }
 
 // drainErrQueue reads every queued ICMP error from socket and resolves the
-// pings they refer to. It returns how many entries were read.
-func (e *Engine) drainErrQueue(socket socketReader) int {
+// pings they refer to, which are in s, the socket's shard. It returns how many
+// entries were read.
+func (e *Engine) drainErrQueue(s *trackerShard, socket socketReader) int {
 	events, err := socket.readErrQueue()
 	if err != nil && e.debugOn() {
 		e.logger.Debug("reading icmp error queue", "err", err)
 	}
 	for _, ev := range events {
-		e.handleICMPError(ev)
+		e.handleICMPError(s, ev)
 	}
 	return len(events)
 }
@@ -166,9 +196,53 @@ func (e *Engine) sleepCtx(d time.Duration) bool {
 	}
 }
 
-// handleReply parses a received datagram, matches it to an outstanding ping,
-// and forwards a pingSuccess to the waiting Ping call.
-func (e *Engine) handleReply(buf []byte, hopLimit int, peer net.Addr, receiveTime time.Time, proto protocol, index int) {
+// handleReply is handleReplyMsg for a reply with no kernel receive time.
+func (e *Engine) handleReply(s *trackerShard, buf []byte, hopLimit int, peer net.Addr, receiveTime time.Time, proto protocol, index int) {
+	e.handleReplyMsg(s, buf, rxMeta{hopLimit: hopLimit}, peer, receiveTime, proto, index)
+}
+
+// arrivalTime returns when a reply arrived: the kernel's receive time if it
+// has one that lies between the request's send time and the read, else the
+// read time. A kernel time outside that span means the wall clock was stepped
+// between the two; ok reports whether the kernel time was used.
+func arrivalTime(kernel, read, send time.Time) (arrival time.Time, ok bool) {
+	if kernel.IsZero() || kernel.Before(send) || kernel.After(read) {
+		return read, false
+	}
+	return kernel, true
+}
+
+// unknownDelay returns how long a reply to no outstanding request waited to be
+// read, 0 if the kernel did not say. When the receivers fall behind by more than
+// the timeout, every reply is one of these.
+func unknownDelay(kernel, read time.Time) time.Duration {
+	if kernel.IsZero() {
+		return 0
+	}
+	return max(read.Sub(kernel), 0)
+}
+
+// wireSend returns when p's request left: when its write returned, if that is
+// known and lies between its registration and the reply's arrival, else its
+// registration time. ok reports whether the write time was used.
+func wireSend(p *pending, arrival time.Time) (sent time.Time, ok bool) {
+	w := p.wrote.Load()
+	if w == 0 {
+		return p.send, false
+	}
+	// No monotonic reading: these compare wall clocks.
+	t := time.Unix(0, w)
+	if t.Before(p.send) || t.After(arrival) {
+		return p.send, false
+	}
+	return t, true
+}
+
+// handleReplyMsg parses a received datagram, matches it to an outstanding
+// ping, and forwards a pingResult to the waiting Ping call. s is the shard of
+// the socket it was read from. receiveTime is when it was read; meta.kernel, if
+// set, when it arrived.
+func (e *Engine) handleReplyMsg(s *trackerShard, buf []byte, meta rxMeta, peer net.Addr, receiveTime time.Time, proto protocol, index int) {
 	echoReply, ok := parseEchoReply(buf)
 	if !ok {
 		if e.debugOn() {
@@ -186,10 +260,11 @@ func (e *Engine) handleReply(buf []byte, hopLimit int, peer net.Addr, receiveTim
 	}
 	seq := sequence(echoReply.Seq)
 
-	e.mu.Lock()
-	p, ok := e.queue.get(ip, seq)
+	s.mu.Lock()
+	p, ok := s.queue.get(ip, seq)
 	if !ok {
-		e.mu.Unlock()
+		s.waits.at(receiveTime).reply += unknownDelay(meta.kernel, receiveTime)
+		s.mu.Unlock()
 		if e.debugOn() {
 			e.logger.Debug("reply for unknown ping", "ip", ip, "seq", seq)
 		}
@@ -198,26 +273,43 @@ func (e *Engine) handleReply(buf []byte, hopLimit int, peer net.Addr, receiveTim
 	// Checked before the entry is removed: a reply that only names the right
 	// address and sequence must not end the wait for the real one.
 	if !replyMatches(p, buf, proto) {
-		e.mu.Unlock()
+		s.mu.Unlock()
 		e.rejected.Add(1)
 		if e.debugOn() {
 			e.logger.Debug("reply does not match its echo request", "ip", ip, "seq", seq, "len", len(buf))
 		}
 		return
 	}
-	e.queue.remove(ip, seq)
-	e.mu.Unlock()
-
-	// The channel is buffered to the Ping's packet count and each packet
-	// resolves at most once, so this never blocks. If the Ping already
-	// returned, nobody reads it and the garbage collector takes it.
-	p.sink.success <- pingSuccess{
-		Pkt:      p.pkt,
-		Send:     p.send,
-		Received: receiveTime,
-		RTT:      receiveTime.Sub(p.send),
-		HopLimit: hopLimit,
+	// The timeout holds however far behind the expirer is: a reply that
+	// arrived after it is a loss, and the entry stays for the expirer to
+	// report. One that arrived in time is a success however late it is read.
+	// The kernel time has no monotonic reading, so these compare wall clocks.
+	arrival, stamped := arrivalTime(meta.kernel, receiveTime, p.send)
+	s.waits.at(receiveTime).reply += receiveTime.Sub(arrival)
+	if arrival.After(p.expiry) {
+		s.mu.Unlock()
+		e.late.Add(1)
+		if stamped {
+			e.recordReadDelay(proto, index, receiveTime.Sub(arrival)) // bce:ok the receiver's own index
+		}
+		if e.debugOn() {
+			e.logger.Debug("reply after its timeout", "ip", ip, "seq", seq, "late", arrival.Sub(p.expiry))
+		}
+		return
 	}
+	s.queue.removeEntry(p)
+	s.mu.Unlock()
+	if stamped {
+		e.recordReadDelay(proto, index, receiveTime.Sub(arrival)) // bce:ok the receiver's own index
+	}
+	sent, wrote := wireSend(p, arrival)
+	if wrote {
+		e.recordWriteDelay(proto, index, sent.Sub(p.send)) // bce:ok the receiver's own index
+	}
+
+	// Never blocks: see pingSinkSize. If the Ping already returned, nobody
+	// reads it and the garbage collector takes it.
+	p.sink.results <- pingResult{Pkt: p.pkt, RTT: arrival.Sub(sent), HopLimit: meta.hopLimit}
 }
 
 // replyMatches reports whether b, a datagram from the address and with the
@@ -253,6 +345,16 @@ func replyMatches(p *pending, b []byte, proto protocol) bool {
 // changes echo payloads, or at forged replies.
 func (e *Engine) RejectedReplies() uint64 { return e.rejected.Load() }
 
+// LateReplies returns how many echo replies matched an outstanding request
+// but arrived after its timeout: by the kernel's receive time (see
+// WithKernelTimestamps), else by when they were read. Each counts as a timeout
+// in its Ping's Result, however late the engine noticed the timeout. Replies
+// that come after the timeout was reported are not counted: nothing names
+// them any more. That includes a reply that arrived in time but waited in the
+// socket's queue until after the timeout was reported; ReadDelays shows how
+// long replies wait there.
+func (e *Engine) LateReplies() uint64 { return e.late.Load() }
+
 // peerAddr returns the address a reply came from, IPv4-mapped addresses
 // unmapped and the IPv6 zone kept, so that it compares equal to the address
 // the Ping was sent to. The ICMP sockets hand back a *net.UDPAddr, which is
@@ -260,6 +362,8 @@ func (e *Engine) RejectedReplies() uint64 { return e.rejected.Load() }
 // the string route.
 func peerAddr(peer net.Addr) (netip.Addr, bool) {
 	switch a := peer.(type) {
+	case sockPeer:
+		return a.addr, a.addr.IsValid()
 	case *net.UDPAddr:
 		if a == nil {
 			return netip.Addr{}, false

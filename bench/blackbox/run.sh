@@ -72,17 +72,14 @@ if [[ -n "$MIX" ]]; then
   mix_nft "$MIX" "$RESPONDER_IF" | on "$RESPONDER" "nft -f -"
   mix_tc "$MIX" "$RESPONDER_IF" | on "$RESPONDER" "sh -e"
 elif (( DELAY_MS > 0 )) || [[ "$LOSS_PCT" != 0 ]]; then
-  netem="limit $NETEM_LIMIT"
-  (( DELAY_MS > 0 ))        && netem+=" delay ${DELAY_MS}ms"
-  (( JITTER_MS > 0 ))       && netem+=" ${JITTER_MS}ms"
-  [[ "$LOSS_PCT" != 0 ]]    && netem+=" loss ${LOSS_PCT}%"
-  on "$RESPONDER" "tc qdisc replace dev $RESPONDER_IF root netem $netem"
+  netem_nft "$RESPONDER_IF" | on "$RESPONDER" "nft -f -"
+  netem_tc "$RESPONDER_IF" "$DELAY_MS" "$JITTER_MS" "$LOSS_PCT" | on "$RESPONDER" "sh -e"
 fi
 on "$RESPONDER" "systemd-run -q --unit=bbcmp-collect --collect \
   $REMOTE_DIR/bbcmp collect -out $REMOTE_DIR/collect.jsonl"
 
 # Exporter.
-rsync -a -e "ssh -o BatchMode=yes" "$out/blackbox.yml" "root@$EXPORTER:$REMOTE_DIR/run.yml"
+rsync -a --chown=root:root --chmod=F644 -e "ssh -o BatchMode=yes" "$out/blackbox.yml" "root@$EXPORTER:$REMOTE_DIR/run.yml"
 on "$EXPORTER" "
   rm -f $REMOTE_DIR/aborted.txt
   sysctl -q -w net.ipv4.ping_group_range='$ping_range'
@@ -94,7 +91,7 @@ on "$EXPORTER" "
   curl -sf -o /dev/null http://127.0.0.1:9115/-/healthy || { echo 'exporter did not start'; journalctl -u bbcmp-exporter --no-pager | tail -20; exit 1; }
   pid=\$(systemctl show -p MainPID --value bbcmp-exporter)
   systemd-run -q --unit=bbcmp-collect --collect \
-    $REMOTE_DIR/bbcmp collect -pid \$pid -metrics http://127.0.0.1:9115/metrics -out $REMOTE_DIR/collect.jsonl \
+    $REMOTE_DIR/bbcmp collect -no-ping-sockets -pid \$pid -metrics http://127.0.0.1:9115/metrics -out $REMOTE_DIR/collect.jsonl \
       -kill-below-mb $GUARD_AVAIL_MB -abort-file $REMOTE_DIR/aborted.txt
 "
 

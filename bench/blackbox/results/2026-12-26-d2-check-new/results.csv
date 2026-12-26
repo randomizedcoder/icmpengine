@@ -1,0 +1,2 @@
+row,variant,run,targets,interval_s,rtt_ms,loss_pct,dead_pct,family,payload,cpus,requests,live_success_pct,dead_success_pct,http_errors,live_http_p50_ms,live_http_p99_ms,live_http_p999_ms,rtt_p50_ms,rtt_p99_ms,cpu_user_s,cpu_sys_s,cpu_us_per_probe,rss_mb,heap_mb,goroutines_max,fds_max,softnet_drops,late_pct,valid,reason,blackbox_commit,icmpengine_commit,mix
+D2,N-U,profile,65536,15,0,0,50,4,0,8,524290,95.324,0.000,236986,3917.924,14843.416,17708.067,332.279,1583.077,318.38,335.66,1247.5,6974.5,6273.7,66646,62564,0,75.25,false,driver late on 75.2 % of requests,1f29718,7efc659,

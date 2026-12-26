@@ -102,14 +102,13 @@ func (q *pairingExpiry) deleteNode(node *pnode) {
 	q.free.put(node)
 }
 
-func (q *pairingExpiry) push(p *pending) {
+func (q *pairingExpiry) tryPush(p *pending) bool {
 	m, ok := q.index[p.addr]
 	if !ok {
 		m = make(map[sequence]*pnode)
 		q.index[p.addr] = m
-	} else if old, ok := m[p.seq]; ok {
-		q.deleteNode(old)
-		q.n--
+	} else if _, taken := m[p.seq]; taken {
+		return false
 	}
 	node := q.free.get()
 	node.p = p
@@ -117,6 +116,7 @@ func (q *pairingExpiry) push(p *pending) {
 	q.root = pmeld(q.root, node)
 	q.root.prev, q.root.sibling = nil, nil
 	q.n++
+	return true
 }
 
 func (q *pairingExpiry) peek() (*pending, bool) {
@@ -134,20 +134,16 @@ func (q *pairingExpiry) get(addr netip.Addr, seq sequence) (*pending, bool) {
 	return node.p, true
 }
 
-func (q *pairingExpiry) remove(addr netip.Addr, seq sequence) (*pending, bool) {
-	m, ok := q.index[addr]
-	if !ok {
-		return nil, false
+func (q *pairingExpiry) removeEntry(p *pending) bool {
+	m := q.index[p.addr]
+	node, ok := m[p.seq]
+	if !ok || node.p != p {
+		return false
 	}
-	node, ok := m[seq]
-	if !ok {
-		return nil, false
-	}
-	p := node.p
 	q.deleteNode(node)
 	q.n--
-	delete(m, seq)
-	return p, true
+	delete(m, p.seq)
+	return true
 }
 
 func (q *pairingExpiry) deleteAddr(addr netip.Addr) {

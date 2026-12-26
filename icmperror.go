@@ -123,20 +123,22 @@ func verifyICMPError(p *pending, ev icmpErrorEvent) errorTrust {
 }
 
 // handleICMPError resolves the outstanding echo request an ICMP error refers
-// to, so its Ping records the failure immediately instead of at timeout.
+// to, so its Ping records the failure immediately instead of at timeout. s is
+// the shard of the socket whose error queue held it: the one that sent the
+// request.
 // Events for unknown (addr, seq) — stale, already answered, or already timed
 // out — are dropped.
-func (e *Engine) handleICMPError(ev icmpErrorEvent) {
+func (e *Engine) handleICMPError(s *trackerShard, ev icmpErrorEvent) {
 	if !ev.hasSeq {
 		if e.debugOn() {
 			e.logger.Debug("icmp error without sequence ignored", "dst", ev.dst, "err", ev.err)
 		}
 		return
 	}
-	e.mu.Lock()
-	p, ok := e.queue.get(ev.dst, ev.seq)
+	s.mu.Lock()
+	p, ok := s.queue.get(ev.dst, ev.seq)
 	if !ok {
-		e.mu.Unlock()
+		s.mu.Unlock()
 		if e.debugOn() {
 			e.logger.Debug("icmp error for unknown ping", "dst", ev.dst, "seq", ev.seq, "kind", ev.err.Kind)
 		}
@@ -144,7 +146,7 @@ func (e *Engine) handleICMPError(ev icmpErrorEvent) {
 	}
 	switch verifyICMPError(p, ev) {
 	case errorRejected:
-		e.mu.Unlock()
+		s.mu.Unlock()
 		e.rejected.Add(1)
 		if e.debugOn() {
 			e.logger.Debug("icmp error does not match its echo request", "dst", ev.dst, "seq", ev.seq, "kind", ev.err.Kind)
@@ -154,21 +156,23 @@ func (e *Engine) handleICMPError(ev icmpErrorEvent) {
 		// Kept for the timeout: the request stays outstanding, so the real
 		// reply still counts, and an error nobody could check never turns a
 		// reply into a failure.
-		if p.hint == nil {
+		if p.icmpErr == nil {
 			hint := ev.err
-			p.hint = &hint
+			p.icmpErr = &hint
 		}
-		e.mu.Unlock()
+		s.mu.Unlock()
 		if e.debugOn() {
 			e.logger.Debug("icmp error without the nonce kept for the timeout", "dst", ev.dst, "seq", ev.seq, "kind", ev.err.Kind)
 		}
 		return
 	case errorVerified:
 	}
-	e.queue.remove(ev.dst, ev.seq)
-	e.mu.Unlock()
+	s.queue.removeEntry(p)
+	s.mu.Unlock()
 
+	// Nobody else writes to p once it is removed, and the Ping reads it only
+	// after it has the result.
 	ie := ev.err
-	// Buffered to the Ping's count and each packet resolves once.
-	p.sink.failed <- pingFailed{Pkt: p.pkt, Send: p.send, Err: &ie}
+	p.icmpErr = &ie
+	p.sink.results <- pingResult{Pkt: p.pkt, outcome: resultFailed} // never blocks: see pingSinkSize
 }

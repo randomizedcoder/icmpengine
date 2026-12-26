@@ -13,7 +13,7 @@ gains nothing.
 | file | what |
 |---|---|
 | `bbcmp drive` | open-loop driver: `targets ÷ interval` requests per second to `/probe`, whether or not earlier ones have finished |
-| `bbcmp collect` | samples kernel ICMP counters, and a process and its `/metrics`, once a second |
+| `bbcmp collect` | samples kernel ICMP counters, ping socket drops, softirq time per CPU, NIC counters (`-ifaces`), and a process and its `/metrics`, once a second |
 | `bbcmp matrix` | the test matrix (`matrix.go` is the single source) |
 | `bbcmp report` | run directories → CSV and a Markdown table of medians |
 | `build.sh` | builds `bbcmp` and the exporter, copies them to the hosts |
@@ -41,6 +41,7 @@ change; `teardown.sh` fails loudly if a host is not left as it was found.
 ```sh
 export BLACKBOX_DIR=~/src/blackbox_exporter BLACKBOX_REF=icmp-engine-backend
 ./build.sh
+#   ICMPENGINE_REF=HEAD ./build.sh               # with this checkout's icmpengine, not a release
 ./setup.sh
 ./setup.sh --routes-only                         # again after any restart of hp1
 
@@ -79,6 +80,12 @@ than the exporter was the limit:
 - the responder received more echo requests than it answered;
 - the exporter or the responder was not sampled;
 - in a mix row, the median RTT of a band is more than 10 % from its delay.
+
+## Do not read the list of ping sockets
+
+The collector on the exporter's host runs with `-no-ping-sockets`. Reading
+`/proc/net/icmp` once a second made the native prober fail row D2, where it has
+21,000 ping sockets open. See "The adaptive engine" in the comparison document.
 
 ## The internet mix
 

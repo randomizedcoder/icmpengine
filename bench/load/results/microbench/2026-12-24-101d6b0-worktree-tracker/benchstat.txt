@@ -1,0 +1,56 @@
+goos: linux
+goarch: amd64
+pkg: github.com/randomizedcoder/icmpengine
+cpu: AMD Ryzen 5 PRO 2400G with Radeon Vega Graphics
+                                 │   old.txt   │               new.txt               │
+                                 │   sec/op    │   sec/op     vs base                │
+Tracker/uniform/heap/N=1000-8      535.7n ± 1%   486.2n ± 1%   -9.24% (p=0.000 n=10)
+Tracker/uniform/btree/N=1000-8     751.5n ± 1%   728.2n ± 1%   -3.10% (p=0.000 n=10)
+Tracker/uniform/dary8/N=1000-8     562.4n ± 0%   518.2n ± 1%   -7.85% (p=0.000 n=10)
+Tracker/uniform/radix/N=1000-8     1.152µ ± 1%   1.167µ ± 1%   +1.30% (p=0.000 n=10)
+Tracker/uniform/pairing/N=1000-8   375.9n ± 1%   371.4n ± 0%   -1.17% (p=0.000 n=10)
+Tracker/uniform/wheel/N=1000-8     2.925µ ± 1%   2.834µ ± 1%   -3.11% (p=0.000 n=10)
+Tracker/uniform/list/N=1000-8      553.5n ± 1%   296.5n ± 1%  -46.44% (p=0.000 n=10)
+Tracker/mixed/heap/N=1000-8        414.8n ± 0%   368.8n ± 0%  -11.08% (p=0.000 n=10)
+Tracker/mixed/btree/N=1000-8       839.3n ± 1%   830.9n ± 1%   -1.01% (p=0.000 n=10)
+Tracker/mixed/dary8/N=1000-8       362.2n ± 1%   314.4n ± 1%  -13.18% (p=0.000 n=10)
+Tracker/mixed/radix/N=1000-8       1.050µ ± 1%   1.051µ ± 0%        ~ (p=0.724 n=10)
+Tracker/mixed/pairing/N=1000-8     361.8n ± 1%   356.5n ± 1%   -1.45% (p=0.001 n=10)
+Tracker/mixed/wheel/N=1000-8       820.6n ± 1%   811.4n ± 0%   -1.12% (p=0.000 n=10)
+geomean                            676.7n        619.0n        -8.53%
+
+                                 │  old.txt   │               new.txt                │
+                                 │    B/op    │    B/op     vs base                  │
+Tracker/uniform/heap/N=1000-8      128.0 ± 0%   128.0 ± 0%        ~ (p=1.000 n=10) ¹
+Tracker/uniform/btree/N=1000-8     128.0 ± 0%   128.0 ± 0%        ~ (p=1.000 n=10) ¹
+Tracker/uniform/dary8/N=1000-8     128.0 ± 0%   128.0 ± 0%        ~ (p=1.000 n=10) ¹
+Tracker/uniform/radix/N=1000-8     131.0 ± 0%   131.0 ± 0%        ~ (p=1.000 n=10) ¹
+Tracker/uniform/pairing/N=1000-8   128.0 ± 0%   128.0 ± 0%        ~ (p=1.000 n=10) ¹
+Tracker/uniform/wheel/N=1000-8     128.0 ± 0%   128.0 ± 0%        ~ (p=1.000 n=10) ¹
+Tracker/uniform/list/N=1000-8      368.0 ± 0%   176.0 ± 0%  -52.17% (p=0.000 n=10)
+Tracker/mixed/heap/N=1000-8        128.0 ± 0%   128.0 ± 0%        ~ (p=1.000 n=10) ¹
+Tracker/mixed/btree/N=1000-8       128.0 ± 0%   128.0 ± 0%        ~ (p=1.000 n=10) ¹
+Tracker/mixed/dary8/N=1000-8       128.0 ± 0%   128.0 ± 0%        ~ (p=1.000 n=10) ¹
+Tracker/mixed/radix/N=1000-8       128.0 ± 0%   128.0 ± 0%        ~ (p=1.000 n=10) ¹
+Tracker/mixed/pairing/N=1000-8     128.0 ± 0%   128.0 ± 0%        ~ (p=1.000 n=10) ¹
+Tracker/mixed/wheel/N=1000-8       128.0 ± 0%   128.0 ± 0%        ~ (p=1.000 n=10) ¹
+geomean                            139.1        131.4        -5.52%
+¹ all samples are equal
+
+                                 │  old.txt   │               new.txt                │
+                                 │ allocs/op  │ allocs/op   vs base                  │
+Tracker/uniform/heap/N=1000-8      1.000 ± 0%   1.000 ± 0%        ~ (p=1.000 n=10) ¹
+Tracker/uniform/btree/N=1000-8     1.000 ± 0%   1.000 ± 0%        ~ (p=1.000 n=10) ¹
+Tracker/uniform/dary8/N=1000-8     1.000 ± 0%   1.000 ± 0%        ~ (p=1.000 n=10) ¹
+Tracker/uniform/radix/N=1000-8     1.000 ± 0%   1.000 ± 0%        ~ (p=1.000 n=10) ¹
+Tracker/uniform/pairing/N=1000-8   1.000 ± 0%   1.000 ± 0%        ~ (p=1.000 n=10) ¹
+Tracker/uniform/wheel/N=1000-8     1.000 ± 0%   1.000 ± 0%        ~ (p=1.000 n=10) ¹
+Tracker/uniform/list/N=1000-8      4.000 ± 0%   2.000 ± 0%  -50.00% (p=0.000 n=10)
+Tracker/mixed/heap/N=1000-8        1.000 ± 0%   1.000 ± 0%        ~ (p=1.000 n=10) ¹
+Tracker/mixed/btree/N=1000-8       1.000 ± 0%   1.000 ± 0%        ~ (p=1.000 n=10) ¹
+Tracker/mixed/dary8/N=1000-8       1.000 ± 0%   1.000 ± 0%        ~ (p=1.000 n=10) ¹
+Tracker/mixed/radix/N=1000-8       1.000 ± 0%   1.000 ± 0%        ~ (p=1.000 n=10) ¹
+Tracker/mixed/pairing/N=1000-8     1.000 ± 0%   1.000 ± 0%        ~ (p=1.000 n=10) ¹
+Tracker/mixed/wheel/N=1000-8       1.000 ± 0%   1.000 ± 0%        ~ (p=1.000 n=10) ¹
+geomean                            1.113        1.055        -5.19%
+¹ all samples are equal

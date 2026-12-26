@@ -45,7 +45,9 @@ reference heap):
 - **`BackendRadix`** — a fixed-base MSD radix trie over the 64-bit expiry key,
   full-width leaves for exact peek, O(64/8)=O(8) all ops (constant in n).
 - **`BackendTimingWheel`** — hierarchical absolute-time buckets + bitmap + a btree
-  overflow for out-of-range keys.
+  overflow for out-of-range keys. **Not for use under load:** it slows down as it
+  ages, which these benchmarks do not show, since each starts with a new wheel. See
+  [backends.md](./backends.md#backendtimingwheel--hierarchical-timing-wheel).
 
 The list baseline below (`container/list`) is a benchmark-only structure — O(1)
 everything but correct only under monotonic expiry, so not a runtime backend.

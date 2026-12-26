@@ -2,8 +2,8 @@
 
 A test plan for comparing the two ICMP backends of blackbox_exporter on real
 hardware, and for finding what to tune in each. **Status: first pass done**
-(2026-12-20): the core rows and the internet mix, without tuning. See
-[Results](#results). The other rows and the tuning work have not run.
+(2026-12-20): the core rows and the internet mix, without tuning. Six rows were repeated
+with the adaptive engine on 2026-12-26. See [Results](#results). The other rows and the tuning work have not run.
 
 Everything under [Testbed](#testbed) was read from the hosts on 2026-12-19.
 
@@ -137,8 +137,14 @@ ip -6 route add fd21:21::/64 via fd10:10:12::2
 - **Dead targets:** `10.21.0.0/16` and `fd21:21::/64`. hp2 has no route for them
   and does not forward, so it drops them without an error. The probe waits for
   the whole timeout.
-- **Delay, jitter and loss:** `tc qdisc add dev enp1s0f0np0 root netem …` on
-  hp2, on the replies. This replaces the `mq`/`fq_codel` qdisc there; teardown
+- **Delay, jitter and loss:** on hp2, on the echo replies only: an `nft` rule
+  sends them to a `netem` in the second band of a `prio` qdisc. Everything else
+  stays in the first band, which has no `netem`. The link also carries the PTP
+  messages that set hp1's and hp2's clocks, and `netem` measures its delays with
+  those clocks. (Until 2026-12-24 `netem` sat at the root and delayed PTP as well,
+  so the delay and loss rows measured before then ran with clocks that could be
+  steered off. Their jitter was also uniform, not normal. The internet mix always
+  used `prio`.) This replaces the `mq`/`fq_codel` qdisc there; teardown
   puts it back. Every `netem` has `limit 100000` packets, far more than any
   row queues, so `netem` never drops for lack of room.
 - **Internet mix:** targets on the internet are 20–200 ms away, with jitter
@@ -156,7 +162,7 @@ ip -6 route add fd21:21::/64 via fd10:10:12::2
   priority of each echo reply from its source address, `ip saddr & 0.0.0.7`
   and `ip6 saddr & ::7`. A `prio` qdisc with 9 bands reads that priority and
   has one `netem` per band; its first band has no `netem` and takes
-  everything else (ARP, neighbour discovery). `prio` has no rate limit. Loss
+  everything else (PTP, ARP, neighbour discovery). `prio` has no rate limit. Loss
   is on the replies only, so 2 % of probes fail, each after the full timeout.
 
 The smoke test confirmed that a `local` route answers echo for the range, for
@@ -368,7 +374,7 @@ Findings:
 
 - **Success and latency are the same** for all three wherever the exporter has
   spare CPU and memory: 100 % success in T1–T6, R2 (N-U, E), D1–D3 (N-U, E).
-- **CPU: E uses 12–19 % less per probe at LAN RTT** (T1–T6, C1). At 200 ms RTT
+- **CPU: E uses 14–21 % less per probe at LAN RTT** (T1–T6, C1). At 200 ms RTT
   and with dead targets there is no difference between N-U and E.
 - **The probe is a small part of the exporter's CPU.** In the T6 CPU profile
   `ProbeICMP` is 13 % (N-U), 14 % (N-R), 8 % (E). The rest is the same for
@@ -479,6 +485,126 @@ CSV: [`results.csv`](../bench/blackbox/results/2026-12-20-mix/results.csv).
   `net.Dialer`): 681 and 862 µs, against 675 and 806 µs with the first
   commit. Same behaviour; D1 is 7 % higher, which two runs cannot tell from
   run-to-run difference.
+
+### Delay without delaying PTP, 2026-12-24
+
+A check of the harness, not a comparison: since `ee68da8` only echo replies go through
+`netem`, and PTP must not notice it. One run, with scripts of `7b07ed3`:
+
+```sh
+cd bench/blackbox
+MEASURE_S=60 OUT_ROOT=/tmp/ptp-check ./run.sh R1 E 1     # 20 ms, 10,000 targets every 15 s
+ssh root@hp2 tc -s qdisc show dev enp1s0f0np0            # during the run
+ssh root@hp2 journalctl -u ptp4l -u phc2sys --since -5min | grep offset
+```
+
+**Expected:** RTTs just above 20 ms, no `netem` drops, no clock offset larger than before
+the run.
+
+| what | result |
+|---|---|
+| probes | 40,000 of 40,000 succeeded |
+| RTT | p50 20.080 ms, p99 20.132 ms |
+| echo replies through `netem` | 60,000, warm-up included; none dropped |
+| other packets, past `netem` | 86 |
+
+| hp2's clock offset, once a second | 90 s before: mean, largest | 95 s during |
+|---|---|---|
+| `ptp4l` | 43 ns, 106 ns | 26 ns, 78 ns |
+| `phc2sys` | 33 ns, 173 ns | 21 ns, 80 ns |
+
+**It passes.** The delay and loss rows can be measured again when they are wanted; those
+from before 2026-12-24 have not been. The exporter and `bbcmp` on the hosts were the ones
+found there (blackbox `8ef45b8`, icmpengine v1.4.0), older than the scripts. `params.env`
+of this run names others, as it copies the last build on this machine: run `build.sh`
+first when the numbers are to be kept.
+
+### The adaptive engine, 2026-12-26
+
+The results above are for icmpengine v1.3.0. Since then the engine got a sharded tracker,
+one socket or more per family that it adds and removes by load, and a check of every reply
+(v1.4.0). These six rows check that none of it made the exporter slower or less reliable.
+
+**Build:** blackbox `1f29718`, which is `icmp-engine-backend` (`8ef45b8`) merged with
+`icmp-raw-connect` (`c0c5a9b`), so N-R has connected sockets; icmpengine `7efc659`;
+Go 1.27.4 (1.27.3 before). The merge exists only locally. To make it again:
+
+```sh
+git clone ~/src/blackbox_exporter /tmp/bbx && cd /tmp/bbx
+git checkout -b compare origin/icmp-engine-backend && git merge --no-edit c0c5a9b
+```
+
+**Run:** hosts and settings as in the first pass, but the driver has the settings for many
+dead targets in every row.
+
+```sh
+cd bench/blackbox
+BLACKBOX_DIR=/tmp/bbx BLACKBOX_REF=compare ICMPENGINE_REF=7efc659 ./build.sh
+export DRIVER_FD_TABLE=262144 DRIVER_GOGC=off DRIVER_GOMEMLIMIT=48GiB
+export OUT_ROOT=$PWD/results/2026-12-26-adaptive
+ROWS="T6 R2-65k D1 D2 C1-65k N1-65k" RUNS=2 ./pass.sh
+./bin/bbcmp report -dir $OUT_ROOT -csv $OUT_ROOT/results.csv -summary $OUT_ROOT/summary.md
+```
+
+**Expect,** written before the runs. The load is at most 4,400 probes a second, which one
+socket carries easily, so the results should be those of v1.3.0:
+
+| rows | expected of E |
+|---|---|
+| T6, R2-65k, D1, D2, C1-65k | 100 % success of the live targets; N1-65k: 98 % |
+| T6 | at least 10 % less CPU per probe than N-U |
+| R2-65k, D1, D2, N1-65k | CPU per probe within 5 % of N-U |
+| D1, D2 | at most 60 % of N-U's memory and file descriptors |
+| C1-65k | E carries the load; N-U and N-R do not |
+
+N-R is expected to fail D2 again.
+
+**Results.** Medians of 2 runs, all valid but those marked as failed.
+CSV: [six rows](../bench/blackbox/results/2026-12-26-adaptive/results.csv); N-U and E of
+D1 and D2 are from [the repeat](../bench/blackbox/results/2026-12-26-no-socket-list/results.csv),
+for the reason below.
+
+| row | N-U µs | N-R µs | E µs | RSS MB (N-U / N-R / E) | fds (N-U / N-R / E) |
+|---|---|---|---|---|---|
+| T6 | 787 | 794 | 666 | 51 / 53 / 51 | 41 / 45 / 35 |
+| R2-65k | 649 | 675 | 636 | 266 / 267 / 154 | 1838 / 1833 / 937 |
+| D1 | 686 | 819 | 686 | 1039 / 1264 / 511 | 8372 / 8424 / 4286 |
+| D2 | 788 | failed | 743 | 5089 / – / 2373 | 42993 / – / 21348 |
+| C1-65k | failed | failed | 414 | – / – / 39 | – / – / 48 |
+| N1-65k | 668 | 705 | 657 | 362 / 371 / 200 | 2628 / 2670 / 1327 |
+
+- **All that was expected of E holds but one detail:** in D2 its CPU per probe is 6 % below
+  N-U's, not within 5 %. It carries all six rows: 100 % success, 98 % in the mix.
+- **CPU per probe:** 15 % below N-U in T6, 6 % in D2, and the same within 2 % in R2-65k, D1
+  and N1-65k.
+- **Memory and descriptors** in D1 and D2: 47–51 % of N-U's.
+- **No change from v1.3.0:** E's CPU per probe is 0–4 % lower than in the first pass, about
+  as much as the noise.
+- **C1-65k:** N-U and N-R fail as in the first pass, with 58–66 % success.
+- **N-R** fails D2 as expected, and costs 19 % more CPU than N-U in D1.
+
+**The collector made N-U fail D2 at first.** Since `f819314` (2026-12-24) `bbcmp collect` also
+read `/proc/net/icmp`, the list of all ping sockets, once a second. N-U then failed D2 in all
+eight runs with it: 19–47 % of the requests timed out, and the exporter used 3.7 CPUs of system
+time instead of 0.83. In a profile 41 % of its CPU was spinning on the kernel's one lock for
+ping sockets, which every probe of N-U takes to open and to close its socket. The likely
+mechanism is that the kernel holds that lock while it writes the list, here of 21,000 sockets.
+
+| exporter | hp1 | list read | N-U, D2 |
+|---|---|---|---|
+| `1f29718` | up 2.7 days | yes | failed, 3 of 3 |
+| `8ef45b8`, `d0b6e55` (first pass) | up 2.7 days | yes | failed, 3 of 3 |
+| `1f29718` | restarted | yes | failed, 2 of 2 |
+| `1f29718` | same boot | **no** | **passed, 2 of 2, as in the first pass** |
+
+- So neither the exporter nor the state of hp1 was the cause. `run.sh` now gives the
+  exporter's collector `-no-ping-sockets`.
+- D1 was affected a little: N-U's p99 scrape time is 1.8 ms without the list, 4.4 ms with it.
+  The other rows have fewer sockets open, and N-U's results in them are those of the first
+  pass.
+- **It can happen outside a test:** anything that reads `/proc/net/icmp` often on a host with
+  many native probes open may slow them down. E has a few sockets, and D2 with and without the
+  list is the same.
 
 ### What the profiles suggest, in order
 

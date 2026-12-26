@@ -1,7 +1,8 @@
 # nix/lib/goSource.nix
 #
 # The repository without the files no Go build or test reads: Markdown, Nix
-# expressions, docs/, images, the flake lock, CI config and result links.
+# expressions, docs/, images, the flake lock, CI config, result links and the
+# results of the load tests.
 # Binaries, vendored sources, tests and the microVM guests are built from it,
 # so a docs- or Nix-only change leaves them cached.
 #
@@ -17,6 +18,8 @@ let
     ".git"
     ".github"
     "Makefile"
+    "bench/load/results"
+    "bench/blackbox/results"
   ];
   droppedSuffixes = [
     ".md"

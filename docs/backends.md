@@ -93,14 +93,21 @@ child in O(1). All ops are O(8) — **constant in N**.
 Four absolute-time bucket levels (µs/ms/s/1000s) with per-slot sorted lists and an
 occupancy bitmap, plus a `google/btree` overflow for out-of-range keys.
 
-- **Pros:** O(1) insert/remove; the family the Linux kernel/Netty/Kafka use for
-  large timer sets; strongest at very large N under near-monotonic load.
-- **Cons:** this abstraction has no external "now" tick, so its base is fixed at the
-  first key — heterogeneous timeouts push much of the working set into the btree
-  overflow, and the bitmap/pointer machinery costs more than an array. Not
-  competitive on the mixed workload.
-- **Use when:** near-monotonic, very-large-N timer sets. For icmpengine's workload
-  the array heaps win.
+> **Do not use this backend under load.** It gets slower as the engine ages. With
+> about 12,500 requests outstanding, an insert and a removal take 2 µs on a new
+> wheel and 79 µs on one that is 5 seconds old. The default heap takes 2.3 µs
+> either way.
+
+- **Why:** a timing wheel is fast only while it turns. The ones in the Linux
+  kernel, Netty and Kafka move with the clock. This one has no clock: its base is
+  the first key it ever saw, and stays there. A second after that, every new entry
+  falls in the level of 1-second slots; after 17 minutes, in that of 1000-second
+  slots. One slot then holds most of the outstanding requests, and each insert
+  walks its sorted list.
+- **Cons:** the above; and timeouts that differ widely push much of the working set
+  into the btree overflow.
+- **Use when:** never in production. It is kept for comparison. The numbers under
+  load are in [the latency and jitter experiment](./experiments/latency-jitter.md).
 
 ## Results at a glance
 
@@ -113,7 +120,7 @@ ns/op on the dev machine — lower is better:
 | heap | 540 | 732 | 3 | stdlib binary heap |
 | pairing | 587 | 768 | 4 | best on uniform |
 | btree | 943 | 1906 | 3 | ordered iteration you don't need |
-| wheel | 871 | 1997 | 4 | large-N/monotonic specialist |
+| wheel | 871 | 1997 | 4 | measured new; far slower as it ages (above) |
 | radix | 1867 | 2179 | ~9–13 | O(const), large const |
 
 Engine-level (`BenchmarkEngineFleet`, 1000 targets under packet loss) confirms the
@@ -125,6 +132,7 @@ same ordering: dary8 < pairing < heap < btree < wheel < radix.
   downside (same allocations as the binary heap), and validated by the full
   correctness + differential-fuzz + race suite.
 - **`BackendHeap`** (stdlib binary heap) is a one-line opt-in if you prefer it.
+- **`BackendTimingWheel` must not be used under load** (see above).
 - The pointer/bucket structures (btree, wheel, radix) are correct and available,
   but at the fleet sizes icmpengine runs, **cache behavior and constant factors
   decide it, not asymptotics** — which is why the flat array heaps win.

@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"maps"
 	"net/http"
 	"net/http/httptest"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -168,6 +170,7 @@ func TestCollectorSample(t *testing.T) {
 			expected: Sample{
 				"Icmp.InEchos": 5, "Icmp.OutEchoReps": 5, "Icmp6InEchos": 3, "Icmp6OutEchoReplies": 3,
 				"softnet.dropped": 0, "mem.available_bytes": 28200644 * 1024, "proc.utime_s": 12.34, "proc.fds": 3, "exp.go_goroutines": 42, "exp.process_open_fds": 9,
+				"icmp.sock_drops": 7, "icmp.rxq_max_bytes": 0xa00, "icmp6.sock_drops": 0, "cpu.softirq_s": 0.3, "cpu1.softirq_s": 0.2,
 			},
 			absent: []string{"exp.other_metric", "Tcp.ActiveOpens"},
 		},
@@ -176,6 +179,12 @@ func TestCollectorSample(t *testing.T) {
 			collector:   Collector{Root: "testdata/proc"},
 			expected:    Sample{"Icmp.InEchos": 5},
 			absent:      []string{"proc.utime_s", "exp.go_goroutines"},
+		},
+		{
+			description: "negative: without the list of ping sockets; the rest is still sampled",
+			collector:   Collector{Root: "testdata/proc", Pid: 4242, NoPingSockets: true},
+			expected:    Sample{"Icmp.InEchos": 5, "proc.fds": 3, "cpu.softirq_s": 0.3},
+			absent:      []string{"icmp.sock_drops", "icmp.rxq_max_bytes", "icmp6.sock_drops", "icmp6.rxq_max_bytes"},
 		},
 		{
 			description: "negative: process is gone; the rest is still sampled",
@@ -219,6 +228,41 @@ func TestCollectorSample(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestRatePPM(t *testing.T) {
+	tests := []struct {
+		description string
+		tick, freq  int64
+		expected    float64
+	}{
+		{description: "positive: fast by the frequency alone", tick: 10000, freq: 100 << 16, expected: 100},
+		{description: "positive: tick and frequency together, as phc2sys sets a large offset", tick: 10720, freq: -(50 << 16), expected: 71950},
+		{description: "negative: slow", tick: 9930, freq: 0, expected: -7000},
+		{description: "boundary: the normal rate", tick: 10000, freq: 0, expected: 0},
+		{description: "corner: a fraction of a ppm", tick: 10000, freq: -(1 << 15), expected: -0.5},
+	}
+	for _, tt := range tests {
+		t.Run(tt.description, func(t *testing.T) {
+			if got := ratePPM(tt.tick, tt.freq); got != tt.expected {
+				t.Errorf("got %g ppm, expected %g", got, tt.expected)
+			}
+		})
+	}
+}
+
+// The collector must store the clock's rate, or every run is invalid.
+func TestCollectorSamplesClock(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("adjtimex is Linux only")
+	}
+	s, err := (&Collector{Root: "testdata/proc"}).Sample(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := s[keyClockRate]; !ok {
+		t.Errorf("no %s in the sample", keyClockRate)
 	}
 }
 
@@ -303,4 +347,149 @@ func TestGuard(t *testing.T) {
 		var g *Guard
 		g.check(Sample{keyMemAvailable: 0})
 	})
+}
+
+func TestParseICMPSockets(t *testing.T) {
+	const header = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode ref pointer drops\n"
+	line := func(rxq, drops string) string {
+		return "  1: 00000000:0234 00000000:0000 07 00000000:" + rxq + " 00:00000000 00000000     0        0 81234 2 0000000000000000 " + drops + "\n"
+	}
+	tests := []struct {
+		description string
+		input       string
+		expected    Sample // nil for an error
+	}{
+		{
+			description: "positive: drops summed, largest receive queue kept",
+			input:       header + line("00000100", "3") + line("00000a00", "4"),
+			expected:    Sample{"icmp.sock_drops": 7, "icmp.rxq_max_bytes": 0xa00},
+		},
+		{description: "boundary: header only, no sockets", input: header, expected: Sample{"icmp.sock_drops": 0, "icmp.rxq_max_bytes": 0}},
+		{description: "negative: empty file, no header", input: ""},
+		{description: "negative: drops do not parse", input: header + line("00000000", "x")},
+		{description: "negative: queue field without a colon", input: header + "  1: a b 07 00000000 00:0 0 0 0 1 2 p 0\n"},
+		{description: "negative: too few fields", input: header + "  1: a b 07\n"},
+		{description: "corner: blank line between sockets is skipped", input: header + line("00000001", "1") + "\n" + line("00000002", "2"), expected: Sample{"icmp.sock_drops": 3, "icmp.rxq_max_bytes": 2}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.description, func(t *testing.T) {
+			got := Sample{}
+			err := parseICMPSockets(strings.NewReader(tt.input), "icmp", got)
+			if (err == nil) != (tt.expected != nil) {
+				t.Fatalf("error = %v, expected values %v", err, tt.expected)
+			}
+			for k, v := range tt.expected {
+				if got[k] != v {
+					t.Errorf("%s = %g, expected %g", k, got[k], v)
+				}
+			}
+		})
+	}
+}
+
+func TestParseCPUSoftirq(t *testing.T) {
+	tests := []struct {
+		description string
+		input       string
+		expected    Sample // nil for an error
+	}{
+		{
+			description: "positive: total and per CPU, in seconds",
+			input:       "cpu  100 0 50 1000 0 0 300 0 0 0\ncpu0 50 0 25 500 0 0 100 0 0 0\ncpu1 50 0 25 500 0 0 200 0 0 0\nintr 1\n",
+			expected:    Sample{"cpu.softirq_s": 3, "cpu0.softirq_s": 1, "cpu1.softirq_s": 2},
+		},
+		{description: "boundary: exactly eight fields", input: "cpu 1 2 3 4 5 6 7\n", expected: Sample{"cpu.softirq_s": 0.07}},
+		{description: "negative: no cpu lines", input: "intr 1\nctxt 2\n"},
+		{description: "negative: softirq does not parse", input: "cpu 1 2 3 4 5 6 x 8\n"},
+		{description: "corner: a short cpu line is skipped", input: "cpu 1 2\ncpu0 0 0 0 0 0 0 50 0\n", expected: Sample{"cpu0.softirq_s": 0.5}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.description, func(t *testing.T) {
+			got := Sample{}
+			err := parseCPUSoftirq(strings.NewReader(tt.input), got)
+			if (err == nil) != (tt.expected != nil) {
+				t.Fatalf("error = %v, expected values %v", err, tt.expected)
+			}
+			for k, v := range tt.expected {
+				if got[k] != v {
+					t.Errorf("%s = %g, expected %g", k, got[k], v)
+				}
+			}
+		})
+	}
+}
+
+func TestParseEthtool(t *testing.T) {
+	tests := []struct {
+		description string
+		input       string
+		expected    Sample // nil for an error
+		absent      []string
+	}{
+		{
+			description: "positive: kept counters only, under the interface name",
+			input:       "NIC statistics:\n     rx_packets: 10\n     rx_out_of_buffer: 2\n     rx_bytes: 999\n",
+			expected:    Sample{"nic.eth0.rx_packets": 10, "nic.eth0.rx_out_of_buffer": 2},
+			absent:      []string{"nic.eth0.rx_bytes"},
+		},
+		{description: "boundary: one kept counter", input: "     tx_packets_phy: 0\n", expected: Sample{"nic.eth0.tx_packets_phy": 0}},
+		{description: "negative: none of the counters (wrong driver)", input: "NIC statistics:\n     rx_bytes: 1\n"},
+		{description: "negative: empty output", input: ""},
+		{description: "negative: kept counter does not parse", input: "     rx_packets: lots\n"},
+		{description: "corner: per-queue counters with similar names are not kept", input: "     rx0_packets: 5\n     rx_packets: 6\n", expected: Sample{"nic.eth0.rx_packets": 6}, absent: []string{"nic.eth0.rx0_packets"}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.description, func(t *testing.T) {
+			got := Sample{}
+			err := parseEthtool(strings.NewReader(tt.input), "eth0", nicKeep, got)
+			if (err == nil) != (tt.expected != nil) {
+				t.Fatalf("error = %v, expected values %v", err, tt.expected)
+			}
+			for k, v := range tt.expected {
+				if got[k] != v {
+					t.Errorf("%s = %g, expected %g", k, got[k], v)
+				}
+			}
+			for _, k := range tt.absent {
+				if _, ok := got[k]; ok {
+					t.Errorf("%s is present, expected it to be absent", k)
+				}
+			}
+		})
+	}
+}
+
+func TestParseQdiscs(t *testing.T) {
+	// From iproute2 7.1.0.
+	const netem = `{"kind":"netem","handle":"8001:","root":true,"refcnt":2,"options":{"limit":100000,"delay":{"delay":0.2,"jitter":0.04,"correlation":0},"seed":729841708199439115,"ecn":false,"gap":0},"bytes":0,"packets":0,"drops":4,"overlimits":0,"requeues":0,"backlog":1960,"qlen":20}`
+	const prio = `{"kind":"prio","handle":"1:","root":true,"options":{"bands":3},"drops":9,"backlog":0,"qlen":20}`
+	const band = `{"kind":"netem","handle":"20:","parent":"1:2","options":{"limit":1000},"drops":1,"qlen":7}`
+	tests := []struct {
+		description string
+		input       string
+		expected    Sample // nil for an error
+	}{
+		{description: "positive: netem at the root", input: "[" + netem + "]",
+			expected: Sample{"qdisc.eth0.8001.qlen": 20, "qdisc.eth0.8001.limit": 100000, "qdisc.eth0.8001.drops": 4}},
+		{description: "positive: a queue per band, without the prio above them", input: "[" + prio + "," + band + "," + netem + "]",
+			expected: Sample{"qdisc.eth0.20.qlen": 7, "qdisc.eth0.20.limit": 1000, "qdisc.eth0.20.drops": 1,
+				"qdisc.eth0.8001.qlen": 20, "qdisc.eth0.8001.limit": 100000, "qdisc.eth0.8001.drops": 4}},
+		{description: "boundary: no netem, as in most rows", input: "[" + prio + "]", expected: Sample{}},
+		{description: "boundary: no qdisc", input: "[]", expected: Sample{}},
+		{description: "negative: empty output", input: ""},
+		{description: "negative: cut short", input: "[" + netem},
+		{description: "corner: a netem without a limit cannot be judged", input: `[{"kind":"netem","handle":"8001:","options":{},"qlen":5}]`},
+	}
+	for _, tt := range tests {
+		t.Run(tt.description, func(t *testing.T) {
+			got := Sample{}
+			err := parseQdiscs(strings.NewReader(tt.input), "eth0", got)
+			if (err == nil) != (tt.expected != nil) {
+				t.Fatalf("error = %v, expected values %v", err, tt.expected)
+			}
+			if err == nil && !maps.Equal(got, tt.expected) {
+				t.Errorf("got %v, expected %v", got, tt.expected)
+			}
+		})
+	}
 }

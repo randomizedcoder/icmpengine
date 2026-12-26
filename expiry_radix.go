@@ -111,9 +111,9 @@ func (q *radixExpiry) insert(p *pending) *rentry {
 	return e
 }
 
-// removeEntry takes e out of the trie, pruning the nodes it leaves empty, and
+// unlink takes e out of the trie, pruning the nodes it leaves empty, and
 // recycles e and those nodes: the caller must not use e afterwards.
-func (q *radixExpiry) removeEntry(e *rentry) {
+func (q *radixExpiry) unlink(e *rentry) {
 	leaf := e.leaf
 	if e.prev != nil {
 		e.prev.next = e.next
@@ -147,15 +147,16 @@ func (q *radixExpiry) removeEntry(e *rentry) {
 	}
 }
 
-func (q *radixExpiry) push(p *pending) {
+func (q *radixExpiry) tryPush(p *pending) bool {
 	m, ok := q.index[p.addr]
 	if !ok {
 		m = make(map[sequence]*rentry)
 		q.index[p.addr] = m
-	} else if old, ok := m[p.seq]; ok {
-		q.removeEntry(old)
+	} else if _, taken := m[p.seq]; taken {
+		return false
 	}
 	m[p.seq] = q.insert(p)
+	return true
 }
 
 func (q *radixExpiry) peek() (*pending, bool) {
@@ -177,19 +178,15 @@ func (q *radixExpiry) get(addr netip.Addr, seq sequence) (*pending, bool) {
 	return e.p, true
 }
 
-func (q *radixExpiry) remove(addr netip.Addr, seq sequence) (*pending, bool) {
-	m, ok := q.index[addr]
-	if !ok {
-		return nil, false
+func (q *radixExpiry) removeEntry(p *pending) bool {
+	m := q.index[p.addr]
+	node, ok := m[p.seq]
+	if !ok || node.p != p {
+		return false
 	}
-	e, ok := m[seq]
-	if !ok {
-		return nil, false
-	}
-	p := e.p
-	q.removeEntry(e)
-	delete(m, seq)
-	return p, true
+	q.unlink(node)
+	delete(m, p.seq)
+	return true
 }
 
 func (q *radixExpiry) deleteAddr(addr netip.Addr) {
@@ -198,7 +195,7 @@ func (q *radixExpiry) deleteAddr(addr netip.Addr) {
 		return
 	}
 	for seq, e := range m {
-		q.removeEntry(e)
+		q.unlink(e)
 		delete(m, seq)
 	}
 	delete(q.index, addr)

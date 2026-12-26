@@ -98,6 +98,26 @@ The engine logs via `log/slog`. Pass `icmpengine.WithLogger(l)` to supply a
 `*slog.Logger`, or omit it (or pass `nil`) to disable logging entirely — there is
 no logging dependency to pull in.
 
+### High packet rates
+
+Writes to one ICMP socket take turns, which limits it to roughly 200,000 echo
+requests a second, whatever the number of CPUs. More sockets cost a few percent of
+CPU when one would do. So the engine chooses: it starts with one socket per address
+family, doubles them when packets keep queueing for a socket, up to 4, and halves them
+once the load has fallen. `Engine.Sockets()` tells how many it uses, and
+`WithAutoSockets(max)` sets another maximum. See
+[adaptive sockets](docs/adaptive-sockets.md).
+
+`WithSockets(n)` fixes the number. A target always uses the same socket, so more
+sockets help with many targets, not with many Pings to one. Each socket has its own
+receivers: `WithReceivers` counts per socket. When the engine changes the number, a
+target can move to another socket between two packets. Its ICMP identifier then
+changes, and so may its path through routers that balance load by it. Use `WithSockets`
+where that matters.
+
+[docs/experiments](docs/experiments/README.md) has the measurements behind the
+defaults, and how to repeat them.
+
 ### Per-ping timeouts
 
 `WithTimeout` sets the engine's default, but each `Ping` (and each `PingAll`
@@ -134,6 +154,23 @@ taken as the reply if it also is an echo reply with code 0, has the length of
 the request, and returns its payload. Anything else is ignored, counted in
 `Engine.RejectedReplies()`, and leaves the request waiting for the real reply
 or its timeout.
+
+On Linux, a reply is timed by the kernel's receive timestamp
+(`SO_TIMESTAMPNS`): when the network stack took it, before it waited in the
+socket's queue for the engine to read it. RTTs therefore leave out the engine's
+own delay under load, and `Engine.ReadDelays()` gives a histogram of that delay.
+`WithKernelTimestamps(false)` times replies when they are read, as on other
+platforms.
+
+The RTT counts from when the write of the request returned, so a request
+waiting to be sent under load does not add to it; `Engine.WriteDelays()` gives
+a histogram of that wait. The timeout counts from when the request was
+registered, just before the write.
+
+A reply that arrived after its timeout counts as a timeout, even when the
+engine is too busy to have noticed the timeout yet; `Engine.LateReplies()`
+counts these. A reply that arrived in time but is read only after the engine
+reported the timeout is also lost.
 
 With a payload of 8 bytes or more, the first 8 bytes are a random nonce, new
 for every packet; the rest is the `0x00..0xff` pattern `ping` uses. Someone who
@@ -199,7 +236,7 @@ all validated by the same correctness suite:
 - `icmpengine.BackendPairing` — pairing heap.
 - `icmpengine.BackendBTree` — [`github.com/google/btree`](https://github.com/google/btree).
 - `icmpengine.BackendRadix` — fixed-base radix trie.
-- `icmpengine.BackendTimingWheel` — hierarchical timing wheel + btree overflow.
+- `icmpengine.BackendTimingWheel` — hierarchical timing wheel + btree overflow. **Do not use it under load**: it gets slower as the engine ages ([why](docs/backends.md#backendtimingwheel--hierarchical-timing-wheel)).
 
 ```go
 eng, _ := icmpengine.New(icmpengine.WithExpiryBackend(icmpengine.BackendHeap)) // opt into the stdlib heap

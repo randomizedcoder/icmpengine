@@ -1,0 +1,28 @@
+goos: linux
+goarch: amd64
+pkg: github.com/randomizedcoder/icmpengine
+cpu: AMD Ryzen 5 PRO 2400G with Radeon Vega Graphics
+                              │   old.txt   │              new.txt               │
+                              │   sec/op    │   sec/op     vs base               │
+TrackerContention/sockets=1     571.0n ± 1%   542.8n ± 1%  -4.95% (p=0.000 n=10)
+TrackerContention/sockets=1-4   687.0n ± 1%   750.5n ± 1%  +9.24% (p=0.000 n=10)
+TrackerContention/sockets=1-8   670.4n ± 1%   735.0n ± 2%  +9.64% (p=0.000 n=10)
+geomean                         640.7n        669.0n       +4.42%
+
+                              │   old.txt    │               new.txt               │
+                              │     B/op     │    B/op     vs base                 │
+TrackerContention/sockets=1     0.000 ± 0%     0.000 ± 0%       ~ (p=1.000 n=10) ¹
+TrackerContention/sockets=1-4   0.000 ± 0%     0.000 ± 0%       ~ (p=1.000 n=10) ¹
+TrackerContention/sockets=1-8   0.000 ± 0%     0.000 ± 0%       ~ (p=1.000 n=10) ¹
+geomean                                    ²               +0.00%                ²
+¹ all samples are equal
+² summaries must be >0 to compute geomean
+
+                              │   old.txt    │               new.txt               │
+                              │  allocs/op   │ allocs/op   vs base                 │
+TrackerContention/sockets=1     0.000 ± 0%     0.000 ± 0%       ~ (p=1.000 n=10) ¹
+TrackerContention/sockets=1-4   0.000 ± 0%     0.000 ± 0%       ~ (p=1.000 n=10) ¹
+TrackerContention/sockets=1-8   0.000 ± 0%     0.000 ± 0%       ~ (p=1.000 n=10) ¹
+geomean                                    ²               +0.00%                ²
+¹ all samples are equal
+² summaries must be >0 to compute geomean

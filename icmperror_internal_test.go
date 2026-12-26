@@ -148,16 +148,16 @@ func TestHandleICMPError(t *testing.T) {
 					switch {
 					case s.skip:
 					case s.reply:
-						e.handleReply(echoReply(seq, 8), s.hop, &net.UDPAddr{IP: net.IP(target.AsSlice())}, time.Now(), proto4, 0)
+						e.handleReply(e.shards[0], echoReply(seq, 8), s.hop, &net.UDPAddr{IP: net.IP(target.AsSlice())}, time.Now(), proto4, 0)
 					default:
-						e.handleICMPError(icmpErrorEvent{
+						e.handleICMPError(e.shards[0], icmpErrorEvent{
 							dst: target, seq: seq, hasSeq: !s.noSeq,
 							err: ICMPError{From: router, Kind: s.kind, MTU: s.mtu, Errno: syscall.EHOSTUNREACH},
 						})
 					}
 					if s.thenErr {
 						synctest.Wait()
-						e.handleICMPError(icmpErrorEvent{dst: target, seq: seq, hasSeq: true, err: ICMPError{Kind: Unreachable}})
+						e.handleICMPError(e.shards[0], icmpErrorEvent{dst: target, seq: seq, hasSeq: true, err: ICMPError{Kind: Unreachable}})
 					}
 				}
 				r := <-done

@@ -95,29 +95,32 @@ func replyEngine(t testing.TB, addr netip.Addr, seq sequence, payload int, resid
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
-	sink := &pingSink{success: make(chan pingSuccess, 1), failed: make(chan pingFailed, 1)}
+	sink := newPingSink()
 	send, expiry := time.Unix(1_700_000_000, 0), time.Unix(1_700_000_001, 0)
 	entry := func(seq sequence) *pending {
 		return &pending{
-			addr: addr, seq: seq, send: send, expiry: expiry, sink: sink,
+			addr: addr, seq: seq, send: send, expiry: expiry, sink: &sink,
 			wire: uint16(echoHeaderLen + payload), nonce: replyNonce, hasNonce: payload >= nonceLen, //nolint:gosec // small
 		}
 	}
 	if resident {
-		e.queue.push(entry(seq + 1))
+		pushOver(e.shards[0].queue, entry(seq+1))
 	}
 	p := entry(seq)
 	armed := false
 	return e, func() {
 		select {
-		case <-sink.success:
+		case <-sink.results:
 		default:
 			if armed {
 				t.Fatal("the reply to the previous ping was not accepted")
 			}
 		}
 		armed = true
-		e.queue.push(p)
+		// Not pushOver: BenchmarkHandleReply times this.
+		if !e.shards[0].queue.tryPush(p) {
+			t.Fatal("the entry of the previous ping is still there")
+		}
 	}
 }
 
@@ -151,10 +154,22 @@ func TestHotPathAllocs(t *testing.T) {
 	var sinkLen int
 
 	sender := sendEngine(t)
-	ps := pingSend{addr: v4, proto: proto4, timeout: time.Hour, pending: make([]pending, 1)}
+	ps := pingSend{addr: v4, shard: sender.shardFor(v4), proto: proto4, timeout: time.Hour}
+
+	shardedEngine, sharded := sendEngine(t, WithSockets(4), WithFakeSuccess(true)), newBenchPing(v4)
+	sharded.roundTrip(t, shardedEngine) // the address's sequence map
+	autoEngine, moving := sendEngine(t, WithAutoSockets(4), WithFakeSuccess(true)), newBenchPing(v4)
+	moving.ps.sockets = 1
+	moving.roundTrip(t, autoEngine)
+	// A real socket where that is allowed; else a look that finds nothing.
+	gauges := bufferGauges{{read: func() (bufferState, bool) { return bufferState{}, false }}}
+	if sock, err := icmp.ListenPacket("udp4", "0.0.0.0"); err == nil {
+		t.Cleanup(func() { _ = sock.Close() })
+		gauges[0].read = socketBufferReader(sock, proto4)
+	}
 
 	var pace sleepTimer
-	pace.sleep(context.Background(), time.Nanosecond) // makes the timer
+	pace.sleepOrWake(context.Background(), time.Nanosecond, nil) // makes the timer
 	defer pace.stop()
 
 	tests := []struct {
@@ -203,7 +218,7 @@ func TestHotPathAllocs(t *testing.T) {
 			// The setup (a queue push and a channel receive) is measured too.
 			description: "positive: handleReply, another ping to the address outstanding",
 			setup:       armMid,
-			fn:          func() { mid.handleReply(reply, 64, peer4, now, proto4, 0) },
+			fn:          func() { mid.handleReply(mid.shards[0], reply, 64, peer4, now, proto4, 0) },
 		},
 		{
 			// Every packet of a Ping whose interval exceeds the round-trip
@@ -211,24 +226,24 @@ func TestHotPathAllocs(t *testing.T) {
 			// dropped an address's sequence map whenever it emptied.
 			description: "corner: handleReply for the address's only outstanding ping",
 			setup:       armLast,
-			fn:          func() { last.handleReply(reply, 64, peer4, now, proto4, 0) },
+			fn:          func() { last.handleReply(last.shards[0], reply, 64, peer4, now, proto4, 0) },
 		},
 		{
 			description: "negative: handleReply for an unknown sequence, debug logging off",
-			fn:          func() { idle.handleReply(reply, 64, peer4, now, proto4, 0) },
+			fn:          func() { idle.handleReply(idle.shards[0], reply, 64, peer4, now, proto4, 0) },
 		},
 		{
 			description: "negative: handleReply with a short buffer, debug logging off",
-			fn:          func() { idle.handleReply(reply[:7], 64, peer4, now, proto4, 0) },
+			fn:          func() { idle.handleReply(idle.shards[0], reply[:7], 64, peer4, now, proto4, 0) },
 		},
 		{
 			description: "negative: handleICMPError for an unknown ping, debug logging off",
-			fn:          func() { idle.handleICMPError(unknown) },
+			fn:          func() { idle.handleICMPError(idle.shards[0], unknown) },
 		},
 		{
 			// What the debugOn guard saves: the log call's arguments.
 			description: "corner: handleReply for an unknown sequence, debug logging on",
-			fn:          func() { idleDebug.handleReply(reply, 64, peer4, now, proto4, 0) },
+			fn:          func() { idleDebug.handleReply(idleDebug.shards[0], reply, 64, peer4, now, proto4, 0) },
 			expected:    1,
 			orMore:      true,
 		},
@@ -245,18 +260,38 @@ func TestHotPathAllocs(t *testing.T) {
 			description: "positive: sendPacket registers a packet, then it is removed",
 			fn: func() {
 				_, _, _ = sender.sendPacket(&ps, 0, true)
-				sender.mu.Lock()
-				sender.queue.remove(v4, 0)
-				sender.mu.Unlock()
+				sender.shards[0].mu.Lock()
+				removeKey(sender.shards[0].queue, v4, 0)
+				sender.shards[0].mu.Unlock()
+			},
+		},
+		{
+			description: "positive: 4 shards: sendPacket registers a packet, then handleBatch takes its reply",
+			fn:          func() { sharded.roundTrip(t, shardedEngine) },
+		},
+		{
+			description: "positive: adaptive sockets: the same, after a look at their number",
+			fn:          func() { autoEngine.followSockets(&moving.ps); moving.roundTrip(t, autoEngine) },
+		},
+		{
+			description: "positive: the governor's sample and decision",
+			fn: func() {
+				sinkOK = autoEngine.policy.next(autoEngine.samplePressure(governorTick)) == 1
+			},
+		},
+		{
+			description: "positive: the governor's look at the receive buffers",
+			fn: func() {
+				sinkOK = autoEngine.policy.looked(gauges.look(1), 1) == 1
 			},
 		},
 		{
 			description: "boundary: sleepTimer wait of 0",
-			fn:          func() { sinkOK = pace.sleep(context.Background(), 0) },
+			fn:          func() { sinkOK = pace.sleepOrWake(context.Background(), 0, nil) == sleepDone },
 		},
 		{
 			description: "positive: sleepTimer reused for another wait",
-			fn:          func() { sinkOK = pace.sleep(context.Background(), time.Nanosecond) },
+			fn:          func() { sinkOK = pace.sleepOrWake(context.Background(), time.Nanosecond, nil) == sleepDone },
 		},
 		{
 			description: "boundary: read-deadline multiplier at each threshold",
@@ -322,15 +357,15 @@ func TestTrackerSteadyStateAllocs(t *testing.T) {
 			addrs := makeBenchAddrs(65)
 			// A resident population, so the measured entry lands mid-structure.
 			for i, a := range addrs[:64] {
-				q.push(&pending{addr: a, seq: 1, expiry: base.Add(time.Duration(i) * time.Millisecond)})
+				pushOver(q, &pending{addr: a, seq: 1, expiry: base.Add(time.Duration(i) * time.Millisecond)})
 			}
 			p := &pending{addr: addrs[0], seq: 2, expiry: base.Add(31500 * time.Microsecond)}
 			if tc.only {
 				p.addr = addrs[64]
 			}
 			got := testing.AllocsPerRun(200, func() {
-				q.push(p)
-				q.remove(p.addr, p.seq)
+				pushOver(q, p)
+				removeKey(q, p.addr, p.seq)
 			})
 			if got != tc.expected {
 				t.Errorf("%.1f allocations per push+remove, want %.1f", got, tc.expected)
@@ -560,13 +595,13 @@ func FuzzExpiryTrackers(f *testing.F) {
 				exp := base.Add(time.Duration(int8(x)>>3) * units[int(x&7)%len(units)])
 				model[key] = exp
 				for _, q := range trackers {
-					q.push(&pending{addr: addr, seq: seq, send: base, expiry: exp})
+					pushOver(q, &pending{addr: addr, seq: seq, send: base, expiry: exp})
 				}
 			case 2: // remove
 				want, wok := model[key]
 				delete(model, key)
 				for i, q := range trackers {
-					p, ok := q.remove(addr, seq)
+					p, ok := removeKey(q, addr, seq)
 					if ok != wok || (ok && (!p.expiry.Equal(want) || p.addr != addr || p.seq != seq)) {
 						t.Fatalf("step %d: %v remove(%v, %d) = %+v, %t; want expiry %v, %t",
 							step/4, trackerBackends[i], addr, seq, p, ok, want, wok)

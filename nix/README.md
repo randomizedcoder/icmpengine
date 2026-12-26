@@ -26,6 +26,7 @@ nixos-unstable is behind it. The flake exports `x86_64-linux` and
 | Read the compiler's bounds-check, escape and inlining reports | `nix build .#checks.x86_64-linux.perf-guards && less result/escape.txt` |
 | Get a coverage report | `nix build .#coverage && xdg-open result/coverage.html` |
 | Get one report from every tool | `nix build .#quality-report && cat result/quality-report.md` |
+| Run a load test on the lab hosts | `nix run .#load -- experiment NAME` ([runbook](../bench/load/README.md)) |
 | Scan against the live vuln DB | `nix run .#govulncheck-fresh` |
 | Format `*.nix` and `*.go` | `nix fmt` |
 
@@ -57,6 +58,8 @@ nixos-unstable is behind it. The flake exports `x86_64-linux` and
 | `test-fuzz` | every `Fuzz*` target for 10s |
 | `test-bench-smoke` | every benchmark runs once through `bench-stat`, and `bench-stat`'s argument table |
 | `test-pgo-args` | the argument table of `pgo-profile` and `pgo-compare`, through `--dry-run` |
+| `load-test` | `bench/load` and `bench/blackbox`: `go vet`, their tests under the race detector, shellcheck of the harness |
+| `load-args` | the argument table of `nix run .#load` |
 | `vm-*` | the microVM tests below |
 
 Tier 2 lint (`nix build .#golangci-lint-comprehensive`, and `-cmd` for the CLI
@@ -184,7 +187,7 @@ Requirements and behaviour:
 | Go, ahead of nixpkgs | set `goStable` in [settings.nix](settings.nix) to the new release and its source hash (`curl -s 'https://go.dev/dl/?mode=json'`, then `nix hash convert --hash-algo sha256 --to sri <sha256>`). Go is then built from source, a few minutes once. When nixpkgs ships that release or newer, the flake uses nixpkgs' Go again |
 | Vulnerability database | `nix flake update vulndb` |
 | Everything at once | `nix flake update` |
-| Go dependencies | after changing a `go.mod`, set `vendorHash` (library) or `cmdVendorHash` (CLI) in [settings.nix](settings.nix) to `""`, run `nix build`, and paste the hash from the error |
+| Go dependencies | after changing a `go.mod`, set `vendorHash` (library), `cmdVendorHash` (CLI) or `loadVendorHash` (`bench/load`) in [settings.nix](settings.nix) to `""`, run `nix build`, and paste the hash from the error |
 | The Go floor | change the `go` line in both `go.mod` files; `go-floor` reads it from there |
 
 When `govulncheck` fails after an update, the fix is usually a newer Go
@@ -206,6 +209,7 @@ them in one scope and `callPackage` supplies them from that scope or nixpkgs.
 | [formatter.nix](formatter.nix) | treefmt for `nix fmt` and `checks.fmt` |
 | [checks/](checks) | static checks. [tools.nix](checks/tools.nix) holds each tool's command once, for the checks and the quality report alike |
 | [tests/](tests) | unit, race, fuzz, bench, bench-stat, pgo, coverage, test binaries |
+| [load/](load) | the app and the checks of the load harness, `bench/load` |
 | [microvms/](microvms) | guests, topology and the VM runner |
 | [quality-report/](quality-report) | the aggregated report |
 | [devshell.nix](devshell.nix) | the dev shell |

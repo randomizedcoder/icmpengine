@@ -41,16 +41,17 @@ func newBTreeExpiry() *btreeExpiry {
 	}
 }
 
-func (t *btreeExpiry) push(p *pending) {
-	if m, ok := t.index[p.addr]; ok {
-		if old, ok := m[p.seq]; ok {
-			t.tree.Delete(old)
-		}
-	} else {
-		t.index[p.addr] = make(map[sequence]*pending)
+func (t *btreeExpiry) tryPush(p *pending) bool {
+	m, ok := t.index[p.addr]
+	if !ok {
+		m = make(map[sequence]*pending)
+		t.index[p.addr] = m
+	} else if _, taken := m[p.seq]; taken {
+		return false
 	}
-	t.index[p.addr][p.seq] = p
+	m[p.seq] = p
 	t.tree.ReplaceOrInsert(p)
+	return true
 }
 
 func (t *btreeExpiry) peek() (*pending, bool) {
@@ -65,18 +66,14 @@ func (t *btreeExpiry) get(addr netip.Addr, seq sequence) (*pending, bool) {
 	return p, true
 }
 
-func (t *btreeExpiry) remove(addr netip.Addr, seq sequence) (*pending, bool) {
-	m, ok := t.index[addr]
-	if !ok {
-		return nil, false
-	}
-	p, ok := m[seq]
-	if !ok {
-		return nil, false
+func (t *btreeExpiry) removeEntry(p *pending) bool {
+	m := t.index[p.addr]
+	if m[p.seq] != p {
+		return false
 	}
 	t.tree.Delete(p)
-	delete(m, seq)
-	return p, true
+	delete(m, p.seq)
+	return true
 }
 
 func (t *btreeExpiry) deleteAddr(addr netip.Addr) {

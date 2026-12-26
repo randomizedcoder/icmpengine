@@ -105,11 +105,11 @@ func TestHandleReplyRejects(t *testing.T) {
 			for _, bk := range []Backend{BackendHeap, BackendBTree, BackendDaryHeap, BackendRadix, BackendPairing, BackendTimingWheel} {
 				e, arm := replyEngine(t, addr, 7, 56, false, WithExpiryBackend(bk))
 				arm()
-				p, _ := e.queue.get(addr, 7)
+				p, _ := e.shards[0].queue.get(addr, 7)
 				for _, b := range tc.replies {
-					e.handleReply(b, 64, peer, now, proto4, 0)
+					e.handleReply(e.shards[0], b, 64, peer, now, proto4, 0)
 				}
-				got := result{delivered: len(p.sink.success), rejected: e.RejectedReplies(), left: e.queue.len()}
+				got := result{delivered: len(p.sink.results), rejected: e.RejectedReplies(), left: e.shards[0].queue.len()}
 				if got != tc.expected {
 					t.Errorf("%s: %+v, want %+v", bk, got, tc.expected)
 				}
@@ -130,7 +130,7 @@ func TestHandleICMPErrorNonce(t *testing.T) {
 		failed   int
 		rejected uint64
 		left     int
-		hint     bool
+		err      bool // kept in the entry
 	}
 	tests := []struct {
 		description string
@@ -140,28 +140,28 @@ func TestHandleICMPErrorNonce(t *testing.T) {
 		nonce       uint64
 		expected    result
 	}{
-		{"positive: the quoted nonce is right", v4, 56, true, replyNonce, result{1, 0, 0, false}},
-		{"positive: ipv6, the quoted nonce is right", v6, 56, true, replyNonce, result{1, 0, 0, false}},
+		{"positive: the quoted nonce is right", v4, 56, true, replyNonce, result{1, 0, 0, true}},
+		{"positive: ipv6, the quoted nonce is right", v6, 56, true, replyNonce, result{1, 0, 0, true}},
 		{"negative: the quoted nonce is wrong", v4, 56, true, replyNonce ^ 1, result{0, 1, 1, false}},
 		{"negative: the quoted nonce is zero", v4, 56, true, 0, result{0, 1, 1, false}},
 		{"negative: ipv6, the quoted nonce is wrong", v6, 56, true, replyNonce ^ 1, result{0, 1, 1, false}},
 		{"boundary: ipv4, only the header is quoted: kept as a hint", v4, 56, false, 0, result{0, 0, 1, true}},
 		{"negative: ipv6, only the header is quoted", v6, 56, false, 0, result{0, 1, 1, false}},
 		{"boundary: 8-byte payload, only the header is quoted", v4, 8, false, 0, result{0, 0, 1, true}},
-		{"corner: the request had no nonce, whatever is quoted", v4, 0, true, 12345, result{1, 0, 0, false}},
-		{"corner: the request had no nonce, header quoted", v4, 7, false, 0, result{1, 0, 0, false}},
-		{"corner: ipv6, the request had no nonce, header quoted", v6, 7, false, 0, result{1, 0, 0, false}},
+		{"corner: the request had no nonce, whatever is quoted", v4, 0, true, 12345, result{1, 0, 0, true}},
+		{"corner: the request had no nonce, header quoted", v4, 7, false, 0, result{1, 0, 0, true}},
+		{"corner: ipv6, the request had no nonce, header quoted", v6, 7, false, 0, result{1, 0, 0, true}},
 	}
 	for _, tc := range tests {
 		t.Run(tc.description, func(t *testing.T) {
 			e, arm := replyEngine(t, tc.addr, 7, tc.payload, false)
 			arm()
-			p, _ := e.queue.get(tc.addr, 7)
-			e.handleICMPError(icmpErrorEvent{
+			p, _ := e.shards[0].queue.get(tc.addr, 7)
+			e.handleICMPError(e.shards[0], icmpErrorEvent{
 				dst: tc.addr, seq: 7, hasSeq: true, nonce: tc.nonce, hasNonce: tc.quoted,
 				err: ICMPError{Kind: Unreachable},
 			})
-			got := result{failed: len(p.sink.failed), rejected: e.RejectedReplies(), left: e.queue.len(), hint: p.hint != nil}
+			got := result{failed: len(p.sink.results), rejected: e.RejectedReplies(), left: e.shards[0].queue.len(), err: p.icmpErr != nil && p.icmpErr.Kind == Unreachable}
 			if got != tc.expected {
 				t.Errorf("%+v, want %+v", got, tc.expected)
 			}
@@ -189,12 +189,12 @@ func TestPingUnverifiedICMPError(t *testing.T) {
 		nonce uint64
 	}
 	icmpErr := func(e *Engine, p packet, quoted bool, kind ICMPErrorKind) {
-		e.handleICMPError(icmpErrorEvent{dst: p.addr, seq: p.seq, hasSeq: true, nonce: p.nonce, hasNonce: quoted, err: ICMPError{Kind: kind}})
+		e.handleICMPError(e.shards[0], icmpErrorEvent{dst: p.addr, seq: p.seq, hasSeq: true, nonce: p.nonce, hasNonce: quoted, err: ICMPError{Kind: kind}})
 	}
 	reply := func(e *Engine, p packet) {
 		b := matchingReply(proto4, p.seq, 56)
 		binary.BigEndian.PutUint64(b[echoHeaderLen:], p.nonce)
-		e.handleReply(b, -1, &net.UDPAddr{IP: net.IP(p.addr.AsSlice())}, time.Now(), proto4, 0)
+		e.handleReply(e.shards[0], b, -1, &net.UDPAddr{IP: net.IP(p.addr.AsSlice())}, time.Now(), proto4, 0)
 	}
 	tests := []struct {
 		description string
@@ -272,9 +272,9 @@ func TestPingUnverifiedICMPError(t *testing.T) {
 				}()
 				time.Sleep(at)
 				synctest.Wait() // the Ping waits for its packet
-				e.mu.Lock()
-				p, ok := e.queue.get(target, seq)
-				e.mu.Unlock()
+				e.shards[0].mu.Lock()
+				p, ok := e.shards[0].queue.get(target, seq)
+				e.shards[0].mu.Unlock()
 				if !ok || !p.hasNonce {
 					t.Fatalf("no outstanding packet with a nonce (found: %t)", ok)
 				}
@@ -379,16 +379,16 @@ func TestPingIgnoresForgedReply(t *testing.T) {
 					done <- r
 				}()
 				synctest.Wait() // the Ping waits for its packet
-				e.mu.Lock()
-				p, ok := e.queue.get(target, seq)
-				e.mu.Unlock()
+				e.shards[0].mu.Lock()
+				p, ok := e.shards[0].queue.get(target, seq)
+				e.shards[0].mu.Unlock()
 				if !ok || !p.hasNonce {
 					t.Fatalf("pending = %v with nonce %v, want a ping with a nonce by default", ok, ok && p.hasNonce)
 				}
 				good := matchingReply(proto4, seq, DefaultPayloadSize)
 				binary.BigEndian.PutUint64(good[echoHeaderLen:], p.nonce)
 				for _, b := range tc.inject(good) {
-					e.handleReply(b, -1, peer, time.Now(), proto4, 0)
+					e.handleReply(e.shards[0], b, -1, peer, time.Now(), proto4, 0)
 				}
 				r := <-done
 				if got := (result{r.Successes, r.Failures, e.RejectedReplies()}); got != tc.expected {
@@ -411,7 +411,7 @@ func TestUnpredictableStart(t *testing.T) {
 		// 16 engines share a 16-bit start with probability about 1/550; all
 		// but a few being equal means the start is not random.
 		{"positive: first sequence numbers differ", func(e *Engine) uint64 { return uint64(sequence(e.seqNext.Load())) }, engines - 2}, //nolint:gosec // wrap is intended
-		{"positive: first nonces differ", func(e *Engine) uint64 { return e.nonces.Uint64() }, engines},
+		{"positive: first nonces differ", func(e *Engine) uint64 { return e.shards[0].nonces.Uint64() }, engines},
 	}
 	for _, tc := range tests {
 		t.Run(tc.description, func(t *testing.T) {
@@ -449,24 +449,29 @@ func TestSendPacketNonce(t *testing.T) {
 		t.Run(tc.description, func(t *testing.T) {
 			e := sendEngine(t)
 			ps := pingSend{
-				addr: addr, proto: proto4, timeout: time.Hour, pending: make([]pending, 2),
+				addr: addr, shard: e.shardFor(addr), proto: proto4, timeout: time.Hour,
 				pkt:  newEchoPacket(1, proto4, tc.payload),
 				wire: uint16(echoHeaderLen + tc.payload), //nolint:gosec // <= 65508
 			}
-			for i := range ps.pending {
+			p := &ps.pending
+			var nonces [2]uint64
+			for i := range nonces {
 				if st, _, err := e.sendPacket(&ps, i, true); st != sendOK || err != nil {
 					t.Fatalf("sendPacket = %v, %v", st, err)
 				}
+				if p.hasNonce != tc.expected {
+					t.Errorf("packet %d: hasNonce = %t, want %t", i, p.hasNonce, tc.expected)
+				}
+				if int(p.wire) != echoHeaderLen+tc.payload {
+					t.Errorf("packet %d: wire = %d, want %d", i, p.wire, echoHeaderLen+tc.payload)
+				}
+				nonces[i] = p.nonce
+				e.shards[0].mu.Lock()
+				e.shards[0].queue.removeEntry(p)
+				e.shards[0].mu.Unlock()
 			}
-			a, b := &ps.pending[0], &ps.pending[1]
-			if a.hasNonce != tc.expected || b.hasNonce != tc.expected {
-				t.Errorf("hasNonce = %t, %t; want %t", a.hasNonce, b.hasNonce, tc.expected)
-			}
-			if tc.expected && a.nonce == b.nonce {
-				t.Errorf("both packets have nonce %#x", a.nonce)
-			}
-			if int(a.wire) != echoHeaderLen+tc.payload {
-				t.Errorf("wire = %d, want %d", a.wire, echoHeaderLen+tc.payload)
+			if tc.expected && nonces[0] == nonces[1] {
+				t.Errorf("both packets have nonce %#x", nonces[0])
 			}
 		})
 	}

@@ -58,29 +58,37 @@ type Result struct {
 
 // pingSink is where one Ping takes the results of its packets. Each pending
 // entry points at the sink of the Ping that sent it, so that several Pings to
-// one address can be in flight at once. Both channels are buffered to the
-// Ping's packet count and a packet resolves at most once, so a send to them
-// never blocks.
-type pingSink struct {
-	success chan pingSuccess
-	failed  chan pingFailed
-}
+// one address can be in flight at once.
+type pingSink struct{ results chan pingResult }
 
-// pingSuccess is passed from a receiver (or the fake-success expirer) to a Ping.
-type pingSuccess struct {
+// pingSinkSize is how many results can be in a sink unread. A send to it never
+// blocks: a Ping sends a packet only after it took the result of the one
+// before, and a packet resolves at most once, so there is one of those, and
+// one resultCanceled each from the caller's context and the engine's.
+const pingSinkSize = 3
+
+func newPingSink() pingSink { return pingSink{results: make(chan pingResult, pingSinkSize)} }
+
+// cancel tells the Ping that a context was canceled.
+func (s *pingSink) cancel() { s.results <- pingResult{outcome: resultCanceled} }
+
+// pingOutcome is what a pingResult says.
+type pingOutcome uint8
+
+const (
+	resultSuccess  pingOutcome = iota // answered in time
+	resultFailed                      // timed out, or an ICMP error; see pending.icmpErr
+	resultCanceled                    // no packet's: the caller or the engine gave up
+)
+
+// pingResult is passed to a Ping when a packet resolves, by a receiver, the
+// expirer or a fake success, and when the Ping is canceled. It has no pointers,
+// so that the channel is one allocation and a send needs no write barrier.
+type pingResult struct {
 	Pkt      int // index of the packet within the Ping
-	Send     time.Time
-	Received time.Time
 	RTT      time.Duration
 	HopLimit int // -1 if unknown
-}
-
-// pingFailed is passed to a Ping when a packet fails: from the expirer on
-// timeout (Err nil), or from the receiver on an ICMP error (Err set).
-type pingFailed struct {
-	Pkt  int // index of the packet within the Ping
-	Send time.Time
-	Err  *ICMPError
+	outcome  pingOutcome
 }
 
 // pingConfig holds the per-call options assembled from PingOption values.
@@ -129,7 +137,7 @@ type Target struct {
 // until ctx (or the engine) is canceled. On cancellation it returns the partial
 // Result gathered so far alongside a non-nil error.
 func (e *Engine) Ping(ctx context.Context, addr netip.Addr, count int, interval time.Duration, opts ...PingOption) (Result, error) {
-	if !e.isStarted() {
+	if !e.started.Load() {
 		return Result{}, ErrNotStarted
 	}
 	if count < 0 || count > maxSequence {
@@ -155,34 +163,28 @@ func (e *Engine) Ping(ctx context.Context, addr netip.Addr, count int, interval 
 		timeout = pc.timeout
 	}
 
-	// Cancel this ping when either the caller's ctx or the engine shuts down.
-	pctx, cancel := context.WithCancel(ctx)
-	defer cancel()
-	// Also cancel this ping when the engine itself shuts down. AfterFunc does
-	// not create a context, so contextcheck's warning does not apply here.
-	defer context.AfterFunc(e.ctx, cancel)() //nolint:contextcheck
-
 	// Everything the packets share is built once, so that sending one
 	// allocates nothing: the destination, the wire bytes (patched per sequence)
-	// and the expiry-queue entries.
+	// and the expiry-queue entry, which the packets use in turn.
 	ps := pingSend{
 		addr:    addr,
 		proto:   proto,
 		timeout: timeout,
-		pending: make([]pending, count),
 		wire:    uint16(echoHeaderLen + pc.payloadSize), //nolint:gosec // payloadSize <= maxPayloadSize
-		sink: pingSink{
-			// Buffered to count so receiver/expirer never block sending results.
-			success: make(chan pingSuccess, count),
-			failed:  make(chan pingFailed, count),
-		},
+		sink:    newPingSink(),
 	}
-	socket, err := e.registerPing(addr, proto)
-	if err != nil {
+	if err := e.registerPing(&ps); err != nil {
 		return Result{}, err
 	}
 	defer e.finishPing(&ps)
-	ps.socket = socket
+	// A cancellation arrives like a result, so that the loop below waits on one
+	// channel. A context that cannot be canceled needs no watching.
+	if ctx.Done() != nil {
+		defer context.AfterFunc(ctx, ps.sink.cancel)()
+	}
+	// AfterFunc does not create a context, so contextcheck's warning does not
+	// apply here.
+	defer context.AfterFunc(e.ctx, ps.sink.cancel)() //nolint:contextcheck
 	ps.base = e.reserveSeqBlock(count)
 	if !e.fakeSuccess {
 		ps.dst = &net.UDPAddr{IP: net.IP(addr.AsSlice())}
@@ -196,7 +198,13 @@ func (e *Engine) Ping(ctx context.Context, addr netip.Addr, count int, interval 
 	canceled := false
 
 	for i := range count {
+		if ctx.Err() != nil || e.ctx.Err() != nil {
+			canceled = true
+			break
+		}
+		e.followSockets(&ps)
 		loopStart := time.Now()
+		ps.loopStart = loopStart
 		drop := pc.dropProb > 0 && fakeDrop(pc.dropProb)
 
 		status, sendErr, serr := e.sendPacket(&ps, i, drop)
@@ -212,12 +220,12 @@ func (e *Engine) Ping(ctx context.Context, addr netip.Addr, count int, interval 
 			recordFailure(&result, sendErr, i)
 		case sendOK:
 			// Wait for this packet to resolve (reply, timeout, or cancellation).
-			select {
-			case ok := <-ps.sink.success:
-				recordSuccess(&result, &st, ok.RTT, ok.HopLimit, ok.Pkt != i)
-			case pf := <-ps.sink.failed:
-				recordFailure(&result, pf.Err, pf.Pkt)
-			case <-pctx.Done():
+			switch r := <-ps.sink.results; r.outcome {
+			case resultSuccess:
+				recordSuccess(&result, &st, r.RTT, r.HopLimit, r.Pkt != i)
+			case resultFailed:
+				recordFailure(&result, ps.pending.icmpErr, r.Pkt)
+			case resultCanceled:
 				canceled = true
 			}
 		}
@@ -225,9 +233,13 @@ func (e *Engine) Ping(ctx context.Context, addr netip.Addr, count int, interval 
 			break
 		}
 
-		if i+1 < count && !pace.sleep(pctx, interval-time.Since(loopStart)) {
-			canceled = true
-			break
+		if wait := interval - time.Since(loopStart); i+1 < count && wait > 0 {
+			select {
+			case <-pace.start(wait):
+			case <-ps.sink.results:
+				// Packet i has resolved, so this is a cancellation: the next
+				// round finds it.
+			}
 		}
 	}
 
@@ -241,49 +253,54 @@ func (e *Engine) Ping(ctx context.Context, addr netip.Addr, count int, interval 
 	return result, nil
 }
 
-// registerPing checks that addr can be pinged and counts the Ping as active.
-// A Ping that registered must end with finishPing.
-func (e *Engine) registerPing(addr netip.Addr, proto protocol) (*icmp.PacketConn, error) {
-	e.mu.Lock()
-	defer e.mu.Unlock()
+// registerPing checks that ps.addr can be pinged, finds its shard and socket,
+// and counts the Ping as active. A Ping that registered must end with
+// finishPing.
+//
+// The shard's lock makes the check of the context and the count one step for
+// Close, which takes every shard's lock after canceling the context and before
+// it waits for the Pings. While the context is live here, Close has therefore
+// not cleared the sockets.
+func (e *Engine) registerPing(ps *pingSend) error {
+	ps.sockets = e.Sockets()
+	i := socketIndex(ps.addr, ps.sockets)
+	s := e.shards[i]
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	if e.ctx.Err() != nil {
-		return nil, ErrNotStarted
+		return ErrNotStarted
 	}
-	if !e.available[proto] {
-		return nil, fmt.Errorf("%w: %s", ErrFamilyUnavailable, addr)
+	if !e.available[ps.proto] {
+		return fmt.Errorf("%w: %s", ErrFamilyUnavailable, ps.addr)
 	}
-	e.active[addr]++
+	s.active[ps.addr]++
 	e.pingersWG.Add(1)
-	return e.sockets[proto], nil
+	ps.shard = s
+	if socks := e.sockets[ps.proto]; len(socks) > 0 {
+		ps.socket = socks[i]
+	}
+	return nil
 }
 
-// finishPing removes what is left of a Ping from the tracker: the packets it
-// sent that are still outstanding, and the address itself if no other Ping to
-// it is in flight.
+// finishPing ends what registerPing began.
 func (e *Engine) finishPing(ps *pingSend) {
-	e.mu.Lock()
-	for i := range ps.pending[:ps.sent] {
-		e.removeOwned(&ps.pending[i])
-	}
-	if e.active[ps.addr]--; e.active[ps.addr] <= 0 {
-		delete(e.active, ps.addr)
-		e.queue.deleteAddr(ps.addr)
-	}
-	e.mu.Unlock()
+	e.leaveShard(ps)
 	e.pingersWG.Done()
 }
 
-// removeOwned removes p from the tracker if p itself is the entry there for
-// its (addr, seq), and reports whether it did. Sequence numbers wrap, so the
-// entry found by key can belong to another Ping to the same address; a caller
-// that holds a *pending from earlier must not remove that one. Callers hold
-// e.mu.
-func (e *Engine) removeOwned(p *pending) bool {
-	if q, ok := e.queue.get(p.addr, p.seq); !ok || q != p {
-		return false
+// leaveShard removes what is left of a Ping from its shard: its packet, if one
+// is still outstanding, and the address itself if no other Ping to it is in
+// flight there.
+func (e *Engine) leaveShard(ps *pingSend) {
+	s := ps.shard
+	s.mu.Lock()
+	ps.countWait(s.waits.cur)        // that is recent enough, and saves a look at the clock
+	s.queue.removeEntry(&ps.pending) // does nothing if it is not in there
+	if s.active[ps.addr]--; s.active[ps.addr] <= 0 {
+		delete(s.active, ps.addr)
+		s.queue.deleteAddr(ps.addr)
 	}
-	e.queue.remove(p.addr, p.seq)
-	return true
+	s.mu.Unlock()
 }
 
 // reserveSeqBlock reserves count consecutive ICMP sequence numbers (wrapping at
@@ -301,19 +318,18 @@ func (e *Engine) reserveSeqBlock(count int) sequence {
 // next number is almost always free.
 const seqRetries = 8
 
-// freeSeq returns seq, or another sequence number if another Ping has a packet
-// with seq outstanding for addr: the tracker holds one entry per (addr, seq),
-// and a second one would replace the first. It reports false if every try was
-// taken. Callers hold e.mu.
-func (e *Engine) freeSeq(addr netip.Addr, seq sequence) (sequence, bool) {
+// pushFree pushes p to s, its shard. If another Ping has a packet with p's sequence number
+// outstanding for the address, p gets another one: the tracker holds one entry
+// per (addr, seq). It reports false, with p not pushed, if every try was
+// taken. Callers hold s.mu.
+func (e *Engine) pushFree(s *trackerShard, p *pending) bool {
 	for range seqRetries {
-		if _, taken := e.queue.get(addr, seq); !taken {
-			return seq, true
+		if s.queue.tryPush(p) {
+			return true
 		}
-		seq = e.reserveSeqBlock(1)
+		p.seq = e.reserveSeqBlock(1)
 	}
-	_, taken := e.queue.get(addr, seq)
-	return seq, !taken
+	return s.queue.tryPush(p)
 }
 
 // sendStatus is the outcome of sendPacket.
@@ -325,8 +341,13 @@ const (
 	sendFailed                    // the kernel rejected this one packet
 )
 
-// writePacket is an indirection over writeTo so tests can inject send errors.
-var writePacket = writeTo
+// writePacket and sendErrQueue, which gives the error queue of a socket after a
+// failed send, are indirections so tests can inject send errors and what they
+// leave behind.
+var (
+	writePacket  = writeTo
+	sendErrQueue = func(p protocol, c *icmp.PacketConn) socketReader { return icmpSocket{p: p, c: c} }
+)
 
 // staleSendRetries is how many times a rejected echo request is written again
 // before it counts as rejected. When an ICMP error arrives, the kernel also
@@ -376,16 +397,40 @@ func isPacketSendErr(err error) bool {
 // that Ping's goroutine.
 type pingSend struct {
 	addr    netip.Addr
-	socket  *icmp.PacketConn
-	dst     *net.UDPAddr  // nil in fake-success mode
-	pkt     echoPacket    // unset in fake-success mode
-	pending []pending     // one expiry-queue entry per packet, indexed like the packets
-	sink    pingSink      // where this Ping's results arrive
-	timeout time.Duration // per packet
-	sent    int           // packets registered so far: pending[:sent] are in use
-	wire    uint16        // length of each echo request: header and payload
-	base    sequence      // wire sequence of packet 0, unless that one was taken
+	shard   *trackerShard    // of addr
+	socket  *icmp.PacketConn // of addr; nil in fake-success mode, which sends nothing
+	dst     *net.UDPAddr     // nil in fake-success mode
+	pkt     echoPacket       // unset in fake-success mode
+	sink    pingSink         // where this Ping's results arrive
+	timeout time.Duration    // per packet
+	wire    uint16           // length of each echo request: header and payload
+	base    sequence         // wire sequence of packet 0, unless that one was taken
 	proto   protocol
+	sockets int // the number of sockets that shard and socket were chosen for
+
+	// loopStart is when the present packet's turn began, and sendWait how long
+	// packets waited from there to the end of their write, as far as the shard
+	// has not been told; see countWait.
+	loopStart time.Time
+	sendWait  time.Duration
+
+	// pending is the expiry-queue entry of the packet that was sent last. One is
+	// enough: a Ping sends a packet only after the one before has resolved. So
+	// whoever finds the entry through the tracker may use it until it sends the
+	// packet's result, but a pointer to it kept from an earlier look says nothing:
+	// the entry may be another packet's by now, even in another shard.
+	pending pending
+}
+
+// countWait tells the Ping's shard how long the Ping's packets have waited to be
+// sent since the last time. It waits for a moment when the shard's lock is held
+// anyway, the turn of the Ping's next packet. So a wait counts in slot, that of the
+// time of that turn. Pings whose packets come in a bunch have their next turns in
+// one too, so that tells bunches from a queue as well as the time of the wait
+// itself.
+func (ps *pingSend) countWait(slot *waitSlot) {
+	slot.send += ps.sendWait
+	ps.sendWait = 0
 }
 
 // sendPacket registers echo request i (wire sequence base+i) in the expiry
@@ -395,7 +440,7 @@ type pingSend struct {
 // describing it) if the kernel rejected the packet for a per-packet reason;
 // other write errors are returned.
 func (e *Engine) sendPacket(ps *pingSend, i int, drop bool) (sendStatus, *ICMPError, error) {
-	addr, timeout := ps.addr, ps.timeout
+	s, addr, timeout := ps.shard, ps.addr, ps.timeout
 	seq := ps.base + sequence(i) //nolint:gosec // i < count <= maxSequence; wrap is intended
 
 	// Test-only simulation: when a responder is installed, the fake-success path
@@ -410,44 +455,53 @@ func (e *Engine) sendPacket(ps *pingSend, i int, drop bool) (sendStatus, *ICMPEr
 		simRTT = rtt
 	}
 
-	e.mu.Lock()
+	s.mu.Lock()
 	if e.ctx.Err() != nil {
-		e.mu.Unlock()
+		s.mu.Unlock()
 		return sendStopped, nil, nil
 	}
-	seq, free := e.freeSeq(addr, seq)
-	if !free {
-		e.mu.Unlock()
-		return sendFailed, &ICMPError{Kind: LocalError, Errno: syscall.EADDRINUSE}, nil
-	}
 	send := time.Now()
-	// Each packet has its own entry, and a sequence is sent once, so the entry
-	// is not in the queue (or in the expirer's hands) from an earlier packet.
-	p := &ps.pending[i]
+	ps.countWait(s.waits.at(send))
+	s.packets++
+	// The packet before has resolved, so nobody else has the entry.
+	p := &ps.pending
 	*p = pending{addr: addr, seq: seq, send: send, expiry: send.Add(timeout), fakeDrop: drop, sink: &ps.sink, pkt: i, wire: ps.wire}
 	// Also when faking, where no packet carries it: the tests reply with it.
 	if int(ps.wire) >= echoHeaderLen+nonceLen {
-		p.nonce, p.hasNonce = e.nonces.Uint64(), true
+		p.nonce, p.hasNonce = s.nonces.Uint64(), true
 	}
-	ps.sent = i + 1
-	e.queue.push(p)
-	e.ensureExpirer()
-	e.mu.Unlock()
+	if !e.pushFree(s, p) {
+		s.mu.Unlock()
+		return sendFailed, &ICMPError{Kind: LocalError, Errno: syscall.EADDRINUSE}, nil
+	}
+	e.ensureExpirer(s, p.expiry)
+	s.mu.Unlock()
 
 	if simulateSuccess {
-		e.scheduleFakeSuccess(p, simRTT)
+		e.scheduleFakeSuccess(s, p, simRTT)
 	}
 
 	if !e.fakeSuccess && !drop {
-		sawPacketErr, werr := writeWithRetry(ps.socket, ps.pkt.wire(seq, p.nonce), ps.dst)
+		sawPacketErr, werr := writeWithRetry(ps.socket, ps.pkt.wire(p.seq, p.nonce), ps.dst)
+		written := time.Now()
+		waited := written.Sub(ps.loopStart)
+		ps.sendWait += waited
+		if waited > slowSend {
+			e.slow.tell()
+		}
+		if werr == nil {
+			// The RTT counts from here: the time since send is spent
+			// waiting to write (the socket, the scheduler), not on the wire.
+			p.wrote.Store(written.UnixNano())
+		}
 		if werr == nil && sawPacketErr && ps.socket != nil {
 			// The error was another probe's: deliver what it left queued.
-			e.drainErrQueue(icmpSocket{p: ps.proto, c: ps.socket})
+			e.drainErrQueue(s, sendErrQueue(ps.proto, ps.socket))
 		}
 		if werr != nil {
-			e.mu.Lock()
-			owned := e.removeOwned(p)
-			e.mu.Unlock()
+			s.mu.Lock()
+			owned := s.queue.removeEntry(p)
+			s.mu.Unlock()
 			if !owned {
 				// Already resolved (an ICMP error about it, or its timeout):
 				// the Ping takes that result.
@@ -455,9 +509,9 @@ func (e *Engine) sendPacket(ps *pingSend, i int, drop bool) (sendStatus, *ICMPEr
 			}
 			if isPacketSendErr(werr) {
 				if e.debugOn() {
-					e.logger.Debug("echo request rejected by kernel", "addr", addr, "seq", seq, "err", werr)
+					e.logger.Debug("echo request rejected by kernel", "addr", addr, "seq", p.seq, "err", werr)
 				}
-				return sendFailed, e.localSendError(ps.proto, ps.socket, addr, werr), nil
+				return sendFailed, e.localSendError(ps, werr), nil
 			}
 			return sendStopped, nil, werr
 		}
@@ -469,40 +523,45 @@ func (e *Engine) sendPacket(ps *pingSend, i int, drop bool) (sendStatus, *ICMPEr
 // error queue: for EMSGSIZE the kernel left the MTU the packet exceeded there, and any
 // ICMP errors for other probes are dispatched as usual (the failed send
 // consumed the sk_err that would have made the receiver drain them).
-func (e *Engine) localSendError(proto protocol, socket *icmp.PacketConn, addr netip.Addr, werr error) *ICMPError {
+func (e *Engine) localSendError(ps *pingSend, werr error) *ICMPError {
 	ie := &ICMPError{Kind: LocalError}
 	if errno, ok := errors.AsType[syscall.Errno](werr); ok {
 		ie.Errno = errno
 	}
-	if socket == nil {
+	if ps.socket == nil {
 		return ie
 	}
-	events, err := icmpSocket{p: proto, c: socket}.readErrQueue()
+	events, err := sendErrQueue(ps.proto, ps.socket).readErrQueue()
 	if err != nil {
 		e.logger.Debug("reading icmp error queue after a rejected send", "err", err)
 	}
 	for _, ev := range events {
-		if !ev.hasSeq && ev.err.Kind == LocalError && ev.dst == addr && ev.err.MTU > 0 {
+		if !ev.hasSeq && ev.err.Kind == LocalError && ev.dst == ps.addr && ev.err.MTU > 0 {
 			ie.MTU = ev.err.MTU
 			continue
 		}
-		e.handleICMPError(ev)
+		e.handleICMPError(ps.shard, ev)
 	}
 	return ie
 }
 
 // scheduleFakeSuccess (test-only, responder path) delivers a simulated success
-// for p after rtt of fake time, removing it so the expirer will not also time
-// it out. If p has resolved by then, nothing is delivered.
-func (e *Engine) scheduleFakeSuccess(p *pending, rtt time.Duration) {
+// for p, just sent, after rtt of fake time, removing it so the expirer will not
+// also time it out. If that packet has resolved by then, nothing is delivered.
+func (e *Engine) scheduleFakeSuccess(s *trackerShard, p *pending, rtt time.Duration) {
+	addr, seq, pkt := p.addr, p.seq, p.pkt
 	time.AfterFunc(rtt, func() {
-		e.mu.Lock()
-		ok := e.removeOwned(p)
-		e.mu.Unlock()
-		if !ok {
+		s.mu.Lock()
+		// The entry may be a later packet's by now. Only one that is found in
+		// this shard is safe to look at.
+		q, ok := s.queue.get(addr, seq)
+		if !ok || q != p || p.pkt != pkt {
+			s.mu.Unlock()
 			return
 		}
-		p.sink.success <- pingSuccess{Pkt: p.pkt, Send: p.send, Received: p.send.Add(rtt), RTT: rtt, HopLimit: -1}
+		s.queue.removeEntry(p)
+		s.mu.Unlock()
+		p.sink.results <- pingResult{Pkt: pkt, RTT: rtt, HopLimit: -1}
 	})
 }
 
@@ -529,25 +588,41 @@ func finishResult(result Result, st rttStats, pc pingConfig, startTime time.Time
 // timer instead of one per wait. It belongs to one goroutine at a time. The zero value is ready to use.
 type sleepTimer struct{ t *time.Timer }
 
-// sleep waits for d (if positive) or until pctx is done, reporting false if
-// pctx was canceled first.
-func (it *sleepTimer) sleep(pctx context.Context, d time.Duration) bool {
-	if d <= 0 {
-		return true
-	}
+// sleepResult is why a sleep ended.
+type sleepResult uint8
+
+const (
+	sleepDone     sleepResult = iota // the time passed
+	sleepCanceled                    // the context was canceled first
+	sleepWoken                       // the wake channel was signaled first
+)
+
+// start sets the timer to d and returns its channel. The wait before must be
+// over: the timer fired and was received from, or it was stopped.
+func (it *sleepTimer) start(d time.Duration) <-chan time.Time {
 	if it.t == nil {
 		it.t = time.NewTimer(d)
 	} else {
-		// The timer has fired and been received from, or was stopped: either
-		// way its channel is empty (and since Go 1.23 Reset guarantees it).
-		it.t.Reset(d)
+		it.t.Reset(d) // since Go 1.23 this also empties the channel
+	}
+	return it.t.C
+}
+
+// sleepOrWake waits for d (if positive), or until ctx is done or wake is
+// signaled. A nil wake never is.
+func (it *sleepTimer) sleepOrWake(ctx context.Context, d time.Duration, wake <-chan struct{}) sleepResult {
+	if d <= 0 {
+		return sleepDone
 	}
 	select {
-	case <-it.t.C:
-		return true
-	case <-pctx.Done():
+	case <-it.start(d):
+		return sleepDone
+	case <-ctx.Done():
 		it.t.Stop()
-		return false
+		return sleepCanceled
+	case <-wake:
+		it.t.Stop()
+		return sleepWoken
 	}
 }
 

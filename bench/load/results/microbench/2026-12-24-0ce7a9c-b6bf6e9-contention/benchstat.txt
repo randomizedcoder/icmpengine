@@ -1,0 +1,46 @@
+goos: linux
+goarch: amd64
+pkg: github.com/randomizedcoder/icmpengine
+cpu: AMD Ryzen 5 PRO 2400G with Radeon Vega Graphics
+                              │   old.txt   │               new.txt               │
+                              │   sec/op    │   sec/op     vs base                │
+TrackerContention/sockets=1     565.2n ± 0%   596.1n ± 1%   +5.46% (p=0.000 n=10)
+TrackerContention/sockets=1-4   736.7n ± 2%   789.4n ± 2%   +7.15% (p=0.000 n=10)
+TrackerContention/sockets=1-8   699.9n ± 1%   763.6n ± 4%   +9.11% (p=0.000 n=10)
+TrackerContention/sockets=4     564.9n ± 1%   613.4n ± 0%   +8.57% (p=0.000 n=10)
+TrackerContention/sockets=4-4   725.2n ± 3%   179.7n ± 2%  -75.22% (p=0.000 n=10)
+TrackerContention/sockets=4-8   694.0n ± 2%   247.8n ± 1%  -64.29% (p=0.000 n=10)
+TrackerContention/sockets=8     566.5n ± 0%   613.5n ± 1%   +8.30% (p=0.000 n=10)
+TrackerContention/sockets=8-4   713.4n ± 3%   172.5n ± 1%  -75.82% (p=0.000 n=10)
+TrackerContention/sockets=8-8   692.2n ± 2%   104.9n ± 2%  -84.85% (p=0.000 n=10)
+geomean                         658.2n        362.8n       -44.88%
+
+                              │   old.txt    │               new.txt               │
+                              │     B/op     │    B/op     vs base                 │
+TrackerContention/sockets=1     0.000 ± 0%     0.000 ± 0%       ~ (p=1.000 n=10) ¹
+TrackerContention/sockets=1-4   0.000 ± 0%     0.000 ± 0%       ~ (p=1.000 n=10) ¹
+TrackerContention/sockets=1-8   0.000 ± 0%     0.000 ± 0%       ~ (p=1.000 n=10) ¹
+TrackerContention/sockets=4     0.000 ± 0%     0.000 ± 0%       ~ (p=1.000 n=10) ¹
+TrackerContention/sockets=4-4   0.000 ± 0%     0.000 ± 0%       ~ (p=1.000 n=10) ¹
+TrackerContention/sockets=4-8   0.000 ± 0%     0.000 ± 0%       ~ (p=1.000 n=10) ¹
+TrackerContention/sockets=8     0.000 ± 0%     0.000 ± 0%       ~ (p=1.000 n=10) ¹
+TrackerContention/sockets=8-4   0.000 ± 0%     0.000 ± 0%       ~ (p=1.000 n=10) ¹
+TrackerContention/sockets=8-8   0.000 ± 0%     0.000 ± 0%       ~ (p=1.000 n=10) ¹
+geomean                                    ²               +0.00%                ²
+¹ all samples are equal
+² summaries must be >0 to compute geomean
+
+                              │   old.txt    │               new.txt               │
+                              │  allocs/op   │ allocs/op   vs base                 │
+TrackerContention/sockets=1     0.000 ± 0%     0.000 ± 0%       ~ (p=1.000 n=10) ¹
+TrackerContention/sockets=1-4   0.000 ± 0%     0.000 ± 0%       ~ (p=1.000 n=10) ¹
+TrackerContention/sockets=1-8   0.000 ± 0%     0.000 ± 0%       ~ (p=1.000 n=10) ¹
+TrackerContention/sockets=4     0.000 ± 0%     0.000 ± 0%       ~ (p=1.000 n=10) ¹
+TrackerContention/sockets=4-4   0.000 ± 0%     0.000 ± 0%       ~ (p=1.000 n=10) ¹
+TrackerContention/sockets=4-8   0.000 ± 0%     0.000 ± 0%       ~ (p=1.000 n=10) ¹
+TrackerContention/sockets=8     0.000 ± 0%     0.000 ± 0%       ~ (p=1.000 n=10) ¹
+TrackerContention/sockets=8-4   0.000 ± 0%     0.000 ± 0%       ~ (p=1.000 n=10) ¹
+TrackerContention/sockets=8-8   0.000 ± 0%     0.000 ± 0%       ~ (p=1.000 n=10) ¹
+geomean                                    ²               +0.00%                ²
+¹ all samples are equal
+² summaries must be >0 to compute geomean

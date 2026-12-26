@@ -79,18 +79,19 @@ func (q *daryExpiry) removeAt(i int) {
 	}
 }
 
-func (q *daryExpiry) push(p *pending) {
-	if m, ok := q.index[p.addr]; ok {
-		if old, ok := m[p.seq]; ok {
-			q.removeAt(old.index)
-		}
-	} else {
-		q.index[p.addr] = make(map[sequence]*pending)
+func (q *daryExpiry) tryPush(p *pending) bool {
+	m, ok := q.index[p.addr]
+	if !ok {
+		m = make(map[sequence]*pending)
+		q.index[p.addr] = m
+	} else if _, taken := m[p.seq]; taken {
+		return false
 	}
-	q.index[p.addr][p.seq] = p
+	m[p.seq] = p
 	p.index = len(q.h)
 	q.h = append(q.h, p)
 	q.up(p.index)
+	return true
 }
 
 func (q *daryExpiry) peek() (*pending, bool) {
@@ -108,18 +109,14 @@ func (q *daryExpiry) get(addr netip.Addr, seq sequence) (*pending, bool) {
 	return p, true
 }
 
-func (q *daryExpiry) remove(addr netip.Addr, seq sequence) (*pending, bool) {
-	m, ok := q.index[addr]
-	if !ok {
-		return nil, false
-	}
-	p, ok := m[seq]
-	if !ok {
-		return nil, false
+func (q *daryExpiry) removeEntry(p *pending) bool {
+	// The index of an entry that is not in the heap means nothing: compare.
+	if i := p.index; i < 0 || i >= len(q.h) || q.h[i] != p {
+		return false
 	}
 	q.removeAt(p.index)
-	delete(m, seq)
-	return p, true
+	delete(q.index[p.addr], p.seq)
+	return true
 }
 
 func (q *daryExpiry) deleteAddr(addr netip.Addr) {

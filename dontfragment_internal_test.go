@@ -22,17 +22,19 @@ func TestApplyDontFragmentSetsSockopt(t *testing.T) {
 		description  string
 		dontFragment bool
 		proto        protocol
+		sockets      int
 		level, opt   int
 		expected     int
 	}{
-		{"positive: on sets PROBE on the IPv4 socket", true, proto4, unix.IPPROTO_IP, unix.IP_MTU_DISCOVER, unix.IP_PMTUDISC_PROBE},
-		{"positive: on sets PROBE on the IPv6 socket", true, proto6, unix.IPPROTO_IPV6, unix.IPV6_MTU_DISCOVER, unix.IPV6_PMTUDISC_PROBE},
-		{"negative: off leaves the IPv4 socket alone", false, proto4, unix.IPPROTO_IP, unix.IP_MTU_DISCOVER, notProbe},
-		{"negative: off leaves the IPv6 socket alone", false, proto6, unix.IPPROTO_IPV6, unix.IPV6_MTU_DISCOVER, notProbe},
+		{"positive: on sets PROBE on the IPv4 socket", true, proto4, 1, unix.IPPROTO_IP, unix.IP_MTU_DISCOVER, unix.IP_PMTUDISC_PROBE},
+		{"positive: on sets PROBE on the IPv6 socket", true, proto6, 1, unix.IPPROTO_IPV6, unix.IPV6_MTU_DISCOVER, unix.IPV6_PMTUDISC_PROBE},
+		{"negative: off leaves the IPv4 socket alone", false, proto4, 1, unix.IPPROTO_IP, unix.IP_MTU_DISCOVER, notProbe},
+		{"negative: off leaves the IPv6 socket alone", false, proto6, 1, unix.IPPROTO_IPV6, unix.IPV6_MTU_DISCOVER, notProbe},
+		{"corner: on sets PROBE on both of 2 IPv4 sockets", true, proto4, 2, unix.IPPROTO_IP, unix.IP_MTU_DISCOVER, unix.IP_PMTUDISC_PROBE},
 	}
 	for _, tc := range tests {
 		t.Run(tc.description, func(t *testing.T) {
-			eng, err := New(WithLogger(nil), WithDontFragment(tc.dontFragment))
+			eng, err := New(WithLogger(nil), WithDontFragment(tc.dontFragment), WithSockets(tc.sockets))
 			if err != nil {
 				t.Fatalf("New: %v", err)
 			}
@@ -41,32 +43,35 @@ func TestApplyDontFragmentSetsSockopt(t *testing.T) {
 			}
 			defer func() { _ = eng.Close() }()
 
-			sock := eng.sockets[tc.proto]
-			if sock == nil {
+			socks := eng.sockets[tc.proto]
+			if len(socks) == 0 {
 				t.Skip("address family unavailable")
 			}
-			rc, err := socketRawConn(sock, tc.proto)
-			if err != nil {
-				t.Fatalf("socketRawConn: %v", err)
+			if len(socks) != tc.sockets {
+				t.Fatalf("%d sockets, want %d", len(socks), tc.sockets)
 			}
-			var got int
-			var gerr error
-			if cerr := rc.Control(func(fd uintptr) {
-				got, gerr = unix.GetsockoptInt(int(fd), tc.level, tc.opt)
-			}); cerr != nil {
-				t.Fatalf("control: %v", cerr)
-			}
-			if gerr != nil {
-				t.Fatalf("getsockopt: %v", gerr)
-			}
-			if tc.expected == notProbe {
-				if got == unix.IP_PMTUDISC_PROBE {
-					t.Fatalf("mtu discover = %d (PROBE), want it unset", got)
+			for i, sock := range socks {
+				rc, err := socketRawConn(sock, tc.proto)
+				if err != nil {
+					t.Fatalf("socketRawConn: %v", err)
 				}
-				return
-			}
-			if got != tc.expected {
-				t.Fatalf("mtu discover = %d, want %d (PROBE)", got, tc.expected)
+				var got int
+				var gerr error
+				if cerr := rc.Control(func(fd uintptr) {
+					got, gerr = unix.GetsockoptInt(int(fd), tc.level, tc.opt)
+				}); cerr != nil {
+					t.Fatalf("control: %v", cerr)
+				}
+				if gerr != nil {
+					t.Fatalf("getsockopt: %v", gerr)
+				}
+				if tc.expected == notProbe {
+					if got == unix.IP_PMTUDISC_PROBE {
+						t.Errorf("socket %d: mtu discover = %d (PROBE), want it unset", i, got)
+					}
+				} else if got != tc.expected {
+					t.Errorf("socket %d: mtu discover = %d, want %d (PROBE)", i, got, tc.expected)
+				}
 			}
 		})
 	}

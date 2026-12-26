@@ -7,6 +7,7 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+	"time"
 
 	"golang.org/x/net/icmp"
 )
@@ -182,6 +183,113 @@ func TestOpenSocketsFamilies(t *testing.T) {
 				if !f.avail && !errors.Is(perr, ErrFamilyUnavailable) {
 					t.Errorf("Ping %s: %v, want ErrFamilyUnavailable", f.addr, perr)
 				}
+			}
+		})
+	}
+}
+
+// TestOpenSocketsPartial checks that a family gets all of its sockets or none:
+// when one fails to open, those opened before it are closed.
+func TestOpenSocketsPartial(t *testing.T) {
+	if !realICMP("udp4", "0.0.0.0") || !realICMP("udp6", "::") {
+		t.Skip("needs non-privileged ICMP sockets of both families")
+	}
+	const sockets = 4
+	type outcome struct {
+		started    bool
+		hint       bool // Start's error carries the ping_group_range hint
+		open4      int  // sockets the engine holds
+		open6      int
+		leaked     int // sockets opened, not closed, and not held by the engine
+		available4 bool
+		available6 bool
+	}
+	tests := []struct {
+		description string
+		opts        []Option
+		fail4       func(i int) bool // whether the i-th IPv4 open (from 1) fails
+		fail6       func(i int) bool
+		expected    outcome
+	}{
+		{
+			description: "positive: none fail",
+			expected:    outcome{started: true, open4: sockets, open6: sockets, available4: true, available6: true},
+		},
+		{
+			description: "negative: every IPv4 socket fails",
+			fail4:       func(int) bool { return true },
+			expected:    outcome{started: true, open6: sockets, available6: true},
+		},
+		{
+			description: "boundary: only the last IPv4 socket fails",
+			fail4:       func(i int) bool { return i == sockets },
+			expected:    outcome{started: true, open6: sockets, available6: true},
+		},
+		{
+			description: "corner: the 3rd IPv4 socket fails and WithSource is IPv4",
+			opts:        []Option{WithSource(netip.MustParseAddr("127.0.0.1"))},
+			fail4:       func(i int) bool { return i == 3 },
+			expected:    outcome{},
+		},
+		{
+			description: "corner: the 3rd socket of both families fails",
+			fail4:       func(i int) bool { return i == 3 },
+			fail6:       func(i int) bool { return i == 3 },
+			expected:    outcome{hint: true},
+		},
+	}
+
+	origListen := listenPacket
+	t.Cleanup(func() { listenPacket = origListen })
+
+	for _, tc := range tests {
+		t.Run(tc.description, func(t *testing.T) {
+			var opened []*icmp.PacketConn
+			calls := map[string]int{}
+			listenPacket = func(network, address string) (*icmp.PacketConn, error) {
+				calls[network]++
+				fail := tc.fail4
+				if network == "udp6" {
+					fail = tc.fail6
+				}
+				if fail != nil && fail(calls[network]) {
+					return nil, syscall.EMFILE
+				}
+				c, err := origListen(network, address)
+				if err == nil {
+					opened = append(opened, c)
+				}
+				return c, err
+			}
+			e, err := New(append([]Option{WithSockets(sockets)}, tc.opts...)...)
+			if err != nil {
+				t.Fatalf("New: %v", err)
+			}
+			err = e.Start(context.Background())
+			defer func() { _ = e.Close() }()
+			if err != nil && !errors.Is(err, syscall.EMFILE) {
+				t.Errorf("Start: %v, want EMFILE", err)
+			}
+
+			e.mu.Lock()
+			got := outcome{
+				started:    err == nil,
+				hint:       err != nil && strings.Contains(err.Error(), "ping_group_range"),
+				open4:      len(e.sockets[proto4]),
+				open6:      len(e.sockets[proto6]),
+				available4: e.available[proto4],
+				available6: e.available[proto6],
+			}
+			e.mu.Unlock()
+			for _, c := range opened {
+				// A closed socket refuses a deadline.
+				if c.SetWriteDeadline(time.Time{}) == nil {
+					got.leaked++
+				}
+			}
+			got.leaked -= got.open4 + got.open6
+			if got != tc.expected {
+				t.Errorf("got %+v, want %+v", got, tc.expected)
 			}
 		})
 	}

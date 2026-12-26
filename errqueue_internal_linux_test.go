@@ -377,6 +377,8 @@ func TestErrQueueOOBSize(t *testing.T) {
 		{"positive: IPv6 ICMP error: IPV6_HOPLIMIT then IPV6_RECVERR", errQueueOOBSize, hop + recverr6, true},
 		{"boundary: IPv6 ICMP error with pktinfo too: the largest set", errQueueOOBSize, pktinfo6 + hop + recverr6, true},
 		{"corner: local error: IPV6_RECVERR alone", errQueueOOBSize, recverr6, true},
+		{"corner: IPv6 ICMP error with the receive timestamp first", errQueueOOBSize, unix.CmsgSpace(sizeofTimespec64) + pktinfo6 + hop + recverr6, true},
+		{"negative: the size before timestamps truncates a stamped IPv6 error", errQueueOOBSize - unix.CmsgSpace(sizeofTimespec64), unix.CmsgSpace(sizeofTimespec64) + pktinfo6 + hop + recverr6, false},
 		{"negative: the old RECVERR-only size truncates an IPv6 ICMP error", oldSize, hop + recverr6, false},
 		// The kernel cut IPv4's RECVERR just after the offender address in
 		// sockaddr_in, so it still parsed; sockaddr_in6's address is past the
