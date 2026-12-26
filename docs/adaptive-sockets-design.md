@@ -242,7 +242,8 @@ are from a [calibration](experiments/slow-sends-calibration.md), and its test is
 [slow-sends](experiments/slow-sends.md). A Ping learns the wait from
 the clock it reads after each write anyway, so this costs one comparison a packet. In all runs
 the engine had 2 sockets within 0.08 s of a burst, and at least 99.999 % of the pings
-succeeded.
+succeeded. In 120 cycles over [4 hours](experiments/scale-cycles-soak.md) it got no slower and
+leaked nothing; the longest growth took 0.10 s.
 
 **Later, if it is worth it:** let the standing queue decide when to grow, with one climbing
 step after it, which concerns 1. It has not been tried, and needs a plan and runs of its own.
