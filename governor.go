@@ -41,7 +41,8 @@ type pressureSample struct {
 
 // governor adapts the number of sockets to the load until the engine closes. It
 // samples the pressure every governorTick, and looks at the receive buffers more often
-// when more sockets may be needed soon.
+// when more sockets may be needed soon. A packet that waited too long to be sent wakes it, if
+// there may be more sockets, and then it looks every watchTick until none does.
 func (e *Engine) governor() {
 	defer e.governorWG.Done()
 	var (
@@ -53,11 +54,25 @@ func (e *Engine) governor() {
 		looked   = last
 		due      = last.Add(governorTick) // the next one
 		watching time.Time                // until when, after a step down
+		late     bool                     // packets were, or are said to be: look again soon
+		checked  = last                   // when that was looked at
+		wake     = e.slow.wake            // nil while it is not to be woken
 	)
 	defer timer.stop()
 	buffers.add(e)
-	for wait := governorTick; timer.sleepOrWake(e.ctx, wait, nil) == sleepDone; {
+	for wait := governorTick; ; {
+		slept := timer.sleepOrWake(e.ctx, wait, wake)
+		if slept == sleepCanceled {
+			return
+		}
 		now := time.Now()
+		if slept == sleepWoken {
+			// Not a look yet: packets that all waited for the same reason, which is over,
+			// come to their writes within a moment, and must not be seen by two looks.
+			checked, late, wake = now, true, nil
+			wait = min(due.Sub(now), watchTick)
+			continue
+		}
 		have := e.Sockets()
 		l := buffers.look(have)
 		if want := e.policy.looked(l, active); want != have {
@@ -70,6 +85,19 @@ func (e *Engine) governor() {
 			have, watching = n, time.Time{}
 		}
 		fill, looked = max(fill, l.fill), now
+		if since := now.Sub(checked); since >= watchTick {
+			if late, checked = e.slow.take(), now; late {
+				active = e.activeAddrs() // the last sample may be from before all of them
+			}
+			if want := e.policy.sent(late, active); want != have {
+				n, ok := e.use(want, have, "sends too slow", "active", active, "sinceLastLook", since)
+				if !ok {
+					return
+				}
+				buffers.add(e)
+				have, watching = n, time.Time{}
+			}
+		}
 
 		if !now.Before(due) {
 			s := e.samplePressure(now.Sub(last))
@@ -99,7 +127,24 @@ func (e *Engine) governor() {
 		if active > 0 && l.known && (few || now.Before(watching)) {
 			wait = min(wait, watchTick)
 		}
+		wake = e.slow.wake
+		switch {
+		case have >= e.policy.limit:
+			wake = nil // no more sockets to be had
+		case late:
+			wait, wake = min(wait, watchTick), nil
+		}
 	}
+}
+
+// activeAddrs returns how many addresses have a Ping in flight.
+func (e *Engine) activeAddrs() (n int) {
+	for _, s := range e.shards {
+		s.mu.Lock()
+		n += len(s.active)
+		s.mu.Unlock()
+	}
+	return n
 }
 
 // use makes the Pings use want sockets per family instead of have, as the policy has

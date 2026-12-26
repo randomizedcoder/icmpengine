@@ -40,9 +40,16 @@ const (
 	// growSettle is how long after a growth a full buffer may still be the backlog from
 	// before it, unless a look has seen it emptier meanwhile.
 	growSettle = time.Second
-	// rateSamples is which sample after a growth by a full buffer has the packet rate of
-	// that growth. The first one began before it.
+	// rateSamples is which sample after a growth by a full buffer, or by slow sends, has the
+	// packet rate of that growth. The first one began before it.
 	rateSamples = 2
+
+	// slowSend is how long a packet waits to be sent at most, unless the sockets are too few:
+	// they are after slowLooks looks in a row that each found one that waited longer. One look
+	// is not enough, as a process that was held up has many at once. See
+	// docs/experiments/slow-sends-calibration.md.
+	slowSend  = 40 * time.Millisecond
+	slowLooks = 3
 )
 
 // growth is one step up: the number of sockets before it, and the packets per
@@ -107,6 +114,9 @@ func (t *trial) grew() {
 // Both kinds of short queues can hide pulses that fill a receive buffer. So there is no
 // trial if a buffer was more than tryFill full, and the governor tells looked about the
 // buffers between the samples too, which goes to more sockets if one gets too full.
+//
+// A sample is also too slow for a load that rises at once: packets time out waiting to be
+// sent before two samples have passed. So the governor also tells sent about slow sends.
 type policy struct {
 	limit   int // the most sockets
 	sockets int // now
@@ -120,6 +130,9 @@ type policy struct {
 	trial   trial
 	tried   bool    // the last change was to fewer sockets
 	rate    float64 // packets per second in the last sample
+
+	slow       int           // looks in a row with slow sends
+	slowSettle time.Duration // how long slow sends may still be from before the last growth
 
 	pressed int           // samples of pressure in a row
 	low     time.Duration // how long the rate has been below half that of the last growth
@@ -148,11 +161,12 @@ func (p *policy) grow(to int, rate float64) {
 	p.sockets = to
 	p.most = max(p.most, to)
 	p.tried = false
-	p.settle = growSettle
+	p.settle, p.slowSettle = growSettle, growSettle
 	p.changed()
 }
 
-// growEarly grows because of a full buffer, which may be sooner than any sample tells.
+// growEarly grows because of a full buffer or slow sends, which may be sooner than any
+// sample tells.
 func (p *policy) growEarly(to int) {
 	p.grow(to, p.rate)
 	p.grown[p.depth-1].early = rateSamples
@@ -167,7 +181,7 @@ func (p *policy) undo() {
 
 // changed forgets what was seen with another number of sockets.
 func (p *policy) changed() {
-	p.pressed, p.low = 0, 0
+	p.pressed, p.low, p.slow = 0, 0, 0
 	p.calm, p.calmSend, p.calmReply = 0, 0, 0
 }
 
@@ -200,6 +214,30 @@ func (p *policy) looked(l bufferLook, active int) int {
 	return p.sockets
 }
 
+// sent says whether a packet waited longer than slowSend to be sent since the last look, with
+// so many active addresses, and returns the number of sockets to use from now on. After
+// slowLooks looks in a row it doubles them, or goes back to those that are open. What waited
+// for the sockets before that does not count again.
+func (p *policy) sent(late bool, active int) int {
+	if !late {
+		p.slow, p.slowSettle = 0, 0
+		return p.sockets
+	}
+	if p.slowSettle > 0 {
+		return p.sockets
+	}
+	if p.slow++; p.slow < slowLooks {
+		return p.sockets
+	}
+	if p.sockets < p.most {
+		return p.goBack()
+	}
+	if to, ok := p.up(active); ok {
+		p.growEarly(to)
+	}
+	return p.sockets
+}
+
 // goBack returns to the number of sockets before the last step down, if there was one.
 // That step was wrong. It needs no socket opened, so growBackoff does not matter, and no
 // more addresses.
@@ -222,6 +260,7 @@ func (p *policy) next(s pressureSample) int {
 	}
 	p.backoff = max(p.backoff-s.interval, 0)
 	p.settle = max(p.settle-s.interval, 0)
+	p.slowSettle = max(p.slowSettle-s.interval, 0)
 	p.trial.pass(s.interval)
 	rate := float64(s.packets) / s.interval.Seconds()
 	p.rate = rate

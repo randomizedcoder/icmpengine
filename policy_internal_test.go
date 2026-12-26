@@ -345,8 +345,13 @@ type modelLoad struct {
 	closed bool                           // each target sends its next packet when it has a reply
 	offers func(at time.Duration) float64 // packets per second, if not closed
 	wait   func(at time.Duration) float64 // packets waiting apart from an overload, if set
+	held   func(at time.Duration) bool    // when nothing is sent, if set
 	// backlog is what waits, up to one packet a target.
 	backlog float64
+	// came has the packets that came in each modelStep whose first one is not sent yet, the
+	// oldest first, and since when it is.
+	came  []float64
+	since time.Duration
 
 	// pulse is how many replies per second come at a time, if set, all told. A socket's
 	// replies are read at socketRate, and what is not read yet is in its buffer, of
@@ -361,6 +366,7 @@ type modelLoad struct {
 // set makes m another load, from its start.
 func (m *modelLoad) set(to *modelLoad) {
 	m.active, m.rest, m.closed, m.offers, m.wait, m.backlog = to.active, to.rest, to.closed, to.offers, to.wait, 0
+	m.held, m.came, m.since = to.held, nil, 0
 	m.mu = new(sync.Mutex)
 	m.pulse, m.late, m.fills, m.drops = to.pulse, to.late, [4]float64{}, [4]float64{}
 }
@@ -412,6 +418,27 @@ func (m *modelLoad) stepReplies(at time.Duration, n int) {
 
 const modelStep = time.Millisecond
 
+// oldest adds the packets that come at a time, takes those sent then, the oldest first, and
+// returns how long the first of these had waited.
+func (m *modelLoad) oldest(at time.Duration, come, sent float64) (waited time.Duration) {
+	if len(m.came) == 0 {
+		m.since = at
+	}
+	m.came = append(m.came, come)
+	if sent > 0 {
+		waited = at - m.since
+	}
+	for len(m.came) > 0 && sent >= m.came[0]-1e-6 {
+		sent -= m.came[0]
+		m.came = m.came[1:]
+		m.since += modelStep
+	}
+	if len(m.came) > 0 {
+		m.came[0] -= sent
+	}
+	return waited
+}
+
 // step plays modelStep of the load, at after its start.
 func (m *modelLoad) step(e *Engine, at time.Duration) {
 	most := socketRate * modelStep.Seconds() * float64(e.Sockets())
@@ -422,10 +449,17 @@ func (m *modelLoad) step(e *Engine, at time.Duration) {
 		sent = min(most, float64(m.active)*modelStep.Seconds()/50e-6)
 		waiting = max(float64(m.active)-1, 0)
 	} else {
-		m.backlog += m.offers(at) * modelStep.Seconds()
-		sent = min(most, m.backlog)
-		m.backlog = min(m.backlog-sent, float64(m.active))
+		if m.held != nil && m.held(at) {
+			most = 0
+		}
+		come := m.offers(at) * modelStep.Seconds()
+		sent = min(most, m.backlog+come)
+		come = min(come, float64(m.active)+sent-m.backlog)
+		m.backlog += come - sent
 		waiting = m.backlog
+		if m.oldest(at, come, sent) > slowSend {
+			e.slow.tell()
+		}
 	}
 	if m.pulse != nil {
 		m.stepReplies(at, e.Sockets())
@@ -563,41 +597,46 @@ func TestPolicyLoads(t *testing.T) {
 		fail        bool // opening a socket fails
 		took        time.Duration
 		upAt        time.Duration // when a burst starts; more than 1 socket within 2 s
+		within      time.Duration // or, if set, within this
 		changes     int           // at most
 		expected    result
 	}{
-		{"positive: closed loop, 1,000 targets", modelLoad{active: 1000, closed: true}, false, 20 * second, 0, 2, result{4, 4, 0, 0}},
-		{"positive: S1, a burst from 30 to 60 s", modelLoad{active: 1000, wait: bunches, offers: burst(func(at time.Duration) bool { return at >= 30*second && at < 60*second })}, false, 90 * second, 30 * second, 6, result{1, 4, 0, 0}},
-		{"negative: 25k a second in bunches for 5 minutes", modelLoad{active: 1000, wait: bunches, offers: steady(25_000)}, false, 5 * time.Minute, 0, 4, result{1, 0, 0, 0}},
-		{"negative: one target, closed loop", modelLoad{active: 1, closed: true}, false, 30 * second, 0, 0, result{1, 1, 0, 0}},
-		{"boundary: 105k a second, just below one socket", modelLoad{active: 1000, offers: steady(105_000)}, false, 5 * time.Minute, 0, 4, result{1, 0, 0, 0}},
-		{"corner: S2, a burst every other 10 s", modelLoad{active: 1000, wait: bunches, offers: burst(func(at time.Duration) bool { return at/(10*second)%2 == 1 })}, false, 90 * second, 10 * second, 18, result{0, 4, 0, 0}},
-		{"corner: no socket can be opened", modelLoad{active: 1000, closed: true}, true, 150 * second, 0, 0, result{1, 1, 3, 0}},
+		{"positive: closed loop, 1,000 targets", modelLoad{active: 1000, closed: true}, false, 20 * second, 0, 0, 2, result{4, 4, 0, 0}},
+		{"positive: S1, a burst from 30 to 60 s", modelLoad{active: 1000, wait: bunches, offers: burst(func(at time.Duration) bool { return at >= 30*second && at < 60*second })}, false, 90 * second, 30 * second, 0, 6, result{1, 4, 0, 0}},
+		{"negative: 25k a second in bunches for 5 minutes", modelLoad{active: 1000, wait: bunches, offers: steady(25_000)}, false, 5 * time.Minute, 0, 0, 4, result{1, 0, 0, 0}},
+		{"negative: one target, closed loop", modelLoad{active: 1, closed: true}, false, 30 * second, 0, 0, 0, result{1, 1, 0, 0}},
+		{"boundary: 105k a second, just below one socket", modelLoad{active: 1000, offers: steady(105_000)}, false, 5 * time.Minute, 0, 0, 4, result{1, 0, 0, 0}},
+		{"corner: S2, a burst every other 10 s", modelLoad{active: 1000, wait: bunches, offers: burst(func(at time.Duration) bool { return at/(10*second)%2 == 1 })}, false, 90 * second, 10 * second, 0, 18, result{0, 4, 0, 0}},
+		{"corner: no socket can be opened", modelLoad{active: 1000, closed: true}, true, 150 * second, 0, 0, 0, result{1, 1, 3, 0}},
 		{"corner: a burst after a minute without Pings", modelLoad{active: 1000, offers: func(at time.Duration) float64 {
 			if at < time.Minute {
 				return 0
 			}
 			return 400_000
-		}}, false, 70 * second, time.Minute, 2, result{4, 4, 0, 0}},
-		{"positive: H0, 2 sockets by chance, and pulses that overflow 1 but not 2", modelLoad{active: 1000, wait: chance, offers: steady(100_000), pulse: after(2*second, pulses(100*time.Millisecond))}, false, 10 * time.Minute, 0, 1, result{2, 2, 0, 0}},
-		{"positive: the pulses begin when 1 socket is in use again", modelLoad{active: 1000, wait: chance, offers: steady(100_000), pulse: after(35*second, pulses(100*time.Millisecond))}, false, 10 * time.Minute, 0, 3, result{2, 2, 0, 0}},
-		{"negative: the pulses are small enough for 1 socket", modelLoad{active: 1000, wait: chance, offers: steady(100_000), pulse: pulses(5 * time.Millisecond)}, false, 10 * time.Minute, 0, 2, result{1, 2, 0, 0}},
-		{"corner: each look at the buffers comes 30 ms late", modelLoad{active: 1000, wait: chance, offers: steady(100_000), pulse: after(35*second, pulses(100*time.Millisecond)), late: 30 * time.Millisecond}, false, 10 * time.Minute, 0, 3, result{2, 2, 0, 0}},
-		{"positive: pulses that fill 2 buffers to 40 %, then some that overflow 2 but not 4", modelLoad{active: 1000, wait: chance, offers: steady(100_000), pulse: after(2*second, growing)}, false, 10 * time.Minute, 0, 14, result{4, 4, 0, 0}},
-		{"negative: pulses that fill 2 buffers to 20 %", modelLoad{active: 1000, wait: chance, offers: steady(100_000), pulse: after(2*second, strong(24*time.Millisecond))}, false, 10 * time.Minute, 0, 1, result{2, 2, 0, 0}},
-		{"corner: the growing pulses, and each look comes 30 ms late", modelLoad{active: 1000, wait: chance, offers: steady(100_000), pulse: after(2*second, growing), late: 30 * time.Millisecond}, false, 10 * time.Minute, 0, 14, result{4, 4, 0, 0}},
+		}}, false, 70 * second, time.Minute, 0, 2, result{4, 4, 0, 0}},
+		{"positive: H0, 2 sockets by chance, and pulses that overflow 1 but not 2", modelLoad{active: 1000, wait: chance, offers: steady(100_000), pulse: after(2*second, pulses(100*time.Millisecond))}, false, 10 * time.Minute, 0, 0, 1, result{2, 2, 0, 0}},
+		{"positive: the pulses begin when 1 socket is in use again", modelLoad{active: 1000, wait: chance, offers: steady(100_000), pulse: after(35*second, pulses(100*time.Millisecond))}, false, 10 * time.Minute, 0, 0, 3, result{2, 2, 0, 0}},
+		{"negative: the pulses are small enough for 1 socket", modelLoad{active: 1000, wait: chance, offers: steady(100_000), pulse: pulses(5 * time.Millisecond)}, false, 10 * time.Minute, 0, 0, 2, result{1, 2, 0, 0}},
+		{"corner: each look at the buffers comes 30 ms late", modelLoad{active: 1000, wait: chance, offers: steady(100_000), pulse: after(35*second, pulses(100*time.Millisecond)), late: 30 * time.Millisecond}, false, 10 * time.Minute, 0, 0, 3, result{2, 2, 0, 0}},
+		{"positive: pulses that fill 2 buffers to 40 %, then some that overflow 2 but not 4", modelLoad{active: 1000, wait: chance, offers: steady(100_000), pulse: after(2*second, growing)}, false, 10 * time.Minute, 0, 0, 14, result{4, 4, 0, 0}},
+		{"negative: pulses that fill 2 buffers to 20 %", modelLoad{active: 1000, wait: chance, offers: steady(100_000), pulse: after(2*second, strong(24*time.Millisecond))}, false, 10 * time.Minute, 0, 0, 1, result{2, 2, 0, 0}},
+		{"corner: the growing pulses, and each look comes 30 ms late", modelLoad{active: 1000, wait: chance, offers: steady(100_000), pulse: after(2*second, growing), late: 30 * time.Millisecond}, false, 10 * time.Minute, 0, 0, 14, result{4, 4, 0, 0}},
 		{"corner: S1, the burst begins with a pulse", modelLoad{active: 1000, wait: bunches, offers: burst(inBurst), pulse: func(at time.Duration) float64 {
 			if inBurst(at) {
 				return firstPulse(at - 30*second)
 			}
 			return 0
-		}}, false, 90 * second, 30 * second, 6, result{1, 4, 0, 0}},
+		}}, false, 90 * second, 30 * second, 0, 6, result{1, 4, 0, 0}},
+		{"positive: S1 with 10,000 targets, which wait too long to be sent", modelLoad{active: 10_000, wait: bunches, offers: burst(inBurst)}, false, 90 * second, 30 * second, 100 * time.Millisecond, 6, result{1, 4, 0, 0}},
+		{"negative: 10,000 targets, 25k a second in bunches", modelLoad{active: 10_000, wait: bunches, offers: steady(25_000)}, false, 5 * time.Minute, 0, 0, 0, result{1, 1, 0, 0}},
+		{"boundary: 10,000 targets, 105k a second", modelLoad{active: 10_000, offers: steady(105_000)}, false, 5 * time.Minute, 0, 0, 4, result{1, 0, 0, 0}},
+		{"corner: nothing is sent for 50 ms every 10 s", modelLoad{active: 10_000, offers: steady(25_000), held: func(at time.Duration) bool { return at%(10*second) < 50*time.Millisecond }}, false, 5 * time.Minute, 0, 0, 0, result{1, 1, 0, 0}},
 		{"corner: S1, with pulses in the burst only", modelLoad{active: 1000, wait: bunches, offers: burst(inBurst), pulse: func(at time.Duration) float64 {
 			if inBurst(at) {
 				return strong(50 * time.Millisecond)(at)
 			}
 			return 0
-		}}, false, 90 * second, 30 * second, 6, result{1, 4, 0, 0}},
+		}}, false, 90 * second, 30 * second, 0, 6, result{1, 4, 0, 0}},
 	}
 	for _, tc := range tests {
 		t.Run(tc.description, func(t *testing.T) {
@@ -609,8 +648,12 @@ func TestPolicyLoads(t *testing.T) {
 					changes++
 					most = max(most, n)
 				}
-				if tc.upAt > 0 && at == tc.upAt+2*second && sockets < 2 {
-					t.Errorf("still %d socket 2 s after the burst began", sockets)
+				within := tc.within
+				if within == 0 {
+					within = 2 * second
+				}
+				if tc.upAt > 0 && at == tc.upAt+within && sockets < 2 {
+					t.Errorf("still %d socket %v after the burst began", sockets, within)
 				}
 			})
 			if changes > tc.changes {

@@ -91,6 +91,20 @@ This needs Linux 4.12. Elsewhere the fill is not known and counts as empty: a tr
 wrong, or pulses, can then overflow a buffer and lose some replies. The same holds if the sockets
 cannot be read.
 
+**Slow sends.** A burst that meets 1 socket has pings time out within 0.1 s, long before two
+samples have passed, and it need not fill any buffer. So a Ping whose packet waited longer
+than 40 ms to be sent wakes the governor (`slow_sends.go`):
+
+- The governor then looks every 10 ms until a look finds no such packet. After 3 looks in a
+  row that did, it doubles the sockets, or goes back to those that are open. One look is not
+  enough: a process that was held up has many slow sends at once, and that is no queue.
+- What waited for the old socket still comes late after a growth. So slow sends count again
+  only when a look has found none, or after 1 s. Full buffers have a time of their own.
+- It costs a comparison a packet, and a light load wakes nothing. With the most sockets in
+  use the governor is not woken either. It works without `SO_MEMINFO`.
+
+Both numbers are from a [calibration](experiments/slow-sends-calibration.md).
+
 **Changing.** Growing opens the sockets of every available family, or none, starts
 their receivers, and then publishes the number. Shrinking only lowers the number:
 the sockets stay open until `Close`, so late replies still arrive and growing
@@ -253,6 +267,57 @@ burst must bring it up within 2 s, and to 4 within 5 s.
 | corner | 30 cycles of 10 / 10 s | at most 4 changes a cycle |
 | corner | 3 cycles of 300 / 300 s | at 1 within 25 s, at most 10 changes a cycle |
 | corner | no Pings between the bursts; each look comes 30 ms late | as the first row |
+
+Both have rows with 10,000 targets, where packets wait too long to be sent, as in the lab:
+
+| kind | description | expected |
+|---|---|---|
+| positive | S1; 20 cycles of 60 / 60 s | 2 within 0.1 s of each burst, 1 at the end, at most 6 changes |
+| negative | 25k a second in bunches, for 5 minutes | always 1 |
+| boundary | 105k a second, just below one socket | at most 4 changes |
+| corner | nothing is sent for 50 ms every 10 s | always 1 |
+| corner | cycles with no Pings between the bursts | 2 within 0.1 s of each burst |
+
+The next three are in `slow_sends_internal_test.go`.
+
+`TestPolicySlowSends`: N is the number of looks needed; the maximum is 4.
+
+| kind | description | expected |
+|---|---|---|
+| positive | 1 socket; 2 sockets, settled | 2; 4 |
+| positive | after a try with 1 of 2 | back to 2, the next try after 60 s; also with 1 address |
+| positive | a burst, then the light load for 10 s | 1: the growth has the rate of the burst |
+| negative | N-1 looks, then none; never slow for 10 minutes; a single address | stays 1 |
+| boundary | N-1 looks; 3 addresses; 4 addresses | stays 1; stays 1; 2 |
+| boundary | 4 sockets already; the maximum is 1 | no change |
+| boundary | slow all the time, just before 1 s after a growth; after it | stays 2; 4 |
+| corner | slow and calm in turns | stays 1 |
+| corner | a full buffer while slow sends settle; empty buffers | 4; stays 2 |
+| corner | a full buffer and slow sends at once, in both orders | 2 |
+| corner | the sockets could not be opened, 59 s ago; 60 s ago | stays 1; 2 |
+| corner | the maximum is 3 | 3 |
+| corner | looks from before a growth by the queue | do not count |
+
+`TestSlowSends`: which writes tell the governor.
+
+| kind | description | expected |
+|---|---|---|
+| positive | longer than the limit | told |
+| negative | 1 ms | not |
+| boundary | exactly the limit; 1 ns more | not; told |
+| corner | 1,000 of them and nobody listens; a signal that was not taken | one signal, nothing blocks |
+| corner | the write fails; a stale error, and two writes that are too long together | told |
+
+`TestGovernorWakes` and `TestSampleWhenWoken`: the governor, in synctest's time.
+
+| kind | description | expected |
+|---|---|---|
+| positive | slow sends 10 ms after a sample; 2 ms before one; the first after a minute without Pings | 2 within N+1 looks |
+| positive | a signal 100 ms before a sample; 1 ms | the sample is on time |
+| negative | no slow sends for 10 s; the process was held up once | 1; looks only with the samples |
+| boundary | slow all the time, with the most sockets | looks only with the samples |
+| corner | no socket can be opened | 100 looks a second, one warning a minute |
+| corner | `Close` with the signal; at the look after it | no goroutine left |
 
 `TestScaleCycles` (in `scale_internal_test.go`): the same with real sockets on loopback, and
 the engine's own governor. It needs an idle machine, and is off by default:
@@ -459,4 +524,8 @@ addresses not checked; fast looks at the maximum, with 1 socket, or
 where the buffers cannot be read, or none with 2 of 4; no gauge for the first socket or for
 new ones; the 1 MiB asked for when going back. For the rate of such a growth: not corrected;
 only the last growth corrected; the first sample taken, or every one; the lower rate taken;
-growth by the standing queue corrected too, or going back not.
+growth by the standing queue corrected too, or going back not. For slow sends: one look is
+enough; no settling, or one for them and the buffers together; no going back; the rate not
+corrected; the active addresses of the last sample; a wake-up at the maximum, or while it
+looks anyway; a wake-up that is forgotten, or counts as a look; a flag or a signal that is not
+taken back; a signal that blocks.

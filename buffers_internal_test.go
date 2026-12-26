@@ -324,15 +324,19 @@ func TestWatchRaces(t *testing.T) {
 		description string
 		grow        bool          // there never were more sockets, so it grows
 		bursts      bool          // the rate rises after it, then falls, which undoes it
+		slow        bool          // because of slow sends, not of the buffers
 		closeAt     time.Duration // 0: at the end
 		expected    int           // times that it went to more sockets, at least
 	}{
-		{"positive: 200 Pings while it goes back", false, false, 0, 20},
-		{"positive: 200 Pings while it grows", true, false, 0, 20},
-		{"positive: 200 Pings in bursts: it grows, and the rate falls", true, true, 0, 20},
-		{"corner: Close while it goes back", false, false, 55 * ms, 0},
-		{"corner: Close while it grows", true, false, 55 * ms, 0},
-		{"corner: Close in the bursts", true, true, 55 * ms, 0},
+		{"positive: 200 Pings while it goes back", false, false, false, 0, 20},
+		{"positive: 200 Pings while it grows", true, false, false, 0, 20},
+		{"positive: 200 Pings in bursts: it grows, and the rate falls", true, true, false, 0, 20},
+		{"positive: 200 Pings with slow sends in bursts", true, true, true, 0, 20},
+		{"positive: slow sends while it goes back", false, false, true, 0, 20},
+		{"corner: Close during slow sends", true, true, true, 55 * ms, 0},
+		{"corner: Close while it goes back", false, false, false, 55 * ms, 0},
+		{"corner: Close while it grows", true, false, false, 55 * ms, 0},
+		{"corner: Close in the bursts", true, true, false, 55 * ms, 0},
 	}
 	for _, tc := range tests {
 		t.Run(tc.description, func(t *testing.T) {
@@ -355,6 +359,15 @@ func TestWatchRaces(t *testing.T) {
 						}
 					})
 				}
+				if tc.slow {
+					for range 8 { // as many Pings do after their writes
+						pings.Go(func() {
+							for e.sleepCtx(ms/2) && e.pingsActive() {
+								e.slow.tell()
+							}
+						})
+					}
+				}
 				more := 0
 				governor.Go(func() {
 					for e.sleepCtx(ms) && e.pingsActive() {
@@ -375,11 +388,23 @@ func TestWatchRaces(t *testing.T) {
 							e.policy.most = e.policy.sockets
 						}
 						e.policy.looked(bufferLook{}, 200) // settled
+						e.policy.sent(false, 200)
 						have, ok := e.use(e.policy.sockets, 4, "test")
 						if !ok || !e.sleepCtx(ms) {
 							return
 						}
-						if want := e.policy.looked(gauges.look(have), 200); want > have {
+						want := have
+						if tc.slow {
+							for range slowLooks {
+								if !e.sleepCtx(ms) {
+									return
+								}
+								want = e.policy.sent(e.slow.take(), e.activeAddrs())
+							}
+						} else {
+							want = e.policy.looked(gauges.look(have), 200)
+						}
+						if want > have {
 							if _, ok := e.use(want, have, "test"); !ok {
 								return
 							}
@@ -403,15 +428,7 @@ func TestWatchRaces(t *testing.T) {
 }
 
 // pingsActive says whether any Ping is in flight.
-func (e *Engine) pingsActive() bool {
-	n := 0
-	for _, s := range e.shards {
-		s.mu.Lock()
-		n += len(s.active)
-		s.mu.Unlock()
-	}
-	return n > 0
-}
+func (e *Engine) pingsActive() bool { return e.activeAddrs() > 0 }
 
 // TestCloseDuringWatch closes an engine that looks at its buffers every 10 ms.
 func TestCloseDuringWatch(t *testing.T) {

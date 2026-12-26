@@ -311,6 +311,8 @@ type Engine struct {
 
 	// policy chooses the number of sockets for the governor, which alone uses it.
 	policy *policy
+	// slow tells the governor of packets that waited too long to be sent.
+	slow slowSends
 
 	startOnce sync.Once
 	closeOnce sync.Once
@@ -458,6 +460,7 @@ func New(opts ...Option) (*Engine, error) {
 		nSockets:     c.nSockets,
 		autoSockets:  c.autoSockets,
 		policy:       newPolicy(c.nSockets),
+		slow:         newSlowSends(),
 		rxBatch:      c.rxBatch,
 		splay:        c.splay,
 		fakeSuccess:  c.fakeSuccess,

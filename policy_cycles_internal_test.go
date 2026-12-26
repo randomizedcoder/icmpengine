@@ -93,7 +93,7 @@ func TestPolicyGrowthRate(t *testing.T) {
 
 // TestPolicyCycles plays bursts and light loads in turns, as row S3 of the load test does,
 // in the real governor and synctest's time. Every burst must have more than 1 socket within
-// 2 s and 4 within 5 s, and nothing may be dropped.
+// the time of its row and 4 within 5 s, and nothing may be dropped.
 func TestPolicyCycles(t *testing.T) {
 	const (
 		second = time.Second
@@ -102,6 +102,8 @@ func TestPolicyCycles(t *testing.T) {
 	)
 	tests := []struct {
 		description string
+		targets     int
+		within      time.Duration // more than 1 socket this long after a burst began, at most
 		on, off     time.Duration
 		cycles      int
 		pulse, rest bool // a burst begins with firstPulse; no Pings between bursts
@@ -110,23 +112,25 @@ func TestPolicyCycles(t *testing.T) {
 		changes     int           // in a cycle, at most
 		expected    int           // sockets at the end of each cycle
 	}{
-		{"positive: 3 cycles of 60 and 60 s", 60 * second, 60 * second, 3, true, false, 0, 25 * second, 6, 1},
-		{"positive: 20 cycles", 60 * second, 60 * second, 20, true, false, 0, 25 * second, 6, 1},
-		{"positive: without the pulse", 60 * second, 60 * second, 3, false, false, 0, 25 * second, 6, 1},
-		{"negative: no burst for 10 minutes", 0, 200 * second, 3, false, false, 0, never, 0, 1},
-		{"boundary: a light load of 25 s", 60 * second, 25 * second, 3, true, false, 0, 25 * second, 6, 1},
-		{"boundary: of 15 s", 60 * second, 15 * second, 3, true, false, 0, never, 6, 2},
-		{"corner: 30 cycles of 10 and 10 s", 10 * second, 10 * second, 30, true, false, 0, never, 4, 0},
-		{"corner: 3 cycles of 300 and 300 s", 300 * second, 300 * second, 3, true, false, 0, 25 * second, 10, 1},
-		{"corner: no Pings between the bursts", 60 * second, 60 * second, 3, true, true, 0, 25 * second, 6, 1},
-		{"corner: each look comes 30 ms late", 60 * second, 60 * second, 3, true, false, 30 * time.Millisecond, 25 * second, 6, 1},
+		{"positive: 3 cycles of 60 and 60 s", 1000, 2 * second, 60 * second, 60 * second, 3, true, false, 0, 25 * second, 6, 1},
+		{"positive: 20 cycles", 1000, 2 * second, 60 * second, 60 * second, 20, true, false, 0, 25 * second, 6, 1},
+		{"positive: without the pulse", 1000, 2 * second, 60 * second, 60 * second, 3, false, false, 0, 25 * second, 6, 1},
+		{"negative: no burst for 10 minutes", 1000, 2 * second, 0, 200 * second, 3, false, false, 0, never, 0, 1},
+		{"boundary: a light load of 25 s", 1000, 2 * second, 60 * second, 25 * second, 3, true, false, 0, 25 * second, 6, 1},
+		{"boundary: of 15 s", 1000, 2 * second, 60 * second, 15 * second, 3, true, false, 0, never, 6, 2},
+		{"corner: 30 cycles of 10 and 10 s", 1000, 2 * second, 10 * second, 10 * second, 30, true, false, 0, never, 4, 0},
+		{"corner: 3 cycles of 300 and 300 s", 1000, 2 * second, 300 * second, 300 * second, 3, true, false, 0, 25 * second, 10, 1},
+		{"corner: no Pings between the bursts", 1000, 2 * second, 60 * second, 60 * second, 3, true, true, 0, 25 * second, 6, 1},
+		{"positive: 20 cycles, 10,000 targets, which wait too long to be sent", 10_000, 100 * time.Millisecond, 60 * second, 60 * second, 20, false, false, 0, 25 * second, 6, 1},
+		{"corner: the same, with no Pings between the bursts", 10_000, 100 * time.Millisecond, 60 * second, 60 * second, 3, false, true, 0, 25 * second, 6, 1},
+		{"corner: each look comes 30 ms late", 1000, 2 * second, 60 * second, 60 * second, 3, true, false, 30 * time.Millisecond, 25 * second, 6, 1},
 	}
 	for _, tc := range tests {
 		t.Run(tc.description, func(t *testing.T) {
 			cycle := tc.on + tc.off
 			inBurst := func(at time.Duration) bool { return at >= lead && (at-lead)%cycle < tc.on }
 			load := modelLoad{
-				active: 1000,
+				active: tc.targets,
 				offers: func(at time.Duration) float64 {
 					switch {
 					case inBurst(at):
@@ -165,8 +169,8 @@ func TestPolicyCycles(t *testing.T) {
 				}
 				i, in := (at-lead)/cycle, (at-lead)%cycle
 				switch {
-				case tc.on > 0 && in == 2*second && n < 2:
-					t.Errorf("cycle %d: still 1 socket after 2 s", i)
+				case tc.on > 0 && in == tc.within && n < 2:
+					t.Errorf("cycle %d: still 1 socket after %v", i, tc.within)
 				case tc.on > 0 && in == 5*second && n < 4:
 					t.Errorf("cycle %d: %d sockets after 5 s", i, n)
 				}
