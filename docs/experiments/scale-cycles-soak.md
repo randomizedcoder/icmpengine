@@ -36,3 +36,8 @@ run, and:
 
 All are medians. The first cycle is left out, as the sockets are opened in it. If a rule
 fails, that is reported, and no limit is changed to fit.
+
+## Results
+
+Not run. [scale-cycles](scale-cycles.md) did not pass: pings are lost at the start of a burst,
+until the engine has more than 1 socket.

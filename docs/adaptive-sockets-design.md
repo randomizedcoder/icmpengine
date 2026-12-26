@@ -231,5 +231,13 @@ not see. Since `0d581f9` the engine also grows when a receive buffer fills: none
 lost a reply, where 5 of 6 had, and S1 has 4 sockets after 0.6 s, which concerns 2:
 [results](experiments/grow-by-fill.md).
 
-**Next, if it is worth it:** let the standing queue decide when to grow, with one climbing
+Such a growth recorded the packet rate from before a burst, so the engine came down too
+late. `91109d7` corrects that: it is back at 1 socket 20 s after each burst.
+
+**Next: a faster growth from 1 socket.** If a burst meets 1 socket and fills no buffer, only
+the standing queue helps, after 0.5 to 0.8 s. Until then 2 to 5 % of the pings time out
+waiting to be sent: [results](experiments/scale-cycles.md). The packets that wait should
+decide sooner than a sample of 250 ms does. It needs a plan and runs of its own.
+
+**Later, if it is worth it:** let the standing queue decide when to grow, with one climbing
 step after it, which concerns 1. It has not been tried, and needs a plan and runs of its own.
