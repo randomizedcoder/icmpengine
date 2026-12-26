@@ -51,3 +51,29 @@ If no pair is left after the first step, the approach is wrong, and nothing is c
 With 1 socket about 140,000 a second go out and 250,000 come, so 20 ms of queue should be there
 about 25 ms after the start of a burst, and 40 ms after 50 ms. The light load waits up to 8 ms
 in bunches, so 10 ms may be too low.
+
+## Results
+
+2026-12-25, 13 runs, all valid: `bench/load/results/2026-12-25-slow-sends-calibration`.
+
+| limit, looks | burst seen after, 12 bursts | false alarms in S3 and S1 | F1, H2-40 | H0 |
+|---|---|---|---|---|
+| 10 ms, 2 | 0.034 s at most | **4, in all 3 runs of S1** | 0 | 1 |
+| 10 ms, 3 | 0.044 s | 0 | 0 | 0 |
+| 20 ms, 2 | 0.047 s | 0 | 0 | 0 |
+| 20 ms, 3 | 0.057 s | 0 | 0 | 0 |
+| 40 ms, 2 | 0.070 s | 0 | 0 | 0 |
+| **40 ms, 3** | 0.080 s | 0 | 0 | 0 |
+
+- The engine itself had 2 sockets 0.5 to 0.8 s after the start of the bursts of S3.
+- F1 was at 1 or 2 sockets for at least part of the time, and none of its sends waited 5 ms.
+- **H2-40 proves nothing here:** it had 4 sockets all the time, where no alarm counts. It had
+  looks with sends slower than 40 ms, so with fewer sockets there would be alarms, and rightly.
+
+## Conclusion
+
+**40 ms and 3 looks**, by the rule above: 5 pairs passed the first step, all without alarms
+in F1 and H2-40, so the highest limit and the most looks win.
+
+That is the slowest of the five. It sees a burst 0.02 s before the timeout of 100 ms, so some
+pings of a burst may still be lost. Whether they are few enough is for the next experiment.
