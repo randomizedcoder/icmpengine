@@ -137,6 +137,7 @@ In `OVERRIDE`, any value `ieload matrix -row ID` prints, and:
 | late | `late` | replies that arrived after their timeout |
 | | `netem_qlen_max`, `netem_drops` | the fullest netem queue, in packets, and what netem dropped, loss that was asked for included |
 | | `clock_ppm_max` | the furthest any host's system clock was off its normal rate, in ppm |
+| | `resp_unanswered` | echo requests that a responder received and did not answer |
 
 - The delays are upper bounds of buckets that double, so 512 means 256–512 µs.
 - Only valid runs count. `runs (valid)` shows them, and `reason` in the CSV says
@@ -144,6 +145,8 @@ In `OVERRIDE`, any value `ieload matrix -row ID` prints, and:
   engine. Repeat it: move the run's directory elsewhere, as a run that is `done`
   is skipped, and start the same command again. `experiment` counts such a run as ok,
   so look at the summaries, or at what `ieload judge` leaves out.
+- A responder may leave up to 0.001 % of the requests unanswered, if its kernel
+  counted a failed send (`OutErrors`) for each. They count as lost Pings.
 - A netem queue holds 100,000 packets (`NETEM_LIMIT`). A run in which one gets to
   90 % of that, or drops a reply that the row did not ask it to, is not valid.
 - netem times its delays by the responder's system clock, which PTP sets over the

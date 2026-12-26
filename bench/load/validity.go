@@ -13,10 +13,30 @@ type RespCheck struct {
 	Sampled       bool
 	InEchos       float64 // echo requests received (IPv4 and IPv6)
 	OutEchoReps   float64 // echo replies sent
+	SendErrors    float64 // ICMP messages its kernel failed to send
 	NICDrops      float64 // rx_out_of_buffer + rx_discards_phy
 	SoftirqMaxPct float64 // busiest CPU's softirq share in the measured time
 	Queue         QueueCheck
 	Clock         ClockCheck
+}
+
+// maxUnsent is the share of the echo requests that a responder may leave
+// unanswered in a valid run, if its kernel counted a failed send for each. It
+// is a tenth of the loss that a run of cycles may have, and they count as lost
+// in the results.
+const maxUnsent = 1e-5
+
+// unanswered is how many echo requests got no reply.
+func (r RespCheck) unanswered() float64 { return max(0, r.InEchos-r.OutEchoReps) }
+
+// unansweredFault says why the unanswered requests make the run not valid, or
+// nothing.
+func (r RespCheck) unansweredFault() string {
+	n := r.unanswered()
+	if n == 0 || (n <= r.SendErrors && n <= r.InEchos*maxUnsent) {
+		return ""
+	}
+	return fmt.Sprintf("responder %s answered %.0f fewer echo requests than it received (failed sends: %.0f)", r.Host, n, r.SendErrors)
 }
 
 // ClockCheck is how far a host's system clock was from its normal rate in the
@@ -74,12 +94,12 @@ func validate(c Check) (bool, string) {
 	}
 	why = append(why, clockFaults(c, c.EngineClock, "engine host")...) // it times the RTTs
 	for _, r := range c.Responders {
-		switch {
-		case !r.Sampled:
+		if !r.Sampled {
 			why = append(why, "not sampled: "+r.Host)
 			continue
-		case r.InEchos > r.OutEchoReps:
-			why = append(why, fmt.Sprintf("responder %s answered %.0f fewer echo requests than it received", r.Host, r.InEchos-r.OutEchoReps))
+		}
+		if f := r.unansweredFault(); f != "" {
+			why = append(why, f)
 		}
 		if r.NICDrops > 0 {
 			why = append(why, fmt.Sprintf("responder NIC %s dropped %.0f packets", r.Host, r.NICDrops))

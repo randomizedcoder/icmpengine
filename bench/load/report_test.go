@@ -175,6 +175,19 @@ func TestLoadRun(t *testing.T) {
 			},
 		},
 		{description: "negative: responder dropped requests", responder: resp(60000, 59000, 0), engine: engine, expectedWhy: "answered 1000 fewer"},
+		{
+			description: "positive: failed sends of both families explain unanswered requests",
+			responder: []Sample{
+				{"t": 90, "Icmp.InEchos": 0, "Icmp.OutEchoReps": 0, "Icmp.OutErrors": 100, "Icmp6InEchos": 0, "Icmp6OutEchoReplies": 0, "Icmp6OutErrors": 50},
+				{"t": 170, "Icmp.InEchos": 6e5, "Icmp.OutEchoReps": 599998, "Icmp.OutErrors": 102, "Icmp6InEchos": 6e5, "Icmp6OutEchoReplies": 599997, "Icmp6OutErrors": 53},
+			},
+			engine: engine, expectedValid: true,
+			check: func(t *testing.T, r RunResult) {
+				if got := r.Values["resp_unanswered"]; got != 5 {
+					t.Errorf("resp_unanswered = %g, expected 5", got)
+				}
+			},
+		},
 		{description: "negative: responder NIC dropped", responder: resp(60000, 60000, 12), engine: engine, expectedWhy: "responder NIC hp2 dropped 12"},
 		{description: "negative: engine host not sampled over the window", responder: resp(1, 1, 0), engine: engine[1:2], expectedWhy: "not sampled: engine host"},
 		{description: "corner: responder collect file missing", responder: nil, engine: engine, expectedWhy: "not sampled: hp2"},

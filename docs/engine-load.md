@@ -137,7 +137,9 @@ shows up this way.
 not the engine was the limit:
 
 - a responder received more echo requests than it answered (over the whole
-  run; more replies than requests is fine, `netem duplicate` makes them);
+  run; more replies than requests is fine, `netem duplicate` makes them). Up to
+  0.001 % of them may be unanswered if the responder's kernel counted a failed
+  send (`OutErrors`) for each: they count as lost Pings, against the engine;
 - a responder's NIC counted `rx_out_of_buffer` or `rx_discards_phy`;
 - a responder CPU spent more than 80 % in softirq in the measured time;
 - a netem queue got to 90 % of its limit, or dropped a reply in a row without
@@ -519,6 +521,13 @@ delay gives 19.5 ms in every band. `TestWriteEnv`: D1's assignments for
 | positive | all counters agree | valid |
 | positive | two responders, both fine | valid |
 | negative | responder answered fewer than it received | "answered 10 fewer" |
+| positive | failed sends explain a few unanswered requests | valid |
+| negative | failed sends explain only some of them | "answered 2 fewer" |
+| negative | 0.1 % unanswered, all failed sends | "answered 1000 fewer" |
+| boundary | exactly 0.001 % unanswered; one more | valid; "answered 11 fewer" |
+| corner | failed sends, but every request answered | valid |
+| corner | more failed sends than unanswered requests | valid |
+| corner | one of two responders has unexplained ones | "responder hp3" |
 | negative | responder NIC out of buffers | "responder NIC" |
 | negative | responder softirq above 80 % | "responder CPU" |
 | negative | engine host not sampled | "not sampled: engine host" |
@@ -612,6 +621,7 @@ delay gives 19.5 ms in every band. `TestWriteEnv`: D1's assignments for
 |---|---|---|
 | positive | a whole run | CPU per packet, cores, GC share, socket drops, maxima, kernel rate, responder softirq |
 | negative | responder dropped requests | "answered 1000 fewer" |
+| positive | failed sends of both families explain unanswered requests | valid; `resp_unanswered` is 5 |
 | negative | responder NIC dropped | "responder NIC hp2 dropped 12" |
 | negative | engine host not sampled over the window | "not sampled: engine host" |
 | corner | responder collect file empty | "not sampled: hp2" |

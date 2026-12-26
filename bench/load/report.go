@@ -292,6 +292,8 @@ func loadRun(dir string) (RunResult, error) {
 			first, last := rs[0]["t"], rs[len(rs)-1]["t"]
 			rc.InEchos = deltaMatching(rs, first, last, func(k string) bool { return k == "Icmp.InEchos" || k == "Icmp6InEchos" })
 			rc.OutEchoReps = deltaMatching(rs, first, last, func(k string) bool { return k == "Icmp.OutEchoReps" || k == "Icmp6OutEchoReplies" })
+			rc.SendErrors = deltaMatching(rs, first, last, func(k string) bool { return k == "Icmp.OutErrors" || k == "Icmp6OutErrors" })
+			v["resp_unanswered"] += rc.unanswered()
 			rc.NICDrops = deltaMatching(rs, first, last, nicDropKey)
 			rc.SoftirqMaxPct = softirqMaxPct(rs, t0, t1)
 			rc.Clock = noteClock(clockCheck(rs, t0, t1))
@@ -347,6 +349,7 @@ var csvValues = []string{
 	"kernel_out_per_s", "kernel_in_per_s", "cpu_us_per_packet", "cpu_cores", "cpu_user_pct", "gc_cpu_pct", "heap_mb_max", "goroutines_max",
 	"sched_p99_us_max", "sock_drops", "engine_nic_drops", "resp_softirq_max_pct",
 	"netem_qlen_max", "netem_drops", "below_floor_p50_us", "below_floor_max_us", "clock_ppm_max",
+	"resp_unanswered",
 }
 
 func f2(v float64) string {

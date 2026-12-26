@@ -69,5 +69,12 @@ reported, and no limit is changed to fit.
 but the number is per family, and 2 for each lost nothing. All other rules are as strict as
 there, or stricter.
 
+**Changed after 50 runs, with their results known:** when a run is valid. Until then a
+responder had to answer every request. `flapping` 2 (2 unanswered of 83 million) and `long` 1
+(170 of 495 million) were not valid by that. hp2's kernel had counted a failed send
+(`OutErrors`) for each, in 3 short events. At that rate a run of 4 hours would hardly ever be
+valid. Now up to 0.001 % may be unanswered, if failed sends explain all of them. They count as
+lost pings, so this cannot make the engine look better. No rule for the engine was changed.
+
 The rule most at risk is that for replies. The calibration saw a burst after 0.08 s at the
 latest, and the timeout is 0.1 s. What waits by then still has to be sent.
