@@ -14,8 +14,8 @@ for the per-backend guide.
 
 ## The operations
 
-The engine drives these, all under one mutex (so implementations need not be
-concurrency-safe):
+The engine has one tracker per socket index, each under its own mutex (so
+implementations need not be concurrency-safe), and drives these:
 
 | op | when | frequency |
 |---|---|---|
@@ -37,9 +37,9 @@ same correctness suite (including an 8000-op differential fuzz test against a
 reference heap):
 
 - **`BackendHeap`** — `container/heap` binary min-heap + an `addr→seq→*pending`
-  index for O(1) lookup / O(log n) removal. Peek O(1). No external dependency. **Default.**
+  index for O(1) lookup / O(log n) removal. Peek O(1). No external dependency.
 - **`BackendDaryHeap`** — an 8-ary array heap (same idea, higher fan-out → shallower,
-  more cache-local). O(1) peek, O(log₈ n) push/remove. **Fastest overall** (below).
+  more cache-local). O(1) peek, O(log₈ n) push/remove. **Default**; fastest overall (below).
 - **`BackendPairing`** — a pairing heap: O(1) push/peek, amortized-log removal.
 - **`BackendBTree`** — `github.com/google/btree`, ordered by `(expiry,addr,seq)`. All ops O(log n).
 - **`BackendRadix`** — a fixed-base MSD radix trie over the 64-bit expiry key,
@@ -48,9 +48,6 @@ reference heap):
   overflow for out-of-range keys. **Not for use under load:** it slows down as it
   ages, which these benchmarks do not show, since each starts with a new wheel. See
   [backends.md](./backends.md#backendtimingwheel--hierarchical-timing-wheel).
-
-The list baseline below (`container/list`) is a benchmark-only structure — O(1)
-everything but correct only under monotonic expiry, so not a runtime backend.
 
 A `container/list` baseline is used **in benchmarks only** — it is O(1) for
 everything but is only *correct* when expiries are monotonic (see below), so it
