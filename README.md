@@ -5,16 +5,18 @@ requests and receiving replies concurrently, without blocking on per-packet
 timeouts.
 
 Key features:
-- One IPv4 socket and one IPv6 socket shared by every target; replies are matched to requests across many destinations concurrently.
+- A few sockets shared by every target, not one per ping: 1 per address family, up to 4 when the load needs them, and fewer again when it falls (see [High packet rates](#high-packet-rates)).
+- On Linux, a ping that draws an ICMP error (unreachable, packet too big, ...) fails when the error arrives, and the error is reported. A target that sends nothing back fails at the timeout (see [ICMP errors](#icmp-errors-and-reply-hop-limits)).
+- On Linux, replies are timed by the kernel's receive timestamp, so a busy program does not inflate the RTTs.
 - Concurrency is across `Ping` calls: each `Ping` is sequential (send, wait for the reply or its timeout, sleep the interval, send the next), while many `Ping`s run at once (see `PingAll`), to different hosts or to the same one. Outstanding packets from all of them are tracked centrally.
 - Sequence numbers are reserved engine-wide per `Ping`, so a late reply to an earlier, timed-out `Ping` is never counted as a reply to a later one.
 - A reply is accepted only if it matches its echo request: type, length, payload, and a random 64-bit nonce in the payload (see [Reply verification](#reply-verification)).
 - `Result` reports min/mean/max/stddev and the RTT of every received reply (lost packets are counted in `Failures`, not as zero RTTs).
-- A single expiry timer tracks the soonest-expiring outstanding ping using [container/heap](https://pkg.go.dev/container/heap) (a typed priority queue). Timeouts are per-ping, so one engine can mix a 10ms LAN host and an hours-away link (see `PingTimeout`).
+- Outstanding pings wait in an 8-ary heap ordered by expiry, so one timer per heap covers them all (see [Expiry backend](#expiry-backend)). Timeouts are per-ping, so one engine can mix a 10ms LAN host and an hours-away link (see `PingTimeout`).
 - Built to embed: `context.Context` cancellation, functional-options construction, errors returned instead of `log.Fatal`, and standard-library [log/slog](https://pkg.go.dev/log/slog) logging (pass `nil` for none — no logging dependency).
 - Leverages [golang.org/x/net/icmp](https://pkg.go.dev/golang.org/x/net/icmp) and IPPROTO_ICMP NonPrivilegedPing sockets ([lwn.net/Articles/422330](https://lwn.net/Articles/422330/)).
 - Uses the standard library [net/netip](https://pkg.go.dev/net/netip) IP type.
-- Configurable ICMP payload size and DSCP marking, for both IPv4 and IPv6 (see [Packet size and DSCP](#packet-size-and-dscp)).
+- Configurable ICMP payload size and DSCP marking, for both IPv4 and IPv6 (see [Packet size and DSCP](#packet-size-dscp-ttl-source-address-and-dont-fragment)).
 
 ```
 go get github.com/randomizedcoder/icmpengine
@@ -26,13 +28,33 @@ Non-privileged ICMP on Linux requires the ping group range to include your gid:
 sudo sysctl -w net.ipv4.ping_group_range="0 2147483647"
 ```
 
-IPv4 and IPv6 are each best-effort: if one family's socket cannot be opened
+IPv4 and IPv6 are each best-effort: if one family's sockets cannot be opened
 (for example IPv6 disabled in a container) `Start` logs a warning and carries
 on with the other, and `Ping` to the missing family returns
 `ErrFamilyUnavailable`. Use `WithIPv4(false)` / `WithIPv6(false)` to skip a
 family entirely. Read errors such as ICMP unreachable notifications no longer
 stop the engine, and a packet the kernel refuses to send (`EMSGSIZE`,
 `EHOSTUNREACH`, ...) counts as a failure for that packet only.
+
+## Performance
+
+In [blackbox_exporter](https://github.com/prometheus/blackbox_exporter), against its
+native ICMP probe, which opens a socket per probe. The exporter had 8 CPUs, 65k targets
+and a scrape interval of 15 s:
+
+| | native | icmpengine |
+|---|---|---|
+| CPU per probe, LAN | 787 µs | 666 µs (15 % less) |
+| CPU per probe, 200 ms RTT | 649 µs | 636 µs (about the same) |
+| Memory, 200 ms RTT | 266 MB | 154 MB (42 % less) |
+| Memory, half the targets silent | 5,089 MB | 2,373 MB (53 % less) |
+| File descriptors, half the targets silent | 42,993 | 21,348 (50 % less) |
+| Exporter limited to 2 CPUs, LAN | overloaded, 58 to 66 % of probes succeed | 100 % succeed |
+
+These are for the whole exporter, HTTP and metrics included. See the
+[comparison](docs/blackbox-comparison.md#the-adaptive-engine-2026-12-26) for the method, all
+results and the limits, and [docs/experiments](docs/experiments/README.md) for measurements
+of the engine alone.
 
 ## Quickstart
 
